@@ -420,7 +420,7 @@ def main():
     processed_hashes = build_processed_hashes()
     logger.info(f"Existing token hashes: {len(processed_hashes)}")
 
-    n_workers = 25
+    n_workers = 23
     logger.info(f"Workers: {n_workers}, Timeout: {PER_FILE_TIMEOUT}s per file")
 
     overall_start = time.time()

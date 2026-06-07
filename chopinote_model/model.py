@@ -641,6 +641,7 @@ class MusicTransformer(nn.Module):
                 voice_count_ids: Optional[torch.Tensor] = None,
                 measure_in_section_ids: Optional[torch.Tensor] = None,
                 dur_sat_ids: Optional[torch.Tensor] = None,
+                fig_ids: Optional[torch.Tensor] = None,
                 func_sec_ids: Optional[torch.Tensor] = None,
                 func_bar_ids: Optional[torch.Tensor] = None,
                 func_beat_ids: Optional[torch.Tensor] = None,
@@ -716,9 +717,15 @@ class MusicTransformer(nn.Module):
             voice_ids = self._build_voice_ids(input_ids[:, -T:])
             x = x + self.voice_embedding(voice_ids)
 
-        # ── Figuration embedding ─────────────────────────────────
+        # ── Figuration embedding (v0.3.4: side-channel from dataset) ──
         if self.config.use_figuration:
-            fig_ids = self._build_voicefig_ids(input_ids[:, -T:])
+            if fig_ids is not None:
+                if fig_ids.ndim == 1:
+                    fig_ids = fig_ids.unsqueeze(0)
+                fig_ids = fig_ids[:, -T:]
+            else:
+                # Fallback: scan token stream (推理时使用)
+                fig_ids = self._build_voicefig_ids(input_ids[:, -T:])
             x = x + self.fig_embedding(fig_ids)
 
         # ── Cadence embedding ────────────────────────────────────

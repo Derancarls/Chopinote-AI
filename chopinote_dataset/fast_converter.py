@@ -55,6 +55,7 @@ class FastMIDIToREMI:
         self.BEAT = '<Beat'
         self.BASS = '<Bass'
         self.GRACE_NOTE = '<GraceNote'
+        self.VOICE = '<Voice'
         self.REST = '<Rest>'
         self.PEDAL = '<Pedal'
         self.BOS = '<BOS>'
@@ -461,9 +462,9 @@ class FastMIDIToREMI:
             for pos in pos_notes:
                 pos_notes[pos].sort(key=lambda x: (x[0], x[1]))
 
-            # ── v0.3.1: 钢琴 2-track → 四声部拆分 ──────────────────
-            # 在每个 Position 内，右手最高音→Voice0, 其余→Voice1
-            # 左手最低音→Voice3, 其余→Voice2。单音不拆分。
+            # ── v0.3.4: 全量四声部拆分 — 全部音高降序 V0→V3 ────
+            # 在每个 Position 内，所有音符按音高降序分配声部，
+            # 不限制纯钢琴，空声部不产生 token。
             pos_notes = self._voice_split_piano_notes(pos_notes)
             # ───────────────────────────────────────────────────────
 
@@ -475,8 +476,6 @@ class FastMIDIToREMI:
 
             for pos in all_positions:
                 events.append((self.POSITION, pos))
-                cur_prog = -1
-                cur_sub = 0
 
                 # Beat token
                 for bp, beat_num in beats_in_m:
@@ -500,12 +499,12 @@ class FastMIDIToREMI:
 
                 # Notes at this position
                 for prog, sub, pitch, vel_level, dur_pos, is_grace in pos_notes.get(pos, []):
-                    if prog != cur_prog or sub != cur_sub:
-                        if sub == 0:
-                            events.append((self.PROGRAM, str(prog)))
-                        else:
-                            events.append((self.PROGRAM, f'{prog}_{sub}'))
+                    # v0.3.4: Program 和 Voice 分开发射，delta 编码（只在变化时发射）
+                    if prog != cur_prog:
+                        events.append((self.PROGRAM, str(prog)))
                         cur_prog = prog
+                    if sub != cur_sub:
+                        events.append((self.VOICE, str(sub)))
                         cur_sub = sub
 
                     key_name = last_key_name or initial_key
@@ -527,48 +526,34 @@ class FastMIDIToREMI:
 
     @staticmethod
     def _voice_split_piano_notes(pos_notes: dict) -> dict:
-        """v0.3.1: 钢琴 2-track → 四声部拆分。
+        """v0.3.4: 全量四声部拆分 — 按音高分配 V0(最高)→V1→V2→V3(最低)。
 
-        Right hand (sub=0) → Voice 0 (highest) + Voice 1 (remaining)
-        Left hand  (sub=1) → Voice 3 (lowest) + Voice 2 (remaining)
-        Single note per hand → only main voice, secondary voice silent.
-
-        只处理纯钢琴 (prog=0, exactly 2 subtracks) 数据。
+        所有文件统一处理，不再限制纯钢琴 2-track。
+        >4 音符时合并到 V3。
         """
-        # 检测：是否纯钢琴 2-track
-        programs = set()
-        subs = set()
-        for notes in pos_notes.values():
-            for prog, sub, *_ in notes:
-                programs.add(prog)
-                subs.add(sub)
-        if programs != {0} or subs != {0, 1}:
-            return pos_notes
-
-        # 逐位置拆分
         for pos, notes in pos_notes.items():
-            right = [(i, n) for i, n in enumerate(notes) if n[1] == 0]
-            left  = [(i, n) for i, n in enumerate(notes) if n[1] == 1]
-            new_notes = list(notes)
+            if len(notes) <= 1:
+                # 单音 → V0
+                new_notes = []
+                for prog, sub, pitch, vl, dur, gr in notes:
+                    new_notes.append((prog, 0, pitch, vl, dur, gr))
+                new_notes.sort(key=lambda x: (x[0], x[1]))
+                pos_notes[pos] = new_notes
+                continue
 
-            # 右手: 最高音 → Voice 0 (保持不变), 其余 → Voice 1
-            if right:
-                right.sort(key=lambda x: x[1][2], reverse=True)  # 音高降序
-                for i, _n in right[1:]:
-                    prog, sub, pitch, vl, dur, gr = new_notes[i]
-                    new_notes[i] = (prog, 1, pitch, vl, dur, gr)
-
-            # 左手: 最低音 → Voice 3, 其余 → Voice 2
-            if left:
-                left.sort(key=lambda x: x[1][2])  # 音高升序
-                # 最低音 → Voice 3
-                i, _n = left[0]
-                prog, sub, pitch, vl, dur, gr = new_notes[i]
-                new_notes[i] = (prog, 3, pitch, vl, dur, gr)
-                # 其余 → Voice 2
-                for i, _n in left[1:]:
-                    prog, sub, pitch, vl, dur, gr = new_notes[i]
-                    new_notes[i] = (prog, 2, pitch, vl, dur, gr)
+            # 按音高降序排列
+            sorted_notes = sorted(notes, key=lambda x: x[2], reverse=True)
+            new_notes = []
+            for rank, (prog, _sub, pitch, vl, dur, gr) in enumerate(sorted_notes):
+                if rank == 0:
+                    new_notes.append((prog, 0, pitch, vl, dur, gr))
+                elif rank == 1:
+                    new_notes.append((prog, 1, pitch, vl, dur, gr))
+                elif rank == 2:
+                    new_notes.append((prog, 2, pitch, vl, dur, gr))
+                else:
+                    # ≥4 音符 → 全进 V3
+                    new_notes.append((prog, 3, pitch, vl, dur, gr))
 
             new_notes.sort(key=lambda x: (x[0], x[1]))
             pos_notes[pos] = new_notes

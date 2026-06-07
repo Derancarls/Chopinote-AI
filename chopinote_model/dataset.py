@@ -94,6 +94,54 @@ def _compute_dur_sat_ids(tokens: list[int], bar_token_id: int = 4) -> list[int]:
     return result
 
 
+def _compute_fig_ids(tokens: list[int], fig_data: Optional[dict]) -> list[int]:
+    """v0.3.4: 计算 per-token fig type (0=none, 1-11=织体类型)。
+
+    从 LMDB fig 标注 (bar_figs: {bar: {voice: type}}) 构建，
+    在 Voice token 位置填该声部当前 bar 的 fig type，其余位置填 0。
+    类 voice_count_ids — 侧信道注入，不走 token stream。
+    """
+    _init_dursat_ids()
+    result = [0] * len(tokens)
+    if fig_data is None:
+        return result
+
+    bar_figs = fig_data.get('bar_figs', {})
+    if not bar_figs:
+        return result
+
+    # 预解析 bar→voice→fig_type
+    bar_voice_figs: dict[int, dict[int, int]] = {}
+    for bar_str, vf in bar_figs.items():
+        bar_voice_figs[int(bar_str)] = {int(v): f for v, f in vf.items()}
+
+    bar_idx = -1
+    current_voice = 0
+    current_fig = 0  # 当前声部的 fig type
+
+    for i, tid in enumerate(tokens):
+        if tid == 4:  # BAR
+            bar_idx += 1
+            continue
+        # Voice token: 更新 current_voice + 填入该声部 fig type
+        for v in range(4):
+            if tid == _DURSAT_VOICE_TIDS[v]:
+                current_voice = v
+                if bar_idx >= 0:
+                    vf = bar_voice_figs.get(bar_idx, {})
+                    current_fig = vf.get(current_voice, 0)
+                else:
+                    current_fig = 0
+                result[i] = current_fig
+                break
+        else:
+            # 非 Voice token: 用当前声部的 fig type（让 fig 信息传递到
+            # 该声部的所有 Note/Dur/Vel token，类似 voice_embedding 的前向填充）
+            result[i] = current_fig
+
+    return result
+
+
 def _compute_measure_in_section(tokens: list[int],
                                   section_data: Optional[dict] = None,
                                   bar_token_id: int = 4,
@@ -222,6 +270,7 @@ class TokenDataset(Dataset):
             self._cache_sec: OrderedDict[int, dict] = OrderedDict()
             self._cache_ssf: OrderedDict[int, dict] = OrderedDict()
             self._cache_func: OrderedDict[int, dict] = OrderedDict()
+            self._cache_fig: OrderedDict[int, dict] = OrderedDict()
             self._cache_max = 128
             return  # LMDB 模式初始化完成
 
@@ -393,6 +442,21 @@ class TokenDataset(Dataset):
                 return json.load(f)
         except Exception:
             return None
+
+    def _load_fig_data(self, file_idx: int) -> Optional[dict]:
+        """加载织体标注 (v0.3.4)。per-voice per-bar fig type。"""
+        if not self.use_lmdb:
+            return None
+        fid = self.file_ids[file_idx]
+        if fid in self._cache_fig:
+            return self._cache_fig[fid]
+        data = self.lmdb.get_fig(fid)
+        if data is not None:
+            self._cache_fig[fid] = data
+            self._cache_fig.move_to_end(fid)
+            if len(self._cache_fig) > self._cache_max:
+                self._cache_fig.popitem(last=False)
+        return data
 
     def __getitem__(self, idx: int) -> dict:
         file_idx = self.valid_indices[idx % len(self.valid_indices)]
@@ -598,6 +662,15 @@ class TokenDataset(Dataset):
         else:
             ssf_fields = torch.full((T, 12), 0.5, dtype=torch.float)
 
+        # ── 织体 ID (v0.3.4): 从 LMDB fig 标注构建侧信道 ─────
+        fig_data = self._load_fig_data(file_idx)
+        fig_full = _compute_fig_ids(tokens, fig_data)
+        if start > 0:
+            fig_slice = fig_full[start:start + T + 1][:-1]
+        else:
+            fig_slice = fig_full[:T]
+        fig_ids = torch.tensor(fig_slice, dtype=torch.long)
+
         return {
             'input_ids': input_ids,
             'labels': labels,
@@ -606,6 +679,7 @@ class TokenDataset(Dataset):
             'voice_count_ids': voice_count_ids,
             'measure_in_section_ids': measure_in_section_ids,
             'dur_sat_ids': dur_sat_ids,
+            'fig_ids': fig_ids,
             'section_ids': sec_ids,
             'section_types': sec_types,
             'sec_bars_target': sec_bars_target,
@@ -660,6 +734,11 @@ def collate_fn(batch: list[dict]) -> dict:
         dur_sat_ids = [b['dur_sat_ids'] for b in batch]
         result['dur_sat_ids'] = torch.nn.utils.rnn.pad_sequence(
             dur_sat_ids, batch_first=True, padding_value=0)
+
+    # ── 织体 ID 字段 padding (v0.3.4) ───────────────────────
+    if 'fig_ids' in batch[0]:
+        result['fig_ids'] = torch.nn.utils.rnn.pad_sequence(
+            [b['fig_ids'] for b in batch], batch_first=True, padding_value=0)
 
     # ── 功能化和声字段 padding (三粒度) ────────────────────────
     if 'func_sec_ids' in batch[0]:

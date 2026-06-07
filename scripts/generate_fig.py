@@ -67,18 +67,25 @@ def _init_constants():
     _POS_MAX = max(pos_ids)
 
 
-def classify_window(notes: list[tuple[int, int]]) -> int:
-    """分类一个窗口内的织体类型。"""
+def classify_window(bar_notes_list: list[list[tuple[int, int]]]) -> int:
+    """分类一个窗口内的织体类型。
+
+    Args:
+        bar_notes_list: 每个 bar 的 notes 列表, [[(interval, pos), ...], ...]
+    """
+    # 扁平化用于全局特征计算
+    notes = [n for bar_notes in bar_notes_list for n in bar_notes]
     if len(notes) < 4:
         return FIG_NONE
 
     pitches = [n[0] for n in notes]
     intervals = [pitches[i+1] - pitches[i] for i in range(len(pitches) - 1)]
 
-    # 1. 同 position ≥3 音 → Block
-    pos_counts = Counter(n[1] for n in notes)
-    if max(pos_counts.values()) >= 3:
-        return FIG_BLOCK
+    # 1. Block: 同 bar 内 ≥3 音同 position（和弦）, 不是跨 bar 统计
+    for bar_notes in bar_notes_list:
+        bar_pos_counts = Counter(n[1] for n in bar_notes)
+        if max(bar_pos_counts.values(), default=0) >= 3:
+            return FIG_BLOCK
 
     # 2. 八度交替 → Octave Tremolo
     if len(intervals) >= 4 and all(abs(i) in (0, 12) for i in intervals):
@@ -210,14 +217,12 @@ def classify_tokens(ids: list[int]) -> dict:
 
         for i in range(0, len(sorted_bars) - WINDOW_BARS + 1, max(1, WINDOW_BARS // 2)):
             window_bars = sorted_bars[i:i+WINDOW_BARS]
-            window_notes = []
-            for b in window_bars:
-                window_notes.extend(voice_bars[b])
+            bar_notes_list = [voice_bars[b] for b in window_bars]
 
-            if len(window_notes) < 4:
+            if sum(len(bn) for bn in bar_notes_list) < 4:
                 continue
 
-            fig = classify_window(window_notes)
+            fig = classify_window(bar_notes_list)
             if fig == FIG_NONE:
                 continue
 

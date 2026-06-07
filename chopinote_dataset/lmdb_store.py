@@ -200,6 +200,12 @@ class LMDBStore:
     def get_func(self, file_id: str, version: int = VERSION) -> Optional[dict]:
         return self.get(file_id, 'func', version)
 
+    def get_fig(self, file_id: str, version: int = VERSION) -> Optional[dict]:
+        return self.get(file_id, 'fig', version)
+
+    def get_cadence(self, file_id: str, version: int = VERSION) -> Optional[dict]:
+        return self.get(file_id, 'cadence', version)
+
     def get_meta(self, file_id: str, version: int = VERSION) -> Optional[dict]:
         return self.get(file_id, 'meta', version)
 

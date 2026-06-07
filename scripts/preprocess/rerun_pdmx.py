@@ -97,7 +97,7 @@ def run_pdmx():
     converted = 0
     skipped = 0
     failed = 0
-    n_workers = min(25, cpu_count())
+    n_workers = 23
 
     with Pool(n_workers, initializer=init_worker) as pool:
         for i, (fpath, status, info) in enumerate(pool.imap_unordered(process_one, files, chunksize=200)):

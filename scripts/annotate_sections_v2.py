@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""段落重标注 v2 — 三层优先级边界检测 + 终止式驱动。
+
+Tier 1 (最强): 原始谱面记号 — Repeat start/end, Jump da_capo/fine/segno/coda
+Tier 2 (核心): 终止式 — PAC(强) > IAC/HC(中) > DC/PC(弱)
+Tier 3 (补漏): 调性变化 / 密度突变 / 速度变化 / 休止间隔
+
+输入: 主 LMDB (tokens) + 终止式 LMDB (cadence) + SSF (beat_fields)
+输出: 主 LMDB key v4:<file_id>:sec (覆盖旧版)
+
+用法:
+    python scripts/annotate_sections_v2.py annotate \
+        --lmdb-path /.../chopinote_v4.lmdb \
+        --cadence-lmdb-path /.../chopinote_v4.lmdb_cadence \
+        --file-list /.../train.txt \
+        --num-workers 16
+"""
+import argparse, logging, os, sys, time, struct
+from collections import Counter
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    datefmt='%H:%M:%S',
+)
+logger = logging.getLogger(__name__)
+
+# ═══════════════════════════════════════════════════════════════
+#  边界信号权重
+# ═══════════════════════════════════════════════════════════════
+
+# Tier 1: 谱面记号
+SCORE_MARKER_WEIGHT = 4.0     # Repeat/Jump token → 最强
+
+# Tier 2: 终止式 (v0.3.4: 已做上下文过滤, 每条更可靠 → 权重上调)
+CADENCE_WEIGHTS = {
+    'PAC': 3.0,    # 完全终止 → 最强段落边界
+    'IAC': 2.5,    # 不完全终止 → 强边界
+    'HC':  2.0,    # 半终止 → 乐句/段落边界
+    'DC':  0.6,    # 假终止 → 几乎不是边界
+    'PC':  1.5,    # 变格终止 → 中等边界
+}
+
+# Tier 3: 弱信号 (v0.3.4: 终止式减少后, 弱信号补偿候选边界)
+KEY_CHANGE_WEIGHT = 1.0
+DENSITY_SHIFT_WEIGHT = 0.8
+TEMPO_CHANGE_WEIGHT = 0.5
+
+# 段落参数 (v0.3.4 适配：终止式最小间距=4, 段落最小=6 bar)
+MIN_SECTION_BARS = 6
+MAX_SECTION_BARS = 48     # 最长段落（超过会强制分段）
+BOUNDARY_THRESHOLD = 0.6   # 调低: 终止式更少, 允许 Tier 3 信号起效
+
+# Token IDs
+BAR_TID = 4
+POSITION_TIDS = set(range(5, 21))
+REPEAT_TIDS = {386, 387, 388, 389}   # Repeat start/end/volta
+JUMP_TIDS = {390, 391, 392, 393, 394}  # da_capo, dal_segno, segno, coda, fine
+
+
+def _find_bar_boundaries(tokens: list[int]) -> list[int]:
+    """返回每个 <Bar> token 的索引位置。"""
+    return [i for i, t in enumerate(tokens) if t == BAR_TID]
+
+
+def _token_to_bar(tok_idx: int, bar_positions: list[int]) -> int:
+    """token 索引 → bar 索引 (0-based)。"""
+    for b in range(len(bar_positions) - 1, -1, -1):
+        if tok_idx >= bar_positions[b]:
+            return b
+    return 0
+
+
+def _build_boundary_signal(n_bars: int, bar_positions: list[int],
+                           tokens: list[int], cadences: list[dict],
+                           tonic_fields: list[list[float]],
+                           sec_boundaries: list[int]) -> np.ndarray:
+    """构建融合边界信号。
+
+    Returns: (n_bars,) float array, 每个 bar 的边界置信度 [0, 1]。
+    """
+    signal = np.zeros(n_bars, dtype=np.float32)
+
+    # ── Tier 1: 谱面记号 ──
+    for tid_set, weight in [(REPEAT_TIDS, SCORE_MARKER_WEIGHT),
+                             (JUMP_TIDS, SCORE_MARKER_WEIGHT)]:
+        for i, t in enumerate(tokens):
+            if t in tid_set:
+                bar = _token_to_bar(i, bar_positions)
+                if 0 < bar < n_bars:
+                    signal[bar] = max(signal[bar], weight)
+
+    # ── Tier 2: 终止式 ──
+    # cadences 格式: [{bar, type, confidence, ...}, ...]
+    for c in cadences:
+        bar = c.get('bar', -1)
+        ctype = c.get('type', '')
+        conf = c.get('confidence', 0.5)
+        if 0 <= bar < n_bars and ctype in CADENCE_WEIGHTS:
+            w = CADENCE_WEIGHTS[ctype] * conf
+            # 终止式信号加到终止 bar 的下一个 bar (新段落从下一 bar 开始)
+            # 跨小节终止式: 解决在 bar N → 边界在 bar N
+            # 小节内终止式: 在同一个 bar 内 → 边界也在该 bar
+            boundary_bar = bar  # 新段落从当前 bar 开始
+            if boundary_bar < n_bars:
+                signal[boundary_bar] = max(signal[boundary_bar], w)
+
+    # ── Tier 3: 调性变化 ──
+    if tonic_fields and len(tonic_fields) > 1 and sec_boundaries:
+        # 在旧段落边界处检查 TonicField 变化
+        for i in range(1, len(sec_boundaries)):
+            b_tok = sec_boundaries[i]
+            bar = _token_to_bar(b_tok, bar_positions)
+            if 0 < bar < n_bars:
+                prev_tf = tonic_fields[i - 1] if i - 1 < len(tonic_fields) else None
+                cur_tf = tonic_fields[i] if i < len(tonic_fields) else None
+                if prev_tf and cur_tf:
+                    # Cosine distance between TonicFields
+                    p = np.array(prev_tf)
+                    c = np.array(cur_tf)
+                    cos_sim = np.dot(p, c) / (np.linalg.norm(p) * np.linalg.norm(c) + 1e-8)
+                    change = 1.0 - cos_sim
+                    if change > 0.2:  # significant key change
+                        signal[bar] = max(signal[bar], KEY_CHANGE_WEIGHT * change)
+
+    # ── Tier 3: 密度突变 ──
+    # 计算每 bar 的 note density，检测 Z-score 突变
+    bar_density = np.zeros(n_bars, dtype=np.float32)
+    cur_bar = -1
+    n_notes = 0
+    n_tokens = 0
+    for t in tokens:
+        if t == BAR_TID:
+            if cur_bar >= 0:
+                bar_density[cur_bar] = n_notes / max(n_tokens, 1)
+            cur_bar += 1
+            n_notes = 0
+            n_tokens = 0
+        else:
+            n_tokens += 1
+            if 197 <= t <= 317:  # Note_ON range
+                n_notes += 1
+    if cur_bar < n_bars:
+        bar_density[cur_bar] = n_notes / max(n_tokens, 1)
+
+    # Rolling Z-score
+    window = 4
+    for i in range(1, n_bars):
+        start = max(0, i - window)
+        end = min(n_bars, i + window + 1)
+        local = bar_density[start:end]
+        if len(local) > 2:
+            mean = local.mean()
+            std = local.std() + 1e-8
+            z = abs(bar_density[i] - mean) / std
+            if z > 2.5:
+                signal[i] = max(signal[i], DENSITY_SHIFT_WEIGHT * min(z / 5.0, 1.0))
+
+    # Don't normalize — Viterbi uses relative differences, threshold on raw weights
+    return signal
+
+
+def _viterbi_segmentation(signal: np.ndarray,
+                          min_bars: int = MIN_SECTION_BARS,
+                          max_bars: int = MAX_SECTION_BARS) -> np.ndarray:
+    """Viterbi 解码最优分段。
+
+    Returns: (n_bars,) int array, 1=边界, 0=非边界
+    """
+    n = len(signal)
+    if n < min_bars * 2:
+        return np.zeros(n, dtype=np.int32)
+
+    dp = np.full(n, -np.inf, dtype=np.float32)
+    back = np.full(n, -1, dtype=np.int32)
+    dp[0] = 0.0
+
+    for i in range(1, n):
+        best_score = dp[i - 1]
+        best_j = i - 1
+        search_start = max(0, i - max_bars)
+        search_end = i - min_bars + 1
+        for j in range(search_start, search_end):
+            if j < 0:
+                continue
+            boundary_score = signal[i] if i < n else 0.0
+            # 过长段落轻微罚分
+            length_penalty = 0.0 if (i - j) < 36 else 0.05 * ((i - j) - 36) / 36
+            score = dp[j] + boundary_score - length_penalty
+            if score > best_score:
+                best_score = score
+                best_j = j
+        dp[i] = best_score
+        back[i] = best_j
+
+    # 回溯
+    boundaries = np.zeros(n, dtype=np.int32)
+    i = n - 1
+    while i > 0:
+        j = back[i]
+        if j <= 0:
+            break
+        boundaries[j] = 1
+        i = j
+
+    # 过滤低置信边界
+    for i in range(n):
+        if boundaries[i] and signal[i] < BOUNDARY_THRESHOLD:
+            boundaries[i] = 0
+
+    return boundaries
+
+
+def annotate_file(file_id: str, main_store, cadence_store) -> Optional[dict]:
+    """标注单个文件的段落结构。
+
+    Returns: sec dict for LMDB, or None.
+    """
+    # 读 tokens
+    raw = main_store.get_raw(file_id, 'tokens')
+    if raw is None:
+        return None
+    tokens = []
+    idx = 0
+    while idx < len(raw):
+        tid = struct.unpack_from('<H', raw, idx)[0]
+        tokens.append(tid)
+        idx += 2
+    n_tokens = len(tokens)
+    if n_tokens < 50:
+        return None
+
+    # Bar 边界
+    bar_positions = _find_bar_boundaries(tokens)
+    n_bars = len(bar_positions)
+    if n_bars < MIN_SECTION_BARS * 2:
+        return _single_section(n_bars)
+
+    # 读 cadence
+    cadences = []
+    if cadence_store:
+        cad_data = cadence_store.get_cadence(file_id)
+        if cad_data:
+            cadences = cad_data.get('cadences', [])
+
+    # 读旧 SSF TonicField + section_boundaries (用于 Tier 3 调性变化）
+    import msgpack
+    tonic_fields = []
+    sec_boundaries = [0]
+    raw_ssf = main_store.get_raw(file_id, 'ssf')
+    if raw_ssf:
+        ssf_data = msgpack.unpackb(raw_ssf)
+        tonic_fields = ssf_data.get('tonic_fields', [])
+        sec_boundaries = ssf_data.get('section_boundaries', [0])
+
+    # 构建边界信号
+    signal = _build_boundary_signal(
+        n_bars, bar_positions, tokens, cadences,
+        tonic_fields, sec_boundaries)
+
+    # Viterbi 分段
+    boundaries = _viterbi_segmentation(signal)
+
+    # 构建输出 — 只存 bar 边界 (紧凑格式，dataset 端展开)
+    boundary_indices = [0] + [i for i in range(1, n_bars) if boundaries[i]]
+    if len(boundary_indices) < 2:
+        return _single_section(n_bars)
+
+    section_attrs = []
+    section_token_positions = []
+
+    for s in range(len(boundary_indices)):
+        bar_start = boundary_indices[s]
+        bar_end = boundary_indices[s + 1] if s + 1 < len(boundary_indices) else n_bars
+        tok_start = int(bar_positions[bar_start])
+        section_token_positions.append(tok_start)
+        section_attrs.append({
+            'bars': bar_end - bar_start,
+            'key': 0,
+            'type': (s % 22) or 14,
+        })
+
+    return {
+        'section_bar_boundaries': boundary_indices,
+        'section_token_positions': section_token_positions,
+        'section_attrs': section_attrs,
+    }
+
+
+def _single_section(n_bars: int) -> dict:
+    return {
+        'section_bar_boundaries': [0],
+        'section_token_positions': [0],
+        'section_attrs': [{'bars': n_bars, 'key': 0, 'type': 14}],
+    }
+
+
+# ═══════════════════════════════════════════════════════════════
+#  Worker
+# ═══════════════════════════════════════════════════════════════
+
+def _worker_init(main_lmdb_path: str, cadence_lmdb_path: str):
+    global _worker_main, _worker_cadence
+    from chopinote_dataset.lmdb_store import LMDBStore
+    LMDBStore._instances.clear()
+    _worker_main = LMDBStore.open(main_lmdb_path, readonly=True,
+                                  map_size=400 * 1024**3)
+    if cadence_lmdb_path and os.path.exists(cadence_lmdb_path):
+        _worker_cadence = LMDBStore.open(cadence_lmdb_path, readonly=True,
+                                         map_size=20 * 1024**3)
+    else:
+        _worker_cadence = None
+
+
+def _worker_fn(file_id: str) -> tuple:
+    global _worker_main, _worker_cadence
+    try:
+        result = annotate_file(file_id, _worker_main, _worker_cadence)
+        return (file_id, result)
+    except Exception as e:
+        logger.warning(f"Worker error {file_id}: {e}")
+        return (file_id, None)
+
+
+# ═══════════════════════════════════════════════════════════════
+#  CLI
+# ═══════════════════════════════════════════════════════════════
+
+def cmd_annotate(args):
+    main_path = args.lmdb_path
+    cadence_path = args.cadence_lmdb_path
+    num_workers = args.num_workers
+
+    with open(args.file_list) as f:
+        file_ids = [os.path.splitext(os.path.basename(l.strip()))[0]
+                    for l in f if l.strip()]
+
+    total = len(file_ids)
+    logger.info(f"文件: {total}, workers: {num_workers}")
+    logger.info(f"主 LMDB: {main_path}")
+    logger.info(f"终止式 LMDB: {cadence_path}")
+
+    from chopinote_dataset.lmdb_store import LMDBStore
+    import multiprocessing as mp
+
+    t0 = time.time()
+    annotated = 0
+    sec_count = 0
+    stats = Counter()
+
+    if num_workers > 1:
+        LMDBStore._instances.clear()
+        with mp.Pool(num_workers, initializer=_worker_init,
+                     initargs=(main_path, cadence_path)) as pool:
+            # Open main LMDB for writing AFTER pool creation
+            write_store = LMDBStore.open(main_path, readonly=False,
+                                         map_size=400 * 1024**3)
+            write_buf = {}
+            write_batch = 5000
+
+            def flush():
+                nonlocal sec_count
+                if not write_buf:
+                    return
+                with write_store.env.begin(db=write_store.main_db,
+                                           write=True) as txn:
+                    for fid, data in write_buf.items():
+                        write_store.put_sec(fid, data, txn=txn)
+                        sec_count += len(data.get('section_attrs', []))
+                write_buf.clear()
+
+            chunksize = max(1, min(200, total // num_workers // 4))
+            for fid, result in pool.imap_unordered(
+                _worker_fn, file_ids, chunksize=chunksize
+            ):
+                annotated += 1
+                stats['processed'] += 1
+                if result is not None:
+                    write_buf[fid] = result
+                else:
+                    stats['skipped'] += 1
+                if len(write_buf) >= write_batch:
+                    flush()
+                if annotated % 100000 == 0 or annotated == total:
+                    elapsed = time.time() - t0
+                    rate = annotated / elapsed if elapsed > 0 else 0
+                    eta = (total - annotated) / rate if rate > 0 else 0
+                    logger.info(
+                        f"  [{annotated}/{total}] "
+                        f"{100*annotated/total:.0f}% "
+                        f"({rate:.0f}/s, ETA {eta/60:.1f}min) "
+                        f"secs={sec_count}"
+                    )
+            flush()
+            write_store.close()
+    else:
+        _worker_init(main_path, cadence_path)
+        write_store = LMDBStore.open(main_path, readonly=False,
+                                     map_size=400 * 1024**3)
+        for i, fid in enumerate(file_ids):
+            fid, result = _worker_fn(fid)
+            annotated += 1
+            if result is not None:
+                with write_store.env.begin(db=write_store.main_db,
+                                           write=True) as txn:
+                    write_store.put_sec(fid, result, txn=txn)
+                    sec_count += len(result.get('section_attrs', []))
+            if (i + 1) % 10000 == 0:
+                logger.info(f"  [{i+1}/{total}] {100*(i+1)/total:.0f}%")
+        write_store.close()
+
+    elapsed = time.time() - t0
+    logger.info(f"完成: {annotated} 文件, {sec_count} 段落, "
+               f"耗时 {elapsed/60:.1f}min")
+
+
+def cmd_check(args):
+    from chopinote_dataset.lmdb_store import LMDBStore
+    import msgpack
+
+    store = LMDBStore.open(args.lmdb_path, readonly=True,
+                           map_size=400 * 1024**3)
+
+    with open(args.file_list) as f:
+        file_ids = [os.path.splitext(os.path.basename(l.strip()))[0]
+                    for l in f if l.strip()]
+
+    bars_per_sec = []
+    secs_per_file = []
+    has_sec = 0
+    total = len(file_ids)
+
+    for fid in file_ids:
+        data = store.get_sec(fid)
+        if data and data.get('section_attrs'):
+            has_sec += 1
+            attrs = data['section_attrs']
+            secs_per_file.append(len(attrs))
+            for a in attrs:
+                bars_per_sec.append(a.get('bars', 0))
+
+    store.close()
+
+    arr_sec = np.array(secs_per_file) if secs_per_file else np.array([0])
+    arr_bar = np.array(bars_per_sec) if bars_per_sec else np.array([0])
+    logger.info(f"文件: {total}, 有段落: {has_sec} ({100*has_sec/total:.1f}%)")
+    logger.info(f"Sections/file: mean={arr_sec.mean():.1f} median={np.median(arr_sec):.0f}")
+    logger.info(f"Bars/section: mean={arr_bar.mean():.1f} median={np.median(arr_bar):.0f} "
+               f"P10={np.percentile(arr_bar,10):.0f} P90={np.percentile(arr_bar,90):.0f}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description='段落重标注 v2')
+    sub = parser.add_subparsers(dest='command', required=True)
+
+    pa = sub.add_parser('annotate', help='执行标注')
+    pa.add_argument('--lmdb-path', required=True, help='主 LMDB')
+    pa.add_argument('--cadence-lmdb-path', required=True, help='终止式 LMDB')
+    pa.add_argument('--file-list', required=True)
+    pa.add_argument('--num-workers', type=int, default=8)
+
+    pc = sub.add_parser('check', help='检查统计')
+    pc.add_argument('--lmdb-path', required=True)
+    pc.add_argument('--file-list', required=True)
+
+    args = parser.parse_args()
+    if args.command == 'annotate':
+        cmd_annotate(args)
+    elif args.command == 'check':
+        cmd_check(args)
+
+
+if __name__ == '__main__':
+    main()

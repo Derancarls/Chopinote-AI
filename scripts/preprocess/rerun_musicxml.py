@@ -107,7 +107,7 @@ def run_musicxml():
         logger.warning("无 MusicXML 文件可处理")
         return
 
-    n_workers = min(cpu_count(), 25)
+    n_workers = min(cpu_count(), 23)
     logger.info(f"Worker: {n_workers}")
 
     converted = 0

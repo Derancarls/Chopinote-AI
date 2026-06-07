@@ -51,64 +51,64 @@ class _BaseREMI:
             return token_ids, metadata
         return token_ids
 
-    def _voice_split_piano(self, merged: list) -> list:
-        """v0.3.1: 钢琴 2-track → 四声部拆分。
+    def _split_to_four_voices(self, merged: list) -> list:
+        """v0.3.4: 全量四声部拆分 — 所有 raw 格式统一输出 SATB。
 
-        Right hand (sub=0) → Voice 0 (highest pitch) + Voice 1 (remaining)
-        Left hand  (sub=1) → Voice 3 (lowest pitch) + Voice 2 (remaining)
-        Single note per hand → only main voice, secondary voice silent.
+        每个 (measure, pos) 下按音高降序排列:
+          V0 = 最高音, V1 = 次高, V2 = 次低, V3 = 最低音
+        <4 音: 空缺声部插入 Rest 事件
+        >4 音: 第 5 音及之后合并到 V3 (最低声部)
 
-        只处理纯钢琴 (prog=0, exactly 2 subtracks) 数据。
-        非钢琴数据直接原样返回。
+        不再限制纯钢琴 — 所有轨统一处理。
         """
-        # 检查是否纯钢琴 2-track
-        programs = set()
-        subs = set()
-        for item in merged:
-            if item[5] in ('n', 'g'):
-                programs.add(item[2])
-                subs.add(item[3])
-        if programs != {0} or subs != {0, 1}:
-            return merged
-
-        # 收集每个 (measure, pos) 下的音符项索引
         from collections import defaultdict
-        pos_groups: dict = defaultdict(list)  # (m, pos) → [(idx, sub, pitch), ...]
 
+        # ── 第一遍: 按位置收集音符，按音高分配声部 ──
+        pos_groups: dict = defaultdict(list)  # (m, pos) → [(idx, pitch, prog), ...]
         for i, item in enumerate(merged):
             if item[5] not in ('n', 'g'):
                 continue
             _m, _pos, _prog, _sub, _pri, kind, data = item
             pitch = data[0] if kind == 'n' else data[1]
-            pos_groups[(_m, _pos)].append((i, _sub, pitch))
+            pos_groups[(_m, _pos)].append((i, pitch, _prog))
 
-        # 逐位置拆分
+        # 逐位置分配声部
         for (_m, _pos), notes in pos_groups.items():
-            right = [(i, s, p) for i, s, p in notes if s == 0]
-            left  = [(i, s, p) for i, s, p in notes if s == 1]
+            notes.sort(key=lambda x: x[1], reverse=True)  # 高→低
+            n = len(notes)
 
-            # 右手: 最高音 → Voice 0 (保持不变), 其余 → Voice 1
-            if right:
-                right.sort(key=lambda x: x[2], reverse=True)
-                for i, _s, _p in right[1:]:
-                    item = merged[i]
-                    merged[i] = (item[0], item[1], item[2], 1, item[4], item[5], item[6])
-
-            # 左手: 最低音 → Voice 3, 其余 → Voice 2
-            if left:
-                left.sort(key=lambda x: x[2])  # 低→高
-                # 最低音 → Voice 3
-                i, _s, _p = left[0]
+            # 分配规则: 按音高顺序映射到 V0-V3
+            if n >= 1:
+                i, _, _ = notes[0]
+                item = merged[i]
+                merged[i] = (item[0], item[1], item[2], 0, item[4], item[5], item[6])
+            if n >= 2:
+                i, _, _ = notes[1]
+                item = merged[i]
+                merged[i] = (item[0], item[1], item[2], 1, item[4], item[5], item[6])
+            if n >= 3:
+                i, _, _ = notes[2]
+                item = merged[i]
+                merged[i] = (item[0], item[1], item[2], 2, item[4], item[5], item[6])
+            if n >= 4:
+                i, _, _ = notes[3]
                 item = merged[i]
                 merged[i] = (item[0], item[1], item[2], 3, item[4], item[5], item[6])
-                # 其余 → Voice 2
-                for i, _s, _p in left[1:]:
-                    item = merged[i]
-                    merged[i] = (item[0], item[1], item[2], 2, item[4], item[5], item[6])
+            # >4 音符: 第 5 个及之后合并到 V3
+            for i, _, _prog in notes[4:]:
+                item = merged[i]
+                merged[i] = (item[0], item[1], item[2], 3, item[4], item[5], item[6])
 
-        # 重排序 (sub 值变更后 key 顺序需同步)
+        # v0.3.4: 不填 Rest——声部按需出现，空缺声部不出现在 token 序列
+        # 模型通过 voice_count_ids 感知活跃声部数
+
+        # 重排序: (measure, pos, prog, sub, priority)
         merged.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
         return merged
+
+    # Backward-compat alias
+    def _voice_split_piano(self, merged: list) -> list:
+        return self._split_to_four_voices(merged)
 
     def _assemble_events(self, merged: list, tonic_midi: int,
                          key_changes: list, key_name: str | None
@@ -178,15 +178,16 @@ class _BaseREMI:
                 pos = max(0, min(pos, self.grid_size - 1))
                 events.append((REMITokenizer.POSITION, pos))
                 cur_pos = pos
-                cur_program = -1
                 bass_pc = pos_bass.get((cur_measure, pos))
                 if bass_pc is not None:
                     events.append((REMITokenizer.BASS, bass_pc % 12))
 
-            if prog != cur_program or sub != cur_subtrack:
+            # v0.3.4: 声部在 bar 开头统一声明，bar 内只在 Program 变化时发射
+            if prog != cur_program:
                 events.append((REMITokenizer.PROGRAM, str(prog)))
-                events.append((REMITokenizer.VOICE, str(sub)))
                 cur_program = prog
+            if sub != cur_subtrack:
+                events.append((REMITokenizer.VOICE, str(sub)))
                 cur_subtrack = sub
 
             if kind == 'x':
