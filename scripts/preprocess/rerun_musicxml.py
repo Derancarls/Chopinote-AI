@@ -25,8 +25,8 @@ MUSICXML_DIRS = [
 
 def clean_old_musicxml():
     logger.info("清空旧 MusicXML token 和缓存...")
-    token_dir = f'{DATA_DIR}/tokens_v4'
-    meta_dir = f'{DATA_DIR}/metadata_v4'
+    token_dir = f'{DATA_DIR}/tokens_v0.3.4'
+    meta_dir = f'{DATA_DIR}/metadata_v0.3.4'
     os.makedirs(token_dir, exist_ok=True)
     os.makedirs(meta_dir, exist_ok=True)
 

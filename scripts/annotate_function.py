@@ -24,7 +24,7 @@
 
 用法:
   python scripts/annotate_function.py annotate \
-      --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v4.lmdb \
+      --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb \
       --num-workers 25
 """
 import sys, os, time, json, math, argparse, gc, multiprocessing as mp

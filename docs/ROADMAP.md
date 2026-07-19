@@ -590,7 +590,7 @@ chopin best.pt input.musicxml --random-seed            # 随机种子
 |---|------|------|
 | 1 | **Converter 四声部拆分**: `_voice_split_piano()` — converter.py + fast_converter.py, 右手高音→Voice0(主), 其余→Voice1(次); 左手低音→Voice3(主), 其余→Voice2(次); 单音不拆分 | ✅ |
 | 2 | **非钢琴数据映射**: 弦乐四重奏 1:1, 钢琴三重奏 Pno→V0/V3, 管弦按音区归类 | ❌ |
-| 3 | **数据重转换**: 全部 1.62M 文件用新 converter 重新生成 tokens_v4 | ⏳ 进行中 |
+| 3 | **数据重转换**: 全部 1.62M 文件用新 converter 重新生成 tokens_v0.3.4 | ⏳ 进行中 |
 | 4 | **验证**: 抽样 100 首检查 Voice 分布、和弦密集处四声部全活跃、单音处仅主轨 | ❌ |
 
 #### v0.3.1-data2 — 数据过滤 + 分级
@@ -716,7 +716,7 @@ chopin best.pt input.musicxml --random-seed            # 随机种子
 | 4 | v0.3.2-fix4 | Tonic token 剥离调式后缀 (Dm→D) |
 | 5 | v0.3.2-fix5 | Dynamic 记号规范化 (ppppp→pppp 等) |
 | 6 | v0.3.2-fix6 | Dynamic fallback — 标准记号直通, 非标准自动映射 |
-| 7 | v0.3.2-fix7 | **预处理路径全局迁移 v3→v4**: processor.py + fast_converter.py + dataset.py + generate_token_lengths.py + launch_control.py 全部 `tokens_v3`→`tokens_v4`; rerun_all_v4.sh 新增 token_lengths 步骤; CLAUDE.md 新增禁止自动提交 + 版本号规范; ROADMAP 新增考虑中的优化方向 |
+| 7 | v0.3.2-fix7 | **预处理路径全局迁移 v3→v4**: processor.py + fast_converter.py + dataset.py + generate_token_lengths.py + launch_control.py 全部 `tokens_v3`→`tokens_v0.3.4`; rerun_all_v4.sh 新增 token_lengths 步骤; CLAUDE.md 新增禁止自动提交 + 版本号规范; ROADMAP 新增考虑中的优化方向 |
 
 ---
 

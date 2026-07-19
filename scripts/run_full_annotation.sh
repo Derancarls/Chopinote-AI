@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 LOG=/root/autodl-tmp/pipeline_rerun.log
-DIR=/root/autodl-tmp/data/processed/tokens_v4
+DIR=/root/autodl-tmp/data/processed/tokens_v0.3.4
 echo "[$(date)] ===== 全量标注管线 =====" | tee -a $LOG
 echo "[$(date)] Stage 1/3: SSF → .ssf.json" | tee -a $LOG
 python /root/Chopinote-AI/scripts/generate_ssf.py annotate --input-dir $DIR --num-workers 25 >> $LOG 2>&1

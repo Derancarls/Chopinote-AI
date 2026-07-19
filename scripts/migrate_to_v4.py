@@ -12,7 +12,7 @@ v0.2.x → v0.3.0 .tokens 迁移脚本。
   <Chord X> / <Chord 7> / <Inv X> → 丢弃
   其他 token                → 原样保留
 
-用法: python scripts/migrate_to_v4.py --input-dir tokens_v3 --output-dir tokens_v4 --num-workers 16
+用法: python scripts/migrate_to_v4.py --input-dir tokens_v3 --output-dir tokens_v0.3.4 --num-workers 16
 """
 import os, sys, json, argparse, multiprocessing as mp
 from collections import Counter
@@ -233,7 +233,7 @@ def process_one(args):
 def main():
     ap = argparse.ArgumentParser(description='v0.2.x → v0.3.0 .tokens migration')
     ap.add_argument('--input-dir', default='/root/autodl-tmp/data/processed/tokens_v3')
-    ap.add_argument('--output-dir', default='/root/autodl-tmp/data/processed/tokens_v4')
+    ap.add_argument('--output-dir', default='/root/autodl-tmp/data/processed/tokens_v0.3.4')
     ap.add_argument('--num-workers', type=int, default=16)
     ap.add_argument('--dry-run', action='store_true')
     args = ap.parse_args()

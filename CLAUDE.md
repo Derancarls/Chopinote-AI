@@ -21,34 +21,46 @@ pip install -e .
 python -m pytest tests/ -v
 
 # data migration (v0.2.x → v0.3.0 token IDs, file-based)
-python scripts/migrate_to_v4.py --input-dir tokens_v3 --output-dir tokens_v4 --num-workers 16
+python scripts/migrate_to_v4.py --input-dir tokens_v3 --output-dir tokens_v0.3.4 --num-workers 16
 
 # ── LMDB 标注管线 (v0.3.3, 从 LMDB 读 → 写回 LMDB) ──
 
 # SSF annotation (三粒度 chroma 场: TonicField + LocalField + BeatField)
 python scripts/generate_ssf.py annotate \
-    --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v4.lmdb \
+    --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb \
     --num-workers 25
 
 # Figuration annotation (11 种钢琴织体, per-voice per-bar)
 python scripts/generate_fig.py annotate \
-    --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v4.lmdb \
+    --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb \
     --num-workers 16
 
 # Functional harmony annotation (v3: 尖锐模板 + ratio test, beat 级粒度)
 python scripts/annotate_function.py annotate \
-    --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v4.lmdb \
+    --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb \
     --num-workers 25
 
 # SSF annotation audit (10-sample spot check)
 python scripts/audit_ssf_sample.py \
-    --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v4.lmdb \
+    --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb \
     --num-samples 10
 
 # Fig + Func v3 combined audit (10 samples)
 python scripts/audit_fig_func_sample.py \
-    --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v4.lmdb \
+    --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb \
     --num-samples 10
+
+# Cadence annotation (终止式检测, 写入主 LMDB key v5:<id>:cadence)
+python scripts/annotate_cadence.py annotate \
+    --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb \
+    --file-list /root/autodl-tmp/data/processed/train.txt \
+    --num-workers 16
+
+# Section annotation v2 (段落划分, 读取主 LMDB 的 cadence, 写入 v5:<id>:sec)
+python scripts/annotate_sections_v2.py annotate \
+    --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb \
+    --file-list /root/autodl-tmp/data/processed/train.txt \
+    --num-workers 16
 
 # training (not yet run for v0.3.3)
 python scripts/train/run_curriculum_training.py \
@@ -97,8 +109,8 @@ python scripts/train/run_curriculum_training.py \
 ### LMDB Storage (v0.3.3)
 
 统一 LMDB 存储，消除 ~480 万个 JSON 文件:
-- **Path**: `/root/autodl-tmp/data/processed/lmdb/chopinote_v4.lmdb` (350GB map_size)
-- **Key format**: `v4:<file_id>:<dtype>` where dtype ∈ {tokens, len, sec, ssf, fig, func, meta}
+- **Path**: `/root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb` (350GB map_size)
+- **Key format**: `v5:<file_id>:<dtype>` where dtype ∈ {tokens, len, sec, ssf, fig, func, meta}
 - **Files**: 1.6M, **Keys**: 11.2M across 7 data types
 - **MVCC**: LMDB copy-on-write — concurrent readers OK, write transactions serialized
 - **Fork safety**: Pool must be created BEFORE write_store; workers open read-only LMDB once in initializer

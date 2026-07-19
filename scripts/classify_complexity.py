@@ -15,7 +15,7 @@ F1-F5 质量过滤:
 用法:
   # 扫描并分类
   python scripts/classify_complexity.py classify \
-      --input-dir /root/autodl-tmp/data/processed/tokens_v4 \
+      --input-dir /root/autodl-tmp/data/processed/tokens_v0.3.4 \
       --output /root/autodl-tmp/data/processed/complexity_labels.json \
       --num-workers 16
 
@@ -686,7 +686,7 @@ def main():
         epilog="""
 示例:
   python scripts/classify_complexity.py classify \\
-      --input-dir /root/autodl-tmp/data/processed/tokens_v4 \\
+      --input-dir /root/autodl-tmp/data/processed/tokens_v0.3.4 \\
       --output complexity_labels.json --num-workers 16
 
   python scripts/classify_complexity.py split \\

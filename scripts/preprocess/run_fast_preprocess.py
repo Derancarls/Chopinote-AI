@@ -35,14 +35,17 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# ── Converter version: bump when converter logic changes (forces re-conversion) ──
+CONVERTER_VERSION = 'v0.3.4'  # hand-based 4-voice split
+
 # ── Paths ──
 DATA_DISK = '/root/autodl-tmp'
 PROCESSED_DIR = os.path.join(DATA_DISK, 'data', 'processed')
-TOKEN_DIR = os.path.join(PROCESSED_DIR, 'tokens_v4')
-META_DIR = os.path.join(PROCESSED_DIR, 'metadata_v4')
-MANIFEST_DIR = os.path.join(PROCESSED_DIR, 'manifests_v4')
-STATE_FILE = os.path.join(PROCESSED_DIR, 'conversion_state_v4.json')
-PID_LOCK_PATH = os.path.join(PROCESSED_DIR, 'preprocess_v4.lock')
+TOKEN_DIR = os.path.join(PROCESSED_DIR, 'tokens_v0.3.4')
+META_DIR = os.path.join(PROCESSED_DIR, 'metadata_v0.3.4')
+MANIFEST_DIR = os.path.join(PROCESSED_DIR, 'manifests_v0.3.4')
+STATE_FILE = os.path.join(PROCESSED_DIR, 'conversion_state_v0.3.4.json')
+PID_LOCK_PATH = os.path.join(PROCESSED_DIR, 'preprocess_v0.3.4.lock')
 os.makedirs(TOKEN_DIR, exist_ok=True)
 os.makedirs(META_DIR, exist_ok=True)
 os.makedirs(MANIFEST_DIR, exist_ok=True)
@@ -124,7 +127,8 @@ def load_state() -> dict:
         except (json.JSONDecodeError, OSError):
             pass
     return {
-        'version': 4,
+        'state_version': CONVERTER_VERSION,
+        'version': 5,
         'last_updated': time.strftime('%Y-%m-%dT%H:%M:%S'),
         'datasets': {},
         'totals': {'converted': 0, 'duplicate_skip': 0, 'quality_skip': 0,
@@ -413,6 +417,13 @@ def main():
 
     # Load state
     state = load_state()
+    # Reset state if converter version changed
+    if state.get('state_version') != CONVERTER_VERSION:
+        logger.info(f"Converter version changed ({state.get('state_version')} → {CONVERTER_VERSION}), resetting state.")
+        # Remove stale state file so load_state() returns fresh default
+        if os.path.exists(STATE_FILE):
+            os.remove(STATE_FILE)
+        state = load_state()  # fresh default (CONVERTER_VERSION already set)
     prev_totals = state.get('totals', {})
     logger.info(f"Previous totals: {prev_totals}")
 

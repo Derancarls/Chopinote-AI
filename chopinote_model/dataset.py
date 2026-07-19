@@ -94,7 +94,41 @@ def _compute_dur_sat_ids(tokens: list[int], bar_token_id: int = 4) -> list[int]:
     return result
 
 
-def _compute_fig_ids(tokens: list[int], fig_data: Optional[dict]) -> list[int]:
+_CADENCE_NAME_TO_ID = {'PAC': 1, 'IAC': 2, 'HC': 3, 'DC': 4, 'PC': 5}
+
+
+def _compute_cadence_ids(tokens: list[int], cadence_data: Optional[dict],
+                          bar_token_id: int = 4) -> list[int]:
+    """v0.3.4: 计算 per-token cadence type (0=none, 1=PAC, 2=IAC, 3=HC, 4=DC, 5=PC)。
+
+    从 LMDB cadence 标注构建, cadence type 填充整个 bar (从 BAR token 到下一个 BAR)。
+    类 fig_ids — 侧信道注入，不走 token stream。
+    """
+    result = [0] * len(tokens)
+    if cadence_data is None:
+        return result
+
+    cadences = cadence_data.get('cadences', [])
+    if not cadences:
+        return result
+
+    bar_to_cadence: dict[int, int] = {}
+    for c in cadences:
+        bar_to_cadence[c['bar']] = _CADENCE_NAME_TO_ID.get(c.get('type', ''), 0)
+
+    bar_idx = -1
+    current_cadence = 0
+    for i, tid in enumerate(tokens):
+        if tid == bar_token_id:
+            bar_idx += 1
+            current_cadence = bar_to_cadence.get(bar_idx, 0)
+        result[i] = current_cadence
+
+    return result
+
+
+def _compute_fig_ids(tokens: list[int], fig_data: Optional[dict],
+                     bar_token_id: int = 4) -> list[int]:
     """v0.3.4: 计算 per-token fig type (0=none, 1-11=织体类型)。
 
     从 LMDB fig 标注 (bar_figs: {bar: {voice: type}}) 构建，
@@ -120,7 +154,7 @@ def _compute_fig_ids(tokens: list[int], fig_data: Optional[dict]) -> list[int]:
     current_fig = 0  # 当前声部的 fig type
 
     for i, tid in enumerate(tokens):
-        if tid == 4:  # BAR
+        if tid == bar_token_id:
             bar_idx += 1
             continue
         # Voice token: 更新 current_voice + 填入该声部 fig type
@@ -226,7 +260,7 @@ class TokenDataset(Dataset):
             data_dir: 数据根目录（用于解析相对路径）
             max_seq_len: 每个样本的最大 token 数
             use_lmdb: 启用 LMDB 模式
-            lmdb_path: LMDB 路径 (默认: {data_dir}/lmdb/chopinote_v4.lmdb)
+            lmdb_path: LMDB 路径 (默认: {data_dir}/lmdb/chopinote_v0.3.4.lmdb)
         """
         self.max_seq_len = max_seq_len
         self.data_dir = Path(data_dir)
@@ -243,7 +277,7 @@ class TokenDataset(Dataset):
         if use_lmdb:
             from chopinote_dataset.lmdb_store import LMDBStore
             if lmdb_path is None:
-                lmdb_path = str(self.data_dir / 'lmdb' / 'chopinote_v4.lmdb')
+                lmdb_path = str(self.data_dir / 'lmdb' / 'chopinote_v0.3.4.lmdb')
             self.lmdb = LMDBStore.open(lmdb_path, readonly=True)
 
             # file_ids 来自路径 basename 去后缀
@@ -271,13 +305,14 @@ class TokenDataset(Dataset):
             self._cache_ssf: OrderedDict[int, dict] = OrderedDict()
             self._cache_func: OrderedDict[int, dict] = OrderedDict()
             self._cache_fig: OrderedDict[int, dict] = OrderedDict()
+            self._cache_cadence: OrderedDict[int, dict] = OrderedDict()
             self._cache_max = 128
             return  # LMDB 模式初始化完成
 
         # ── 文件模式 (原有逻辑) ──
         # 加载 token 长度索引（由预处理生成的 token_lengths.json）
         index_path = self.data_dir / 'token_lengths.json'
-        meta_dir = self.data_dir / 'metadata_v4'
+        meta_dir = self.data_dir / 'metadata_v0.3.4'
         if index_path.exists():
             import gc
             with open(index_path, 'r') as fh:
@@ -342,7 +377,7 @@ class TokenDataset(Dataset):
 
     def _resolve_path(self, file_path: str) -> Path:
         """将 split 文件中的路径解析为实际 token 文件路径。"""
-        path = self.data_dir / 'tokens_v4' / Path(file_path).name
+        path = self.data_dir / 'tokens_v0.3.4' / Path(file_path).name
         if not path.exists():
             fallback = Path(file_path)
             if not fallback.is_absolute():
@@ -456,6 +491,21 @@ class TokenDataset(Dataset):
             self._cache_fig.move_to_end(fid)
             if len(self._cache_fig) > self._cache_max:
                 self._cache_fig.popitem(last=False)
+        return data
+
+    def _load_cadence_data(self, file_idx: int) -> Optional[dict]:
+        """加载终止式标注 (v0.3.4)。per-bar cadence type。"""
+        if not self.use_lmdb:
+            return None
+        fid = self.file_ids[file_idx]
+        if fid in self._cache_cadence:
+            return self._cache_cadence[fid]
+        data = self.lmdb.get_cadence(fid)
+        if data is not None:
+            self._cache_cadence[fid] = data
+            self._cache_cadence.move_to_end(fid)
+            if len(self._cache_cadence) > self._cache_max:
+                self._cache_cadence.popitem(last=False)
         return data
 
     def __getitem__(self, idx: int) -> dict:
@@ -671,7 +721,19 @@ class TokenDataset(Dataset):
             fig_slice = fig_full[:T]
         fig_ids = torch.tensor(fig_slice, dtype=torch.long)
 
-        return {
+        # ── 终止式 ID (v0.3.4): 从 LMDB cadence 标注构建侧信道 ─
+        cadence_data = self._load_cadence_data(file_idx)
+        if cadence_data is not None:
+            cadence_full = _compute_cadence_ids(tokens, cadence_data)
+            if start > 0:
+                cad_slice = cadence_full[start:start + T + 1][:-1]
+            else:
+                cad_slice = cadence_full[:T]
+            cadence_ids = torch.tensor(cad_slice, dtype=torch.long)
+        else:
+            cadence_ids = None
+
+        result = {
             'input_ids': input_ids,
             'labels': labels,
             'attention_mask': attention_mask,
@@ -689,6 +751,9 @@ class TokenDataset(Dataset):
             'func_bar_ids': func_bar_ids,
             'func_beat_ids': func_beat_ids,
         }
+        if cadence_ids is not None:
+            result['cadence_ids'] = cadence_ids
+        return result
 
 
 def collate_fn(batch: list[dict]) -> dict:
@@ -740,6 +805,11 @@ def collate_fn(batch: list[dict]) -> dict:
         result['fig_ids'] = torch.nn.utils.rnn.pad_sequence(
             [b['fig_ids'] for b in batch], batch_first=True, padding_value=0)
 
+    # ── 终止式 ID 字段 padding (v0.3.4) ─────────────────────
+    if 'cadence_ids' in batch[0]:
+        result['cadence_ids'] = torch.nn.utils.rnn.pad_sequence(
+            [b['cadence_ids'] for b in batch], batch_first=True, padding_value=0)
+
     # ── 功能化和声字段 padding (三粒度) ────────────────────────
     if 'func_sec_ids' in batch[0]:
         result['func_sec_ids'] = torch.nn.utils.rnn.pad_sequence(
@@ -781,7 +851,7 @@ def create_dataloader(split_file: str, data_dir: str = 'data/processed',
 
     Args:
         use_lmdb: 使用 LMDB 模式 (消除 4 次 open/json.load per sample)
-        lmdb_path: LMDB 路径，默认 {data_dir}/lmdb/chopinote_v4.lmdb
+        lmdb_path: LMDB 路径，默认 {data_dir}/lmdb/chopinote_v0.3.4.lmdb
     """
     dataset = TokenDataset(split_file, data_dir, max_seq_len,
                            use_lmdb=use_lmdb, lmdb_path=lmdb_path)

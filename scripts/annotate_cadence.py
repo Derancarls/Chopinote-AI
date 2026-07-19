@@ -6,11 +6,11 @@
   - Cross-bar (跨小节):  bar N 末拍 D → bar N+1 首拍 T
 
 输入: 主 LMDB (func v3 beat_funcs + SSF beat_fields)
-输出: 独立终止式 LMDB (<主LMDB路径>_cadence), key v4:<file_id>:cadence (msgpack)
+输出: 主 LMDB, key v5:<file_id>:cadence (msgpack)
 
 用法:
     python scripts/annotate_cadence.py annotate \\
-        --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v4.lmdb \\
+        --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb \\
         --file-list /root/autodl-tmp/data/processed/train.txt \\
         --num-workers 16
 """
@@ -333,8 +333,6 @@ def _worker_fn(file_id: str) -> tuple:
 
 def cmd_annotate(args):
     lmdb_path = args.lmdb_path
-    cadence_lmdb_path = args.cadence_lmdb_path or (lmdb_path.rstrip('/') + '_cadence')
-    cadence_map_size = args.cadence_map_size * 1024**3
     num_workers = args.num_workers
 
     with open(args.file_list) as f:
@@ -344,22 +342,21 @@ def cmd_annotate(args):
     total = len(file_ids)
     logger.info(f"文件总数: {total}, workers: {num_workers}")
     logger.info(f"主 LMDB: {lmdb_path}")
-    logger.info(f"终止式 LMDB: {cadence_lmdb_path} ({args.cadence_map_size} GB)")
 
     from chopinote_dataset.lmdb_store import LMDBStore
 
     # Skip already-annotated files (if not --force)
-    if not args.force and os.path.exists(cadence_lmdb_path):
+    if not args.force and os.path.exists(lmdb_path):
         LMDBStore._instances.clear()
-        cs = LMDBStore.open(cadence_lmdb_path, readonly=True, map_size=cadence_map_size)
+        ms = LMDBStore.open(lmdb_path, readonly=True, map_size=400 * 1024**3)
         skipped = 0
         new_ids = []
         for fid in file_ids:
-            if cs.has(fid, 'cadence'):
+            if ms.has(fid, 'cadence'):
                 skipped += 1
             else:
                 new_ids.append(fid)
-        cs.close()
+        ms.close()
         LMDBStore._instances.clear()
         if skipped:
             logger.info(f"跳过已有: {skipped}, 待处理: {len(new_ids)}")
@@ -369,32 +366,32 @@ def cmd_annotate(args):
         logger.info("没有需要处理的文件")
         return
 
-    # 创建独立终止式 LMDB
-    LMDBStore._instances.clear()
-    os.makedirs(os.path.dirname(cadence_lmdb_path) or '.', exist_ok=True)
-    cadence_store = LMDBStore.open(cadence_lmdb_path, readonly=False,
-                                   map_size=cadence_map_size)
-
     t0 = time.time()
     annotated = 0
     cadence_total = 0
     write_buf: dict[str, dict] = {}
-
-    def flush():
-        nonlocal cadence_total
-        if not write_buf:
-            return
-        with cadence_store.env.begin(db=cadence_store.main_db, write=True) as txn:
-            for fid, data in write_buf.items():
-                cadence_store.put_cadence(fid, data, txn=txn)
-                cadence_total += len(data.get('cadences', []))
-        write_buf.clear()
+    write_store = None
 
     if num_workers > 1:
-        # Fork workers FIRST (before main process opens LMDB)
+        # Fork workers FIRST, then open main LMDB for writing
         LMDBStore._instances.clear()
         with multiprocessing.Pool(num_workers, initializer=_worker_init,
                                   initargs=(lmdb_path,)) as pool:
+            # Open write store AFTER pool creation (fork safety)
+            LMDBStore._instances.clear()
+            write_store = LMDBStore.open(lmdb_path, readonly=False,
+                                          map_size=400 * 1024**3)
+
+            def flush():
+                nonlocal cadence_total
+                if not write_buf:
+                    return
+                with write_store.env.begin(db=write_store.main_db, write=True) as txn:
+                    for fid, data in write_buf.items():
+                        write_store.put_cadence(fid, data, txn=txn)
+                        cadence_total += len(data.get('cadences', []))
+                write_buf.clear()
+
             chunksize = max(1, min(500, len(file_ids) // num_workers // 4))
             for fid, result in pool.imap_unordered(_worker_fn, file_ids, chunksize=chunksize):
                 annotated += 1
@@ -410,9 +407,20 @@ def cmd_annotate(args):
                                f"{100*annotated/len(file_ids):.0f}% "
                                f"({rate:.0f}/s, ETA {eta/60:.1f}min)")
     else:
-        # Single-process: open main LMDB read-only
+        # Single-process: open main LMDB for reading+writing
         LMDBStore._instances.clear()
-        main_store = LMDBStore.open(lmdb_path, readonly=True, map_size=400*1024**3)
+        main_store = LMDBStore.open(lmdb_path, readonly=False, map_size=400*1024**3)
+
+        def flush():
+            nonlocal cadence_total
+            if not write_buf:
+                return
+            with main_store.env.begin(db=main_store.main_db, write=True) as txn:
+                for fid, data in write_buf.items():
+                    main_store.put_cadence(fid, data, txn=txn)
+                    cadence_total += len(data.get('cadences', []))
+            write_buf.clear()
+
         for i, fid in enumerate(file_ids):
             try:
                 result = annotate_file(main_store, fid)
@@ -426,10 +434,12 @@ def cmd_annotate(args):
                 flush()
             if (i + 1) % 10000 == 0:
                 logger.info(f"  [{i+1}/{len(file_ids)}] {100*(i+1)/len(file_ids):.0f}%")
-        main_store.close()
 
     flush()
-    cadence_store.close()
+    if write_store is not None:
+        write_store.close()
+    elif num_workers <= 1:
+        main_store.close()
 
     elapsed = time.time() - t0
     logger.info(f"完成: {annotated}/{len(file_ids)} 文件, "
@@ -438,7 +448,7 @@ def cmd_annotate(args):
 
 def cmd_check(args):
     from chopinote_dataset.lmdb_store import LMDBStore
-    store = LMDBStore.open(args.lmdb_path, readonly=True, map_size=50*1024**3)
+    store = LMDBStore.open(args.lmdb_path, readonly=True, map_size=400 * 1024**3)
 
     with open(args.file_list) as f:
         file_ids = [os.path.splitext(os.path.basename(l.strip()))[0]
@@ -478,15 +488,13 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
 
     pa = sub.add_parser('annotate', help='执行标注')
-    pa.add_argument('--lmdb-path', required=True, help='主 LMDB (读 func/ssf)')
-    pa.add_argument('--cadence-lmdb-path', default=None, help='终止式 LMDB 路径')
-    pa.add_argument('--cadence-map-size', type=int, default=5, help='终止式 LMDB GB')
+    pa.add_argument('--lmdb-path', required=True, help='主 LMDB 路径 (读写)')
     pa.add_argument('--file-list', required=True)
     pa.add_argument('--num-workers', type=int, default=8)
     pa.add_argument('--force', action='store_true', help='覆盖已有')
 
     pc = sub.add_parser('check', help='检查统计')
-    pc.add_argument('--lmdb-path', required=True, help='终止式 LMDB 路径')
+    pc.add_argument('--lmdb-path', required=True, help='主 LMDB 路径')
     pc.add_argument('--file-list', required=True)
 
     args = parser.parse_args()

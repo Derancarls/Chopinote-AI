@@ -46,7 +46,7 @@ import numpy as np
 import torch
 
 # ── Constants ──────────────────────────────────────────────────
-VERSION = 4  # Current data version (matches tokens_v4)
+VERSION = 5  # Current data version (matches tokens_v0.3.4)
 
 # Named database names
 DB_MAIN = b'__main__'
@@ -75,11 +75,14 @@ def _decode_len(data: bytes) -> int:
 class LMDBStore:
     """Versioned LMDB storage for Chopinote-AI data pipeline."""
 
+    _instances: set = set()
+
     def __init__(self, env: lmdb.Environment, main_db, level_db, readonly: bool = True):
         self.env = env
         self.main_db = main_db
         self.level_db = level_db
         self.readonly = readonly
+        LMDBStore._instances.add(self)
 
     # ── Factory methods ────────────────────────────────────────
 
@@ -141,6 +144,7 @@ class LMDBStore:
         if self.env is not None:
             self.env.close()
             self.env = None
+        LMDBStore._instances.discard(self)
 
     # ── Key helpers ─────────────────────────────────────────────
 
@@ -266,6 +270,20 @@ class LMDBStore:
         else:
             with self.env.begin(db=self.main_db, write=True) as t:
                 self._txn_put(t, file_id, 'func', data, version)
+
+    def put_fig(self, file_id: str, data: dict, txn=None, version: int = VERSION):
+        if txn is not None:
+            self._txn_put(txn, file_id, 'fig', data, version)
+        else:
+            with self.env.begin(db=self.main_db, write=True) as t:
+                self._txn_put(t, file_id, 'fig', data, version)
+
+    def put_cadence(self, file_id: str, data: dict, txn=None, version: int = VERSION):
+        if txn is not None:
+            self._txn_put(txn, file_id, 'cadence', data, version)
+        else:
+            with self.env.begin(db=self.main_db, write=True) as t:
+                self._txn_put(t, file_id, 'cadence', data, version)
 
     def put_meta(self, file_id: str, data: dict, txn=None, version: int = VERSION):
         if txn is not None:

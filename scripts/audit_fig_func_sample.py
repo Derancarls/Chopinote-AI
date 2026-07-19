@@ -4,7 +4,7 @@ Fig + Func 标注精度审计 — 随机抽样 10 首，独立重算后对比。
 
 用法:
   python scripts/audit_fig_func_sample.py \
-      --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v4.lmdb \
+      --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb \
       --num-samples 10
 """
 import sys, os, json, math, random, argparse, struct

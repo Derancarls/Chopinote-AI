@@ -17,7 +17,7 @@ Figuration 标注脚本 — v0.3.3 LMDB 版。
 
 用法:
   python scripts/generate_fig.py annotate \
-      --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v4.lmdb \
+      --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb \
       --num-workers 16
 """
 import gc, os, sys, json, argparse, time, multiprocessing as mp
@@ -448,7 +448,10 @@ def _flush_batch(store, batch: list):
         return
     with store.env.begin(db=store.main_db, write=True) as txn:
         for fid, dtype, data in batch:
-            store._txn_put(txn, fid, dtype, data)
+            if dtype == 'fig':
+                store.put_fig(fid, data, txn=txn)
+            else:
+                store._txn_put(txn, fid, dtype, data)
 
 
 if __name__ == '__main__':

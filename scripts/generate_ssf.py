@@ -11,7 +11,7 @@ SSF 编码规则 (主音锚定):
 
 用法:
   python scripts/generate_ssf.py annotate \
-      --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v4.lmdb \
+      --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb \
       --num-workers 25
 """
 import gc, os, sys, json, argparse, time, multiprocessing as mp

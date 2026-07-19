@@ -526,10 +526,14 @@ class FastMIDIToREMI:
 
     @staticmethod
     def _voice_split_piano_notes(pos_notes: dict) -> dict:
-        """v0.3.4: 全量四声部拆分 — 按音高分配 V0(最高)→V1→V2→V3(最低)。
+        """v0.3.4: Hand-aware 四声部拆分 — 利用 MIDI channel (sub) 区分左右手。
 
-        所有文件统一处理，不再限制纯钢琴 2-track。
-        >4 音符时合并到 V3。
+        多 sub 位置（双手同时存在）:
+          - 高音 sub (通常右手) → V0(最高音) + V1(其余)
+          - 低音 sub (通常左手) → V3(最低音) + V2(其余)
+
+        单 sub / 单手位置: pitch-rank fallback → V0>V1>V2>V3。
+        单音 → V0。
         """
         for pos, notes in pos_notes.items():
             if len(notes) <= 1:
@@ -541,19 +545,64 @@ class FastMIDIToREMI:
                 pos_notes[pos] = new_notes
                 continue
 
-            # 按音高降序排列
-            sorted_notes = sorted(notes, key=lambda x: x[2], reverse=True)
-            new_notes = []
-            for rank, (prog, _sub, pitch, vl, dur, gr) in enumerate(sorted_notes):
-                if rank == 0:
-                    new_notes.append((prog, 0, pitch, vl, dur, gr))
-                elif rank == 1:
-                    new_notes.append((prog, 1, pitch, vl, dur, gr))
-                elif rank == 2:
-                    new_notes.append((prog, 2, pitch, vl, dur, gr))
-                else:
-                    # ≥4 音符 → 全进 V3
-                    new_notes.append((prog, 3, pitch, vl, dur, gr))
+            # 按 sub 分组
+            sub_groups: dict[int, list] = {}
+            for n in notes:
+                sub_groups.setdefault(n[1], []).append(n)
+
+            if len(sub_groups) >= 2:
+                # ── 多手: hand-based split ─────────────────────
+                # 按平均音高确定左右手: 高音→右手(V0/V1), 低音→左手(V2/V3)
+                sub_avg = {}
+                for s, g in sub_groups.items():
+                    sub_avg[s] = sum(n[2] for n in g) / len(g)
+                # 按平均音高降序排列 sub
+                sorted_subs = sorted(sub_avg, key=lambda s: sub_avg[s], reverse=True)
+                right_sub = sorted_subs[0]   # 高音 sub → 右手 → V0+V1
+                left_sub = sorted_subs[-1]   # 低音 sub → 左手 → V2+V3
+
+                new_notes = []
+
+                # 右手: 最高音→V0, 其余→V1
+                right_notes = sorted(sub_groups[right_sub],
+                                     key=lambda x: x[2], reverse=True)
+                new_notes.append(
+                    (right_notes[0][0], 0, right_notes[0][2],
+                     right_notes[0][3], right_notes[0][4], right_notes[0][5]))
+                for n in right_notes[1:]:
+                    new_notes.append((n[0], 1, n[2], n[3], n[4], n[5]))
+
+                # 左手: 最低音→V3, 其余→V2
+                left_notes = sorted(sub_groups[left_sub],
+                                    key=lambda x: x[2])  # 升序, 最低在前
+                new_notes.append(
+                    (left_notes[0][0], 3, left_notes[0][2],
+                     left_notes[0][3], left_notes[0][4], left_notes[0][5]))
+                for n in left_notes[1:]:
+                    new_notes.append((n[0], 2, n[2], n[3], n[4], n[5]))
+
+                # 中间额外 sub (弦乐室内乐等): 按音高就近分配
+                for s in sorted_subs[1:-1]:
+                    for n in sub_groups[s]:
+                        if n[2] >= sub_avg[right_sub] - 12:
+                            new_notes.append((n[0], 1, n[2], n[3], n[4], n[5]))
+                        else:
+                            new_notes.append((n[0], 2, n[2], n[3], n[4], n[5]))
+            else:
+                # ── 单手: pitch-rank fallback ──────────────────
+                sorted_notes = sorted(notes, key=lambda x: x[2], reverse=True)
+                new_notes = []
+                for rank, (prog, _sub, pitch, vl, dur, gr) in enumerate(sorted_notes):
+                    if rank == 0:
+                        v = 0
+                    elif rank == 1:
+                        v = 1
+                    elif rank == 2:
+                        v = 2
+                    else:
+                        # ≥4 notes → 全进 V3
+                        v = 3
+                    new_notes.append((prog, v, pitch, vl, dur, gr))
 
             new_notes.sort(key=lambda x: (x[0], x[1]))
             pos_notes[pos] = new_notes
@@ -692,8 +741,8 @@ def process_midi_file_fast(file_path: str, output_dir: str,
 
     # Generate file paths
     fid = generate_file_id(file_path)
-    token_path = os.path.join(output_dir, "tokens_v4", f"{fid}.tokens")
-    meta_path = os.path.join(output_dir, "metadata_v4", f"{fid}.meta.json")
+    token_path = os.path.join(output_dir, "tokens_v0.3.4", f"{fid}.tokens")
+    meta_path = os.path.join(output_dir, "metadata_v0.3.4", f"{fid}.meta.json")
     os.makedirs(os.path.dirname(token_path), exist_ok=True)
     os.makedirs(os.path.dirname(meta_path), exist_ok=True)
 

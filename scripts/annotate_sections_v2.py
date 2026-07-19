@@ -5,13 +5,12 @@ Tier 1 (最强): 原始谱面记号 — Repeat start/end, Jump da_capo/fine/segn
 Tier 2 (核心): 终止式 — PAC(强) > IAC/HC(中) > DC/PC(弱)
 Tier 3 (补漏): 调性变化 / 密度突变 / 速度变化 / 休止间隔
 
-输入: 主 LMDB (tokens) + 终止式 LMDB (cadence) + SSF (beat_fields)
-输出: 主 LMDB key v4:<file_id>:sec (覆盖旧版)
+输入: 主 LMDB (tokens + cadence + SSF beat_fields)
+输出: 主 LMDB key v5:<file_id>:sec (覆盖旧版)
 
 用法:
     python scripts/annotate_sections_v2.py annotate \
-        --lmdb-path /.../chopinote_v4.lmdb \
-        --cadence-lmdb-path /.../chopinote_v4.lmdb_cadence \
+        --lmdb-path /.../chopinote_v0.3.4.lmdb \
         --file-list /.../train.txt \
         --num-workers 16
 """
@@ -217,7 +216,7 @@ def _viterbi_segmentation(signal: np.ndarray,
     return boundaries
 
 
-def annotate_file(file_id: str, main_store, cadence_store) -> Optional[dict]:
+def annotate_file(file_id: str, main_store) -> Optional[dict]:
     """标注单个文件的段落结构。
 
     Returns: sec dict for LMDB, or None.
@@ -242,12 +241,11 @@ def annotate_file(file_id: str, main_store, cadence_store) -> Optional[dict]:
     if n_bars < MIN_SECTION_BARS * 2:
         return _single_section(n_bars)
 
-    # 读 cadence
+    # 读 cadence (v0.3.4: 从主 LMDB 读取)
     cadences = []
-    if cadence_store:
-        cad_data = cadence_store.get_cadence(file_id)
-        if cad_data:
-            cadences = cad_data.get('cadences', [])
+    cad_data = main_store.get_cadence(file_id)
+    if cad_data:
+        cadences = cad_data.get('cadences', [])
 
     # 读旧 SSF TonicField + section_boundaries (用于 Tier 3 调性变化）
     import msgpack
@@ -305,23 +303,18 @@ def _single_section(n_bars: int) -> dict:
 #  Worker
 # ═══════════════════════════════════════════════════════════════
 
-def _worker_init(main_lmdb_path: str, cadence_lmdb_path: str):
-    global _worker_main, _worker_cadence
+def _worker_init(main_lmdb_path: str):
+    global _worker_main
     from chopinote_dataset.lmdb_store import LMDBStore
     LMDBStore._instances.clear()
     _worker_main = LMDBStore.open(main_lmdb_path, readonly=True,
                                   map_size=400 * 1024**3)
-    if cadence_lmdb_path and os.path.exists(cadence_lmdb_path):
-        _worker_cadence = LMDBStore.open(cadence_lmdb_path, readonly=True,
-                                         map_size=20 * 1024**3)
-    else:
-        _worker_cadence = None
 
 
 def _worker_fn(file_id: str) -> tuple:
-    global _worker_main, _worker_cadence
+    global _worker_main
     try:
-        result = annotate_file(file_id, _worker_main, _worker_cadence)
+        result = annotate_file(file_id, _worker_main)
         return (file_id, result)
     except Exception as e:
         logger.warning(f"Worker error {file_id}: {e}")
@@ -334,7 +327,6 @@ def _worker_fn(file_id: str) -> tuple:
 
 def cmd_annotate(args):
     main_path = args.lmdb_path
-    cadence_path = args.cadence_lmdb_path
     num_workers = args.num_workers
 
     with open(args.file_list) as f:
@@ -344,7 +336,6 @@ def cmd_annotate(args):
     total = len(file_ids)
     logger.info(f"文件: {total}, workers: {num_workers}")
     logger.info(f"主 LMDB: {main_path}")
-    logger.info(f"终止式 LMDB: {cadence_path}")
 
     from chopinote_dataset.lmdb_store import LMDBStore
     import multiprocessing as mp
@@ -357,7 +348,7 @@ def cmd_annotate(args):
     if num_workers > 1:
         LMDBStore._instances.clear()
         with mp.Pool(num_workers, initializer=_worker_init,
-                     initargs=(main_path, cadence_path)) as pool:
+                     initargs=(main_path,)) as pool:
             # Open main LMDB for writing AFTER pool creation
             write_store = LMDBStore.open(main_path, readonly=False,
                                          map_size=400 * 1024**3)
@@ -400,7 +391,7 @@ def cmd_annotate(args):
             flush()
             write_store.close()
     else:
-        _worker_init(main_path, cadence_path)
+        _worker_init(main_path)
         write_store = LMDBStore.open(main_path, readonly=False,
                                      map_size=400 * 1024**3)
         for i, fid in enumerate(file_ids):
@@ -460,8 +451,7 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
 
     pa = sub.add_parser('annotate', help='执行标注')
-    pa.add_argument('--lmdb-path', required=True, help='主 LMDB')
-    pa.add_argument('--cadence-lmdb-path', required=True, help='终止式 LMDB')
+    pa.add_argument('--lmdb-path', required=True, help='主 LMDB (读写, 含 cadence)')
     pa.add_argument('--file-list', required=True)
     pa.add_argument('--num-workers', type=int, default=8)
 

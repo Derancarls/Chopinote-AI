@@ -566,17 +566,23 @@ class MusicTransformer(nn.Module):
     # _build_fig_ids removed in v0.3.2-gen5 — replaced by _build_voicefig_ids above
 
     def _build_cadence_ids(self, input_ids):
-        """扫描 token 序列, 返回每个位置的 cadence_type_id (0=none, 1-5=PAC/IAC/HC/DC/PC)。"""
+        """扫描 token 序列, 返回每个位置的 cadence_type_id (0=none, 1-5=PAC/IAC/HC/DC/PC)。
+
+        匹配侧信道语义: BAR token 重置当前终止式, <Cad X> token 设置类型,
+        该 bar 内后续所有位置继承该类型 (直到下一个 BAR)。"""
         B, T = input_ids.shape
         cad_ids = torch.zeros(B, T, dtype=torch.long, device=input_ids.device)
         for b in range(B):
             current = 0
             for t in range(T):
                 tid = input_ids[b, t].item()
-                for ci, ctid in enumerate(self.cadence_tids):
-                    if tid == ctid:
-                        current = ci  # 0-based
-                        break
+                if tid == 4:  # BAR: reset cadence for new bar
+                    current = 0
+                else:
+                    for ci, ctid in enumerate(self.cadence_tids):
+                        if tid == ctid:
+                            current = ci
+                            break
                 cad_ids[b, t] = current
         return cad_ids
 
@@ -642,6 +648,7 @@ class MusicTransformer(nn.Module):
                 measure_in_section_ids: Optional[torch.Tensor] = None,
                 dur_sat_ids: Optional[torch.Tensor] = None,
                 fig_ids: Optional[torch.Tensor] = None,
+                cadence_ids: Optional[torch.Tensor] = None,
                 func_sec_ids: Optional[torch.Tensor] = None,
                 func_bar_ids: Optional[torch.Tensor] = None,
                 func_beat_ids: Optional[torch.Tensor] = None,
@@ -728,9 +735,15 @@ class MusicTransformer(nn.Module):
                 fig_ids = self._build_voicefig_ids(input_ids[:, -T:])
             x = x + self.fig_embedding(fig_ids)
 
-        # ── Cadence embedding ────────────────────────────────────
+        # ── Cadence embedding (v0.3.4: side-channel from dataset) ─
         if self.config.use_cadence:
-            cadence_ids = self._build_cadence_ids(input_ids[:, -T:])
+            if cadence_ids is not None:
+                if cadence_ids.ndim == 1:
+                    cadence_ids = cadence_ids.unsqueeze(0)
+                cadence_ids = cadence_ids[:, -T:]
+            else:
+                # Fallback: scan token stream (推理时使用)
+                cadence_ids = self._build_cadence_ids(input_ids[:, -T:])
             x = x + self.cadence_embedding(cadence_ids)
 
         # ── DurSat (Duration Saturation) embedding ────────────────

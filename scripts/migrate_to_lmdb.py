@@ -260,7 +260,7 @@ def main():
 
     p2 = sub.add_parser('verify')
     p2.add_argument('--lmdb-path', required=True)
-    p2.add_argument('--tokens-dir', default='/root/autodl-tmp/data/processed/tokens_v4')
+    p2.add_argument('--tokens-dir', default='/root/autodl-tmp/data/processed/tokens_v0.3.4')
     p2.add_argument('--sample-rate', type=float, default=0.001)
 
     p3 = sub.add_parser('build-indices')
@@ -276,7 +276,7 @@ def main():
             args.ssf_dir = args.tokens_dir
         if args.metadata_dir is None:
             args.metadata_dir = os.path.join(
-                os.path.dirname(os.path.dirname(args.tokens_dir)), 'metadata_v4')
+                os.path.dirname(os.path.dirname(args.tokens_dir)), 'metadata_v0.3.4')
         cmd_migrate(args)
     elif args.command == 'verify':
         cmd_verify(args)
