@@ -1090,6 +1090,8 @@ class Trainer:
                     model_kwargs['dur_sat_ids'] = batch['dur_sat_ids'].to(self.device)
                 if self.model_config.use_figuration and 'fig_ids' in batch:
                     model_kwargs['fig_ids'] = batch['fig_ids'].to(self.device)
+                if self.model_config.use_cadence and 'cadence_ids' in batch:
+                    model_kwargs['cadence_ids'] = batch['cadence_ids'].to(self.device)
                 if self.model_config.use_func_section and 'func_sec_ids' in batch:
                     model_kwargs['func_sec_ids'] = batch['func_sec_ids'].to(self.device)
                 if self.model_config.use_func_bar and 'func_bar_ids' in batch:

@@ -110,8 +110,8 @@ python scripts/train/run_curriculum_training.py \
 
 统一 LMDB 存储，消除 ~480 万个 JSON 文件:
 - **Path**: `/root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb` (350GB map_size)
-- **Key format**: `v5:<file_id>:<dtype>` where dtype ∈ {tokens, len, sec, ssf, fig, func, meta}
-- **Files**: 1.6M, **Keys**: 11.2M across 7 data types
+- **Key format**: `v5:<file_id>:<dtype>` where dtype ∈ {tokens, len, sec, ssf, fig, func, meta, cadence}
+- **Files**: 1.6M, **Keys**: 11.2M across 8 data types
 - **MVCC**: LMDB copy-on-write — concurrent readers OK, write transactions serialized
 - **Fork safety**: Pool must be created BEFORE write_store; workers open read-only LMDB once in initializer
 - **Chunked imap**: `WRITE_CHUNK=100000` prevents `pool.imap_unordered` internal queue explosion
