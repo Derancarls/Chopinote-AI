@@ -526,7 +526,10 @@ class FastMIDIToREMI:
 
     @staticmethod
     def _voice_split_piano_notes(pos_notes: dict) -> dict:
-        """v0.3.4: Hand-aware 四声部拆分 — 利用 MIDI channel (sub) 区分左右手。
+        """v0.3.4: Hand-aware 四声部拆分 — 与 converter.py _split_to_four_voices() 算法一致。
+
+        保持一致性的双重实现 (fast_converter 的 pos_notes dict 与
+        converter.py 的 merged list 结构不同, 但拆分算法完全相同)。
 
         多 sub 位置（双手同时存在）:
           - 高音 sub (通常右手) → V0(最高音) + V1(其余)

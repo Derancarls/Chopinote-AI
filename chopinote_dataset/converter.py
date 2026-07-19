@@ -24,6 +24,12 @@ def _key_name_to_tonic(key_name: str) -> str:
 logger = logging.getLogger(__name__)
 
 
+def _set_voice(merged: list, idx: int, voice: int):
+    """更新 merged[idx] 的 sub 字段为 voice (V0-V3)。"""
+    item = merged[idx]
+    merged[idx] = (item[0], item[1], item[2], voice, item[4], item[5], item[6])
+
+
 class _BaseREMI:
     """三个转换器共享的基类：__init__ + tokenize 包装 + 事件组装。"""
 
@@ -52,52 +58,87 @@ class _BaseREMI:
         return token_ids
 
     def _split_to_four_voices(self, merged: list) -> list:
-        """v0.3.4: 全量四声部拆分 — 所有 raw 格式统一输出 SATB。
+        """v0.3.4: 统一四声部拆分 — 所有 raw 格式共享同一算法。
 
-        每个 (measure, pos) 下按音高降序排列:
-          V0 = 最高音, V1 = 次高, V2 = 次低, V3 = 最低音
-        <4 音: 空缺声部插入 Rest 事件
-        >4 音: 第 5 音及之后合并到 V3 (最低声部)
+        多 sub 位置（双手/多轨同时存在）:
+          - 高音 sub → V0(最高音) + V1(其余)
+          - 低音 sub → V3(最低音) + V2(其余)
+          - 中间额外 sub (>2) → 按音高就近分配
 
-        不再限制纯钢琴 — 所有轨统一处理。
+        单 sub / 单手位置: pitch-rank fallback → V0>V1>V2>V3。
+        单音 → V0。
+        >4 音: 第 5 音及之后合并到 V3。
+
+        三种输入格式 (MusicXML/PDMX/MIDI) 经过前置处理后,
+        merged 中 sub 均表示轨道/手信息, 本函数利用 sub 做
+        手感知拆分而非纯音高排序。
         """
         from collections import defaultdict
 
-        # ── 第一遍: 按位置收集音符，按音高分配声部 ──
-        pos_groups: dict = defaultdict(list)  # (m, pos) → [(idx, pitch, prog), ...]
+        # ── 收集: (measure, pos) → [(idx, sub, pitch), ...]
+        pos_groups: dict = defaultdict(list)
         for i, item in enumerate(merged):
             if item[5] not in ('n', 'g'):
                 continue
             _m, _pos, _prog, _sub, _pri, kind, data = item
             pitch = data[0] if kind == 'n' else data[1]
-            pos_groups[(_m, _pos)].append((i, pitch, _prog))
+            pos_groups[(_m, _pos)].append((i, _sub, pitch))
 
-        # 逐位置分配声部
+        # ── 逐位置分配声部 ──
         for (_m, _pos), notes in pos_groups.items():
-            notes.sort(key=lambda x: x[1], reverse=True)  # 高→低
             n = len(notes)
 
-            # 分配规则: 按音高顺序映射到 V0-V3
-            if n >= 1:
-                i, _, _ = notes[0]
+            if n <= 1:
+                # 单音 → V0
+                i, _sub, pitch = notes[0]
                 item = merged[i]
                 merged[i] = (item[0], item[1], item[2], 0, item[4], item[5], item[6])
-            if n >= 2:
-                i, _, _ = notes[1]
-                item = merged[i]
-                merged[i] = (item[0], item[1], item[2], 1, item[4], item[5], item[6])
-            if n >= 3:
-                i, _, _ = notes[2]
-                item = merged[i]
-                merged[i] = (item[0], item[1], item[2], 2, item[4], item[5], item[6])
-            if n >= 4:
-                i, _, _ = notes[3]
-                item = merged[i]
-                merged[i] = (item[0], item[1], item[2], 3, item[4], item[5], item[6])
-            # >4 音符: 第 5 个及之后合并到 V3
-            for i, _, _prog in notes[4:]:
-                item = merged[i]
-                merged[i] = (item[0], item[1], item[2], 3, item[4], item[5], item[6])
+                continue
+
+            # 按 sub 分组
+            sub_groups: dict[int, list] = {}
+            for (i, _sub, pitch) in notes:
+                sub_groups.setdefault(_sub, []).append((i, pitch))
+
+            if len(sub_groups) >= 2:
+                # ── 多 sub: hand-based split ──
+                sub_avg = {s: sum(p for _, p in g) / len(g)
+                           for s, g in sub_groups.items()}
+                sorted_subs = sorted(sub_avg, key=lambda s: sub_avg[s], reverse=True)
+                right_sub = sorted_subs[0]   # 高音 sub → V0+V1
+                left_sub = sorted_subs[-1]   # 低音 sub → V2+V3
+
+                right_indices = sorted(sub_groups[right_sub],
+                                       key=lambda x: x[1], reverse=True)
+                left_indices = sorted(sub_groups[left_sub],
+                                      key=lambda x: x[1])  # 升序, 最低在前
+
+                # 右手: 最高音→V0, 其余→V1
+                _set_voice(merged, right_indices[0][0], 0)
+                for idx, _ in right_indices[1:]:
+                    _set_voice(merged, idx, 1)
+
+                # 左手: 最低音→V3, 其余→V2
+                _set_voice(merged, left_indices[0][0], 3)
+                for idx, _ in left_indices[1:]:
+                    _set_voice(merged, idx, 2)
+
+                # 中间额外 sub: 按音高就近分配
+                for s in sorted_subs[1:-1]:
+                    for idx, pitch in sub_groups[s]:
+                        if pitch >= sub_avg[right_sub] - 12:
+                            _set_voice(merged, idx, 1)
+                        else:
+                            _set_voice(merged, idx, 2)
+            else:
+                # ── 单 sub: pitch-rank fallback ──
+                sorted_notes = sorted(notes, key=lambda x: x[2], reverse=True)
+                for rank, (i, _sub, pitch) in enumerate(sorted_notes):
+                    if rank >= 4:
+                        v = 3
+                    else:
+                        v = rank
+                    _set_voice(merged, i, v)
 
         # v0.3.4: 不填 Rest——声部按需出现，空缺声部不出现在 token 序列
         # 模型通过 voice_count_ids 感知活跃声部数
