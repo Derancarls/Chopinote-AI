@@ -839,14 +839,76 @@ SSF + Voice + Fig   Voice Splitting ──→ Framework-C.S. ──→ 标注管
                    标注+作曲能力全完成
 ```
 
-### 当前状态
+## v0.3.4 系列 — 数据预处理 + 渲染器 + 优化
 
-- **设计**: 16 篇设计文档全部完成
-- **代码**: v0.3.0~v0.3.3 全部实现 (标注管线 + 五个作曲能力模块)
-- **数据**: LMDB 全面完成 — 1.6M 文件, 11.2M keys, tokens/sec/ssf/fig/func v3/meta/len 七类, 350GB
-- **标注审计**: SSF/Fig/Func v3 三类全部通过 10 首抽样审计
-- **训练**: 未启动，数据+模型+推理全部就绪 → v0.3.4 课程训练
-- **剩余代码缺口**: VoicePlan 生成侧、Cadence Zone 生成侧、层次化生成、Inpainting
+### v0.3.4 — Hand-based voice split + Cadence side-channel (2026-07-19)
+
+| # | 内容 | 状态 |
+|---|------|------|
+| 1 | **_split_to_four_voices() / fast_converter 统一**: 手感知声部分割 | ✅ |
+| 2 | **Cadence side-channel**: 模型 forward 接受可选 cadence_ids | ✅ |
+| 3 | **LMDBStore v5**: _instances + put_fig/put_cadence | ✅ |
+| 4 | **路径统一**: 全部 v3→v0.3.4 | ✅ |
+
+### v0.3.4-fix1 — 统一三种格式声部拆分 (2026-07-19)
+
+| # | 内容 | 状态 |
+|---|------|------|
+| 1 | **converter.py 四声部拆分重写**: MusicXML/PDMX/MIDI 全部走 `_split_to_four_voices()`, hand-based | ✅ |
+
+### v0.3.4-fix2 — 审计修复 (2026-07-19)
+
+| # | 内容 | 状态 |
+|---|------|------|
+| 1 | evaluate 路径缺 cadence_ids 传参修复 | ✅ |
+| 2 | File-mode cadence_ids 阻塞 fallback 修复 | ✅ |
+
+### v0.3.4-fix3 — 渲染器合并 + LMDB 统一 (2026-07-20)
+
+| # | 内容 | 状态 |
+|---|------|------|
+| 1 | **Renderer 4→2 merge**: V0+V1→右手, V2+V3→左手; 修复 Voice token 未处理/detokenize str→int bug | ✅ |
+| 2 | **structure_annotator.py LMDB 模式**: --lmdb-path 参数 | ✅ |
+| 3 | **rerun_all_v4.sh 修复**: SSF/Fig 参数补全 | ✅ |
+
+### 预处理管线全量运行 (2026-07-19~20)
+
+| 阶段 | 数据 | 状态 |
+|------|------|------|
+| PDMX→token | 253,814 ✓ | ✅ 60s |
+| MusicXML→token | 4,135 ✓ | ✅ 283s |
+| MIDI→token | ~1.37M ✓ | ✅ 3h15min |
+| 结构标注→sec.json | 1,614,654 | ✅ |
+| 去重+划分 | 1,605,578 tokens, 15.3B total | ✅ |
+| LMDB 迁移 | 运行中 | 🔄 |
+| SSF 标注 | 待 LMDB 就绪 | ⏳ |
+| Fig 标注 | 待 LMDB 就绪 | ⏳ |
+
+### 验证结果
+- Token 语法: 200 抽样 99.5% 通过 ✅
+- 钢琴音符保留率: 100% ✅
+- 零空文件/损坏文件 ✅
+
+## 第五阶段：训练 (v0.3.5+)
+
+### v0.3.5-train — 课程训练
+
+| # | 内容 | 状态 |
+|---|------|------|
+| 1 | CurriculumSampler | ❌ |
+| 2 | Gate 机制 | ❌ |
+| 3 | 三阶段训练 | ❌ |
+| 4 | DPO 闭环 | ❌ |
+
+优化方案见: `docs/optimization_mathematics_v0.3.x.md`
+
+### 当前状态 (2026-07-20)
+
+- **代码**: v0.3.0~v0.3.3 + v0.3.4-fix1~fix3 全部实现
+- **数据**: 1,605,578 token 文件 (15.3B tokens), 177G 磁盘
+- **LMDB**: 迁移中, SSF/Fig 待跑
+- **训练**: 管线就绪, 待标注 + 优化实施后启动
+- **剩余缺口**: VoicePlan/Cadence Zone 生成侧、层次化生成、Inpainting
 
 ---
 
@@ -865,66 +927,43 @@ SSF + Voice + Fig   Voice Splitting ──→ Framework-C.S. ──→ 标注管
 
 ---
 
-## 考虑中的优化方向
+## 考虑中的优化方向 (2026-07-20)
 
-> 以下是从「作曲家视角」审视 v0.3.2-gen4 架构后识别的结构性缺口。
-> 当前项目解决了「如何把音乐编码成 token」的问题，但要让模型从 sequence completer 变成 composer，
-> 核心差距在主题发展、和声句法、戏剧结构、层次化生成四个维度。
-> 以下按优先级排列，尚未排入具体版本。
+> 详见 `docs/optimization_mathematics_v0.3.x.md`
 
-### P0 — 决定性能力 (全部 ✅)
+### 训练优化 (Phase A — 训练前)
 
-| 方向 | 说明 | 难度 | 状态 |
-|------|------|------|------|
-| **主题发展引擎** | A2 MotifTransform 10 种变形算子 (retrograde/inversion/augmentation/diminution/fragmentation/sequence), B2 发展策略选择, 引导采样 | 高 | ✅ v0.3.3-opt1 |
-| **功能化和声语法** | Func v3 尖锐模板 + ratio test 从 SSF 推断功能标签, 65% 拍有明确功能, 待训练阶段加入 func_embedding | 中 | ✅ v0.3.3-annotate1 |
+| 方向 | 收益 | 工作量 |
+|------|------|--------|
+| **Sequence packing** | 1.5-2× 加速 | 改 collate_fn |
+| **Voice-weighted loss** | 旋律/低音更准 | 改 train.py |
+| **Embedding warmup** | fig/cadence 有效训练 | 改 init |
+| **DPO 启用** | C 反馈闭环 | 配置 + 管线 |
+| **LR range test** | 更优学习率 | 1 次扫描 |
 
-### P1 — 结构性提升
+### 架构优化 (Phase B — 训练中期)
 
-| 方向 | 说明 | 难度 | 状态 |
-|------|------|------|------|
-| **长程张力曲线** | A1 DramaticCurve 全曲 0→1 标量曲线, B2 沿曲线调 temperature/density/register/不协和度 | 低 | ✅ v0.3.3-opt3 |
-| **粗到细层次化生成** | 当前是单次自回归采样 4096 token。作曲家工作方式是先定骨架再填细节。建议三 pass 生成：(1) 骨架 pass — 结构+终止式+调性框架，(2) 外声部 pass — Soprano+Bass Note_ON，其他 mask，(3) 填充 pass — Alto/Tenor+织体+力度+表情 | 高 | ❌ |
-| **风格 conditioning** | 当前无差别学习所有 MIDI 数据。建议预训练时加入 composer/style embedding（从 metadata 提取），推理时指定风格自动切换和声偏好/织体选择/终止式频率。类似 voice_embedding 的注入方式 | 中 | ❌ |
+| 方向 | 收益 | 工作量 |
+|------|------|--------|
+| **MTP (2-token)** | 和声连贯性↑ | 加 output head |
+| **Circular SSF loss** | 调性重建更准 | 改 loss |
+| **Section-gated attention** | 结构感知↑ | 改 sec_bias |
+| **GQA** | 推理 1.3× 加速 | 改 attention |
 
-### P2 — 质量与可用性
+### ABC 数学升级 (Phase C)
 
-| 方向 | 说明 | 难度 | 状态 |
-|------|------|------|------|
-| **对位意识** | B2 ContourBias: 反向进行 +0.2, 平行 -0.15, 平行五八度 -1.0; C 层声部独立性评分 | 低 | ✅ v0.3.3-opt4 |
-| **迭代修改 (Inpainting)** | DPO 做偏好微调（权重级），但作曲家工作方式是局部修改——「这个乐句不好，重写它」。建议 C 产出结构化诊断（「bar 24-28 密度下降太快」），A1 局部重规划，B 在指定区间重新采样。局部 inpainting 而非全局 regenerate | 中 | ❌ |
+| 方向 | 说明 |
+|------|------|
+| **C→Reward Model** | 可微质量评分 |
+| **B2→Contextual Bandit** | 自适应生成参数 |
+| **B1→可微约束** | 训练时 soft penalty |
 
-### P3 — 锦上添花
+### 待排期（远期 / 备选 / 搁置）
 
-| 方向 | 说明 | 难度 | 状态 |
-|------|------|------|------|
-| **情感/美学意图** | AffectCalculator 八维向量 (Brightness/Tension/Stability/Energy/Warmth/Depth/Motion/Closure) + 情绪解析器 + B2 AFFECT_PARAM_MAP 参数联动 | 低 | ✅ v0.3.3-opt5 |
-
-### 已完成
-
-| 方向 | 版本 | 说明 |
-|------|------|------|
-| ✅ GPU 自动适配 | v0.2.4-dev1 | `auto_config.py` 硬件检测 + 自动推理/训练配置 |
-| ✅ CLI 配置文件系统 | v0.2.4-config1 | YAML + Config dataclass + 优先级链 |
-| ✅ Renderer 和弦累积修复 | v0.2.4-train2 | `pending_interval` → `pending_notes` |
-| ✅ 训练稳定性修复 | v0.2.4-train2 | NaN guard、bars_head 回退、DataLoader 修复 |
-| ✅ ABC Engine 默认启用 | v0.2.4-eval | A(感知层) B(决策层,B1/B2) C(进化层) 自动激活 |
-| ✅ A 感知层：段落检测 + style_target | v0.2.4-eval/eval2 | 6 信号 Viterbi、seed 真实数据推导风格目标 |
-| ✅ B 决策层：B1/B2 容忍度 + 新指标 | v0.2.4-eval/eval2 | SECTION_B2_TOLERANCE、cadence_placement 等 |
-| ✅ 平行五度检测重写 | v0.2.4-eval2 | 声部引导算法 |
-| ✅ bars_head 移除 | v0.2.4-eval2 | SectionPredictionHead 仅保留 key + type |
-| ✅ QK-Norm + per-head scale | v0.2.5-dev2 | per-head Q/K RMSNorm + 可学习头温度 |
-| ✅ voice/measure 嵌入 | v0.2.5-dev2 | voice_count + measure_in_section embedding |
-| ✅ Z-loss + EMA + dropout 调度 | v0.2.5-dev2 | Z-loss 1e-4, EMA β=0.999, dropout 0.15→0.10→0.08 |
-| ✅ ABC Engine v2 Phase 1 | v0.2.6-abc1 | A1/A2/A3 数据库 + 规则规划器 + 动机提取 + B 硬约束 + Stage 3 迭代生成 |
-| ✅ DPO 自动闭环 + C 增强 + 日志 | v0.2.6-abc2 | DPO auto-trigger/训练/合并, MusicXML审查, Token↔XML对比, C→B反馈, 六层日志 |
-| ✅ Figuration per-voice | v0.3.2-gen5 | 四声部拆分后 per-voice 独立织体 `<Fig Voice0=X Voice2=Y>` |
-| ✅ 功能和声标注 Func v3 | v0.3.3-annotate1 | 尖锐和弦音模板 + ratio test, 节拍级标注, 功能覆盖率 0.5%→65%, LMDB 全管线 |
-| ✅ SSF 标注 LMDB 化 | v0.3.3-annotate1 | TonicField/LocalField/BeatField 三粒度, 250GB map, 审计 100% |
-| ✅ Fig 标注 LMDB 化 | v0.3.3-annotate1 | 11 类织体 per-voice 4-bar 滑动窗口, 99.8% 覆盖 |
-| ✅ 标注精度审计 | v0.3.3-annotate1 | SSF/Fig/Func v3 三类独立重算对比, 10 首抽样全部通过 |
-| ✅ 主题发展引擎 | v0.3.3-opt1 | MotifTransform 10 种变形算子 + DNA→Token 渲染 + B2 策略选择 + 引导采样 |
-| ✅ 长程张力曲线 | v0.3.3-opt3 | DramaticCurve 全曲 0→1 曲线 + B2 沿曲线调参 + 乐句联动 |
-| ✅ 对位意识 | v0.3.3-opt4 | ContourBias 反向/平行/五八度偏置 + 声部独立性评分 |
-| ✅ 情感色彩量化 | v0.3.3-opt5 | AffectCalculator 八维向量 + 情绪解析器 + B2 AFFECT_PARAM_MAP |
-| ✅ 渲染器重写 + 日志重构 + 禁令调优 | v0.2.6-abc3 | ElementTree渲染(54000x), 双Formatter+异步写, Token级日志, FP8推理, 密度92→24.3 |
+| 方向 | 优先级 | 说明 |
+|------|--------|------|
+| **SSF pairwise bias** | P1 | 备选 attention bias |
+| **REMI-z 轨内连续** | P1 | 备选排序 |
+| **B2 蓝图驱动升级** | P2 | A 给完整 blueprint |
+| **Voice-Stream Transformer** | P3 | 声部分流架构 |
+| **MuseScore 插件** | P4 | 轻量版
