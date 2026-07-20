@@ -144,7 +144,8 @@ class CausalSelfAttention(nn.Module):
         use_causal = (kv_cache is None or kv_cache[0] is None) if not self.training else (
             kv_cache is None or kv_cache[0] is None or cache_len == 0)
         # v0.3.4: 检测 packed 4D mask → 禁自动 causal
-        if mask is not None and mask.dim() >= 3:
+        is_packed = mask is not None and mask.dim() >= 3
+        if is_packed:
             use_causal = False
 
         # ── 段落偏置（段落感知注意力）───────────────────────────
@@ -157,11 +158,14 @@ class CausalSelfAttention(nn.Module):
                     torch.full((T, T_kv), _NEG_INF, device=x.device, dtype=q.dtype),
                     diagonal=T_kv - T + 1)
                 attn_mask = attn_mask + causal[None, None, :, :]
-            if mask is not None:
+            # v0.3.4: 4D packed mask → 直接加到 attn_mask
+            if is_packed:
+                attn_mask = attn_mask + mask.to(dtype=q.dtype)
+            elif mask is not None:
                 m = mask[0] if mask.dim() == 2 else mask
                 pad = torch.where(m.bool(), 0.0, _NEG_INF).to(dtype=q.dtype)
-                if pad.size(0) < T_kv:
-                    pad = F.pad(pad, (0, T_kv - pad.size(0)), value=_NEG_INF)
+                if pad.size(-1) < T_kv:
+                    pad = F.pad(pad, (0, T_kv - pad.size(-1)), value=_NEG_INF)
                 attn_mask = attn_mask + pad.view(1, 1, 1, -1)
             sdpa_backends_4d = _SDPA_BACKENDS_INFER if not self.training else _SDPA_BACKENDS_4D
             with sdpa_kernel(sdpa_backends_4d):
@@ -170,12 +174,15 @@ class CausalSelfAttention(nn.Module):
                     dropout_p=self.dropout.p if self.training else 0.0,
                     is_causal=False)
         else:
-            # 标准 SDPA 快速路径
-            if mask is not None and use_causal:
+            # ── v0.3.4: 4D packed mask → 直接用作 attn_mask ──
+            if is_packed:
+                attn_mask = mask.to(dtype=q.dtype)
+            elif mask is not None and use_causal:
+                # 标准 SDPA 快速路径
                 m = mask[0] if mask.dim() == 2 else mask
                 pad = torch.where(m.bool(), 0.0, _NEG_INF).to(dtype=q.dtype)
-                if pad.size(0) < T_kv:
-                    pad = F.pad(pad, (0, T_kv - pad.size(0)), value=_NEG_INF)
+                if pad.size(-1) < T_kv:
+                    pad = F.pad(pad, (0, T_kv - pad.size(-1)), value=_NEG_INF)
                 attn_mask = pad.view(1, 1, 1, -1)
             else:
                 attn_mask = None
@@ -676,8 +683,7 @@ class MusicTransformer(nn.Module):
                 func_sec_ids: Optional[torch.Tensor] = None,
                 func_bar_ids: Optional[torch.Tensor] = None,
                 func_beat_ids: Optional[torch.Tensor] = None,
-                return_sec_head: bool = False,
-                return_hidden_states: bool = False) -> torch.Tensor:
+                return_sec_head: bool = False) -> torch.Tensor:
         B, T = input_ids.shape
         assert T <= self.config.max_seq_len, \
             f'序列长度 {T} 超过 max_seq_len {self.config.max_seq_len}'
@@ -848,9 +854,6 @@ class MusicTransformer(nn.Module):
         # v0.3.4: MTP logits
         if mtp_logits:
             result.append(mtp_logits)
-        # v0.3.4: hidden states for contrastive loss
-        if return_hidden_states:
-            result.append(x)
         # v0.3.4: cadence projections
         if cadence_proj is not None:
             result.append(cadence_proj)

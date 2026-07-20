@@ -419,6 +419,9 @@ class Trainer:
                 if config.use_sequence_packing and 'seq_ids' in batch:
                     seq_ids_tensor = batch['seq_ids'].to(self.device)
                     attention_mask = _build_packed_mask(seq_ids_tensor)
+                else:
+                    seq_ids_tensor = None
+                if not _vocab_checked:
                     max_id = max(input_ids.max().item(), labels.max().item() if labels.numel() else 0)
                     assert max_id < model.config.vocab_size, \
                         f'数据中存在 token ID {max_id} ≥ vocab_size {model.config.vocab_size}'
@@ -459,21 +462,15 @@ class Trainer:
                         model_kwargs['section_ids'] = batch['section_ids'].to(self.device)
                         model_kwargs['section_types'] = batch['section_types'].to(self.device)
                         model_kwargs['return_sec_head'] = True
-                    # v0.3.4: return hidden states for cadence contrastive
-                    if model.config.use_cadence_contrastive and 'cadence_ids' in batch:
-                        model_kwargs['return_hidden_states'] = True
-
                     output = model(input_ids, attention_mask, **model_kwargs)
 
                     # ── v0.3.4: 解析多任务输出 ─────────────────
                     # 可能的输出: logits, sec_head(dict), ssf_pred(T,12),
-                    #             mtp_logits(list[T,vocab]), hidden_states(T,d),
-                    #             cadence_proj(T,proj_dim)
+                    #             mtp_logits(list[T,vocab]), cadence_proj(T,proj_dim)
                     logits = output
                     sec_head_logits = None
                     ssf_pred = None
                     mtp_logits = None
-                    hidden_states = None
                     cadence_proj = None
                     if isinstance(output, tuple):
                         logits = output[0]
@@ -488,8 +485,6 @@ class Trainer:
                                     ssf_pred = o
                                 elif d_last == model.config.cadence_proj_dim:
                                     cadence_proj = o
-                                elif d_last == model.config.d_model:
-                                    hidden_states = o
 
                     # Next-token prediction loss（主任务）
                     # NaN 诊断: 检查 logits 是否包含 NaN/Inf
@@ -511,7 +506,6 @@ class Trainer:
                         loss = loss + config.z_loss_weight * logits.float().pow(2).mean()
                     sec_loss_val = 0.0
                     ssf_loss_val = 0.0
-                    mtp_loss_val = 0.0
                     cadence_contra_val = 0.0
 
                     # Section prediction loss (v0.3.0: key=MSE, type=CE)
@@ -563,17 +557,26 @@ class Trainer:
                         decay = model.config.mtp_decay
                         for k, head_logits in enumerate(mtp_logits):
                             # head k predicts token at position t+k+1
-                            # shift labels by (k+1) positions
                             future_labels = labels[:, k + 1:]
                             head_logits_shifted = head_logits[:, :future_labels.size(1)]
                             if head_logits_shifted.size(1) > 0:
+                                # v0.3.4: mask cross-sequence MTP targets
+                                if config.use_sequence_packing and 'seq_ids' in batch and seq_ids_tensor is not None:
+                                    mtp_labels_masked = future_labels.clone()
+                                    # future seq_ids: compare current pos with k+1 ahead
+                                    cur_seqs = seq_ids_tensor[:, :-(k + 1)]
+                                    future_seqs = seq_ids_tensor[:, k + 1:]
+                                    cross_seq = (cur_seqs != future_seqs) | (future_seqs < 0)
+                                    mtp_labels_masked[cross_seq] = -100
+                                else:
+                                    mtp_labels_masked = future_labels
                                 mtp_ce = nn.functional.cross_entropy(
                                     head_logits_shifted.contiguous().view(-1, head_logits_shifted.size(-1)).float(),
-                                    future_labels.contiguous().view(-1),
+                                    mtp_labels_masked.contiguous().view(-1),
                                     ignore_index=-100,
                                     reduction='sum',
                                 )
-                                n_mtp = max(1, (future_labels != -100).sum().item())
+                                n_mtp = max(1, (mtp_labels_masked != -100).sum().item())
                                 weight = decay ** (k + 1)
                                 mtp_loss_component = weight * mtp_ce / n_mtp
                                 loss = loss + mtp_loss_component
@@ -583,10 +586,10 @@ class Trainer:
                     cadence_contra_val = 0.0
                     if cadence_proj is not None and 'cadence_ids' in batch:
                         cadence_tgt = batch['cadence_ids'].to(self.device)
-                        cadence_contra_val = self._compute_cadence_contrastive(
+                        cadence_contra_loss = self._compute_cadence_contrastive(
                             cadence_proj, cadence_tgt, labels, model.config)
-                        if cadence_contra_val > 0:
-                            loss = loss + model.config.cadence_contrastive_weight * cadence_contra_val
+                        cadence_contra_val = cadence_contra_loss.detach().item()
+                        loss = loss + model.config.cadence_contrastive_weight * cadence_contra_loss
 
                 total_loss += loss.item()
                 loss = loss / config.grad_accum_steps
@@ -795,7 +798,8 @@ class Trainer:
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
-            if 'section_head' in name or 'ssf_reconstruction' in name or 'ssf_proj' in name:
+            if any(k in name for k in ('section_head', 'ssf_reconstruction', 'ssf_proj',
+                                          'mtp_heads', 'cadence_proj')):
                 aux_head.append(p)
             elif any(k in name for k in ('sec_bias_', 'voice_same', 'voice_samepos')):
                 attn_bias.append(p)
@@ -881,19 +885,26 @@ class Trainer:
             outer_w = model_config.voice_outer_weight
             inner_w = model_config.voice_inner_weight
             if abs(outer_w - inner_w) > 1e-6:
-                from chopinote_dataset.tokenizer import REMITokenizer
-                tk = REMITokenizer(grid_size=16, velocity_levels=8)
-                voice_tids = [tk.encode_token(f'<Voice {v}>') for v in range(4)]
-                cur_voice = 0
+                # Reuse model's cached voice token IDs (no tokenizer rebuild)
+                voice_tids = self.model.voice_tids  # always populated by _init_token_maps()
+                assert len(voice_tids) == 4 and all(v >= 0 for v in voice_tids), \
+                    f"voice_tids invalid: {voice_tids}"
                 ids_flat = input_ids.view(-1)
-                for i in range(B * T):
-                    tid = ids_flat[i].item()
-                    for v, vtid in enumerate(voice_tids):
-                        if tid == vtid:
-                            cur_voice = v
-                            break
-                    if valid_mask[i]:
-                        weights[i] *= outer_w if cur_voice in (0, 3) else inner_w
+                # Vectorized voice tracking via position-weighted cummax
+                voice_appear = torch.zeros(B * T, 4, dtype=torch.long,
+                                           device=input_ids.device)
+                for v, vtid in enumerate(voice_tids):
+                    if vtid >= 0:
+                        voice_appear[:, v] = (ids_flat == vtid).long()
+                pos_idx = torch.arange(B * T, device=input_ids.device).unsqueeze(1)
+                voice_last_pos = torch.cummax(voice_appear * pos_idx, dim=0).values
+                any_voice = voice_last_pos.sum(dim=-1) > 0
+                cur_voice_vec = torch.where(
+                    any_voice, voice_last_pos.argmax(dim=-1),
+                    torch.zeros(B * T, dtype=torch.long, device=input_ids.device))
+                is_outer = (cur_voice_vec == 0) | (cur_voice_vec == 3)  # V0, V3
+                weights[is_outer & valid_mask] *= outer_w
+                weights[~is_outer & valid_mask & any_voice] *= inner_w
 
         # ── 音符密度过滤：同 Position > max 个 note → mask 整 bar ─
         if note_type_idx >= 0 and cfg.max_notes_per_position > 0:
@@ -973,7 +984,7 @@ class Trainer:
                     rep_types.append(ctype)
 
         if len(reps) < 2:
-            return 0.0
+            return torch.tensor(0.0, device=cadence_proj.device, dtype=cadence_proj.dtype)
 
         reps = torch.stack(reps)  # (N, D)
         rep_types = torch.tensor(rep_types, device=cadence_proj.device)
@@ -1005,9 +1016,9 @@ class Trainer:
         loss_per_sample = loss_per_sample[n_pos > 0]
 
         if loss_per_sample.numel() == 0:
-            return 0.0
+            return torch.tensor(0.0, device=cadence_proj.device, dtype=cadence_proj.dtype)
 
-        return loss_per_sample.mean().item()
+        return loss_per_sample.mean()  # tensor, keeps grad flow
 
     def _run_eval_generation(self):
         """在 checkpoint 后自动评估生成，填充 reward_log。
