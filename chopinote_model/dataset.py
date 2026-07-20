@@ -756,6 +756,108 @@ class TokenDataset(Dataset):
         return result
 
 
+def _get_pad_value(key: str):
+    """Padding value for side-channel fields in packed sequences."""
+    if key == 'ssf_fields':
+        return 0.5
+    elif key in ('sec_bars_target', 'sec_keys_target', 'sec_types_target'):
+        return -1
+    return 0
+
+
+def collate_fn_packed(batch: list[dict], max_seq_len: int = 4096,
+                      pad_token_id: int = 0) -> dict:
+    """v0.3.4: Sequence packing collate.
+
+    将 batch 中所有短序列拼接成一个大序列，然后切成 max_seq_len 的 chunks
+    作为新的 batch。每个 chunk 内的不同序列用 position_ids 和 seq_ids 区分，
+    实现 block-diagonal causal attention（序列间不可互注意）。
+    """
+    if not batch:
+        return {}
+
+    max_len = max_seq_len
+
+    # ── 1. Concatenate all sequences ──────────────────────────
+    all_ids = []
+    all_labels = []
+    all_pos_ids = []
+    all_seq_ids = []
+    side_channels = {}  # key -> list of tensors
+
+    seq_idx = 0
+    for sample in batch:
+        ids = sample['input_ids']
+        labs = sample['labels']
+        L = len(ids)
+
+        all_ids.append(ids)
+        all_labels.append(labs)
+        all_pos_ids.append(torch.arange(L, dtype=torch.long))
+        all_seq_ids.append(torch.full((L,), seq_idx, dtype=torch.long))
+        seq_idx += 1
+
+        for key in sample:
+            if key not in ('input_ids', 'labels', 'attention_mask'):
+                if key not in side_channels:
+                    side_channels[key] = []
+                side_channels[key].append(sample[key])
+
+    long_ids = torch.cat(all_ids)
+    long_labels = torch.cat(all_labels)
+    long_pos_ids = torch.cat(all_pos_ids)
+    long_seq_ids = torch.cat(all_seq_ids)
+    total = len(long_ids)
+
+    # ── 2. Split into chunks of max_seq_len ───────────────────
+    num_chunks = (total + max_len - 1) // max_len
+    chunks = []
+
+    for c in range(num_chunks):
+        start = c * max_len
+        end = min(start + max_len, total)
+        chunk_len = end - start
+
+        ids_c = long_ids[start:end]
+        labs_c = long_labels[start:end]
+        pos_c = long_pos_ids[start:end]
+        seq_c = long_seq_ids[start:end]
+
+        # Pad last chunk
+        if chunk_len < max_len:
+            p = max_len - chunk_len
+            ids_c = torch.cat([ids_c, torch.full((p,), pad_token_id, dtype=torch.long)])
+            labs_c = torch.cat([labs_c, torch.full((p,), -100, dtype=torch.long)])
+            pos_c = torch.cat([pos_c, torch.zeros(p, dtype=torch.long)])
+            seq_c = torch.cat([seq_c, torch.full((p,), -1, dtype=torch.long)])
+
+        # attention_mask: 1 for valid tokens, 0 for padding
+        attn_mask = (seq_c >= 0).long()
+
+        chunk = {
+            'input_ids': ids_c[:max_len],
+            'labels': labs_c[:max_len],
+            'attention_mask': attn_mask[:max_len],
+            'position_ids': pos_c[:max_len],
+            'seq_ids': seq_c[:max_len],
+        }
+
+        # Pad and add side-channel fields
+        for key, tensors in side_channels.items():
+            cat_tensors = torch.cat(tensors)
+            sc = cat_tensors[start:end]
+            if chunk_len < max_len:
+                pad_val = _get_pad_value(key)
+                pad_shape = (max_len - chunk_len,) + sc.shape[1:]
+                sc = torch.cat([sc, torch.full(pad_shape, pad_val, dtype=sc.dtype)])
+            chunk[key] = sc[:max_len]
+
+        chunks.append(chunk)
+
+    # ── 3. Stack chunks into a batch ──────────────────────────
+    return collate_fn(chunks)
+
+
 def collate_fn(batch: list[dict]) -> dict:
     """动态 padding 到 batch 内最长序列。"""
     input_ids = [b['input_ids'] for b in batch]
@@ -839,6 +941,12 @@ def collate_fn(batch: list[dict]) -> dict:
             sec_keys_target, batch_first=True, padding_value=-1)
         result['sec_types_target'] = torch.nn.utils.rnn.pad_sequence(
             sec_types_target, batch_first=True, padding_value=-1)
+
+    # ── v0.3.4: packed sequence fields ────────────────────────────
+    for key in ('position_ids', 'seq_ids'):
+        if key in batch[0]:
+            result[key] = torch.nn.utils.rnn.pad_sequence(
+                [b[key] for b in batch], batch_first=True, padding_value=0)
 
     return result
 

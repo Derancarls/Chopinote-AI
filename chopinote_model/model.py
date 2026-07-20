@@ -143,6 +143,9 @@ class CausalSelfAttention(nn.Module):
         # 推理时始终 is_causal=True（单 token 生成等价且 SDPA 内核更稳定）
         use_causal = (kv_cache is None or kv_cache[0] is None) if not self.training else (
             kv_cache is None or kv_cache[0] is None or cache_len == 0)
+        # v0.3.4: 检测 packed 4D mask → 禁自动 causal
+        if mask is not None and mask.dim() >= 3:
+            use_causal = False
 
         # ── 段落偏置（段落感知注意力）───────────────────────────
         if sec_bias is not None:
@@ -349,6 +352,27 @@ class MusicTransformer(nn.Module):
             block._model_ref = weakref.ref(self)  # 用于 bias 重建 (省显存)
         self.ln_f = nn.LayerNorm(config.d_model)
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
+
+        # ── v0.3.4: MTP (Multi-Token Prediction) heads ──
+        self.num_mtp_heads = config.num_mtp_heads
+        if self.num_mtp_heads > 0:
+            self.mtp_heads = nn.ModuleList([
+                nn.Linear(config.d_model, config.vocab_size, bias=False)
+                for _ in range(self.num_mtp_heads)
+            ])
+        else:
+            self.mtp_heads = nn.ModuleList()
+
+        # ── v0.3.4: Cadence contrastive projection head ──
+        if config.use_cadence_contrastive:
+            self.cadence_proj = nn.Sequential(
+                nn.Linear(config.d_model, config.cadence_proj_dim),
+                nn.LayerNorm(config.cadence_proj_dim),
+                nn.GELU(),
+                nn.Linear(config.cadence_proj_dim, config.cadence_proj_dim),
+            )
+        else:
+            self.cadence_proj = None
 
         self.token_embedding.weight = self.lm_head.weight
         self._init_weights()
@@ -652,7 +676,8 @@ class MusicTransformer(nn.Module):
                 func_sec_ids: Optional[torch.Tensor] = None,
                 func_bar_ids: Optional[torch.Tensor] = None,
                 func_beat_ids: Optional[torch.Tensor] = None,
-                return_sec_head: bool = False) -> torch.Tensor:
+                return_sec_head: bool = False,
+                return_hidden_states: bool = False) -> torch.Tensor:
         B, T = input_ids.shape
         assert T <= self.config.max_seq_len, \
             f'序列长度 {T} 超过 max_seq_len {self.config.max_seq_len}'
@@ -803,10 +828,30 @@ class MusicTransformer(nn.Module):
         x = self.ln_f(x)
         logits = self.lm_head(x)
 
+        # ── v0.3.4: MTP heads ─────────────────────────────────
+        mtp_logits = []
+        if self.num_mtp_heads > 0:
+            for head in self.mtp_heads:
+                mtp_logits.append(head(x))
+
+        # ── v0.3.4: Cadence contrastive projection ────────────
+        cadence_proj = None
+        if self.cadence_proj is not None and cadence_ids is not None:
+            cadence_proj = self.cadence_proj(x)
+
         # ── SSF reconstruction + Section head ─────────────────────
         result = [logits]
         if return_sec_head and use_sec:
             result.append(self.section_head(x))
         if self.config.use_ssf and self.config.use_ssf_reconstruction:
             result.append(self.ssf_reconstruction_head(x))
+        # v0.3.4: MTP logits
+        if mtp_logits:
+            result.append(mtp_logits)
+        # v0.3.4: hidden states for contrastive loss
+        if return_hidden_states:
+            result.append(x)
+        # v0.3.4: cadence projections
+        if cadence_proj is not None:
+            result.append(cadence_proj)
         return result[0] if len(result) == 1 else tuple(result)

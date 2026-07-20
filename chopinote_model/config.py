@@ -47,6 +47,7 @@ class ModelConfig:
     ssf_loss_weight: float = 0.1
     ssf_tonic_weight: float = 1.0
     ssf_local_weight: float = 0.5
+    use_circular_ssf_loss: bool = True     # v0.3.4: cyclic MSE (mod 12 torus)
 
     # --- 声部感知（voice-aware） ---
     use_voice_count: bool = True
@@ -57,6 +58,10 @@ class ModelConfig:
     use_voice_bias: bool = True
     voice_same_init: float = 0.3            # 同声部历史吸引
     voice_samepos_init: float = 0.1         # 同位置跨声部协调
+    # v0.3.4: voice-weighted loss
+    use_voice_weighted_loss: bool = True    # 外声部 (V0/V3) loss ×1.5
+    voice_outer_weight: float = 1.5         # V0/V3 权重乘数
+    voice_inner_weight: float = 1.0         # V1/V2 权重 (基准)
 
     # --- 织体感知（figuration） ---
     use_figuration: bool = True
@@ -65,6 +70,10 @@ class ModelConfig:
     # --- 终止式感知（cadence） ---
     use_cadence: bool = True
     n_cadence_types: int = 6                # 0=none, 1-5=PAC/IAC/HC/DC/PC
+    # v0.3.4: cadence-contrastive loss
+    use_cadence_contrastive: bool = False    # NT-Xent contrastive on cadence zones (opt-in)
+    cadence_contrastive_weight: float = 0.05
+    cadence_proj_dim: int = 64              # projection dim for contrastive head
 
     # --- 功能化和声语法（functional harmony, 三粒度并行） ---
     use_func_section: bool = True            # 段落级
@@ -86,6 +95,10 @@ class ModelConfig:
 
     # --- Attention 软上限 ---
     attn_logit_cap: float = 50.0
+
+    # --- MTP (Multi-Token Prediction) ---
+    num_mtp_heads: int = 0                  # 0=disabled, 1=predict t+1 only, 2=t+1,t+2
+    mtp_decay: float = 0.3                  # λ: loss weight decay per future step
 
     @property
     def head_dim(self) -> int:
@@ -217,6 +230,8 @@ class TrainingConfig:
     # ── 训练稳定化 ──
     z_loss_weight: float = 1e-4                # Z-loss 权重（压制 logit 漂移），0=禁用
     ema_beta: float = 0.999                    # 权重 EMA 衰减率，0=禁用
+    # ── v0.3.4: Sequence Packing ──
+    use_sequence_packing: bool = True          # 多短序列拼接以消除 padding 浪费
     # ── Dropout 阶梯衰减 ──
     dropout_schedule: dict = field(default_factory=lambda: {
         0: 0.15,      # 初始

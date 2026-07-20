@@ -17,7 +17,7 @@ from torch.amp import autocast
 from torch.utils.tensorboard import SummaryWriter
 
 from .config import ModelConfig, TrainingConfig
-from .dataset import TokenDataset, collate_fn
+from .dataset import TokenDataset, collate_fn, collate_fn_packed
 
 try:
     from liger_kernel.transformers import LigerCrossEntropyLoss
@@ -27,6 +27,31 @@ except ImportError:
     _LIGER_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
+
+
+def _build_packed_mask(seq_ids: torch.Tensor) -> torch.Tensor:
+    """v0.3.4: 从 seq_ids 构建 block-diagonal causal mask。
+
+    seq_ids: (B, T), -1=pad, 0/1/2...=sequence index
+    返回: (B, 1, T, T), 0=allow, -inf=block
+    """
+    B, T = seq_ids.shape
+    device = seq_ids.device
+    # 同一序列内允许注意力 + causal
+    same_seq = (seq_ids.unsqueeze(-1) == seq_ids.unsqueeze(-2))  # (B, T, T)
+    valid = (seq_ids >= 0)  # (B, T)
+    valid_pair = valid.unsqueeze(-1) & valid.unsqueeze(-2)  # (B, T, T)
+    causal = torch.tril(torch.ones(T, T, device=device, dtype=torch.bool))  # (T, T)
+    allow = same_seq & valid_pair & causal.unsqueeze(0)  # (B, T, T)
+    return torch.where(allow, 0.0, float('-inf')).unsqueeze(1)  # (B, 1, T, T)
+
+
+def _get_collate_fn(train_config):
+    """根据配置选择 collate function。"""
+    if train_config.use_sequence_packing:
+        from functools import partial
+        return partial(collate_fn_packed, max_seq_len=4096, pad_token_id=0)
+    return collate_fn
 
 
 def _get_scheduler(optimizer, warmup_steps: int, total_steps: int):
@@ -286,7 +311,7 @@ class Trainer:
                 shuffle=True,
                 num_workers=0,          # 0: 禁用 multiprocessing，避免 worker 连接丢失崩溃
                 pin_memory=False,       # False: 避免 worker 异常退出导致 pin_memory 线程崩溃
-                collate_fn=collate_fn,
+                collate_fn=_get_collate_fn(config),
                 drop_last=True,
             )
 
@@ -390,7 +415,10 @@ class Trainer:
                 labels = batch['labels'].to(self.device)
                 attention_mask = batch['attention_mask'].to(self.device)
 
-                if not _vocab_checked:
+                # ── v0.3.4: Sequence packing mask ──────────────────
+                if config.use_sequence_packing and 'seq_ids' in batch:
+                    seq_ids_tensor = batch['seq_ids'].to(self.device)
+                    attention_mask = _build_packed_mask(seq_ids_tensor)
                     max_id = max(input_ids.max().item(), labels.max().item() if labels.numel() else 0)
                     assert max_id < model.config.vocab_size, \
                         f'数据中存在 token ID {max_id} ≥ vocab_size {model.config.vocab_size}'
@@ -431,20 +459,37 @@ class Trainer:
                         model_kwargs['section_ids'] = batch['section_ids'].to(self.device)
                         model_kwargs['section_types'] = batch['section_types'].to(self.device)
                         model_kwargs['return_sec_head'] = True
+                    # v0.3.4: return hidden states for cadence contrastive
+                    if model.config.use_cadence_contrastive and 'cadence_ids' in batch:
+                        model_kwargs['return_hidden_states'] = True
 
                     output = model(input_ids, attention_mask, **model_kwargs)
 
-                    # 解析多任务输出: (logits, sec_head, ssf_pred)
+                    # ── v0.3.4: 解析多任务输出 ─────────────────
+                    # 可能的输出: logits, sec_head(dict), ssf_pred(T,12),
+                    #             mtp_logits(list[T,vocab]), hidden_states(T,d),
+                    #             cadence_proj(T,proj_dim)
                     logits = output
                     sec_head_logits = None
                     ssf_pred = None
+                    mtp_logits = None
+                    hidden_states = None
+                    cadence_proj = None
                     if isinstance(output, tuple):
                         logits = output[0]
                         for o in output[1:]:
                             if isinstance(o, dict):
                                 sec_head_logits = o
-                            elif isinstance(o, torch.Tensor) and o.ndim == 3 and o.size(-1) == model.config.ssf_dim:
-                                ssf_pred = o
+                            elif isinstance(o, list):
+                                mtp_logits = o
+                            elif isinstance(o, torch.Tensor):
+                                d_last = o.size(-1)
+                                if d_last == model.config.ssf_dim:
+                                    ssf_pred = o
+                                elif d_last == model.config.cadence_proj_dim:
+                                    cadence_proj = o
+                                elif d_last == model.config.d_model:
+                                    hidden_states = o
 
                     # Next-token prediction loss（主任务）
                     # NaN 诊断: 检查 logits 是否包含 NaN/Inf
@@ -466,6 +511,8 @@ class Trainer:
                         loss = loss + config.z_loss_weight * logits.float().pow(2).mean()
                     sec_loss_val = 0.0
                     ssf_loss_val = 0.0
+                    mtp_loss_val = 0.0
+                    cadence_contra_val = 0.0
 
                     # Section prediction loss (v0.3.0: key=MSE, type=CE)
                     if sec_head_logits is not None:
@@ -493,17 +540,53 @@ class Trainer:
                         else:
                             sec_loss_val = 0.0
 
-                    # SSF reconstruction loss (12-dim MSE regression)
+                    # SSF reconstruction loss (v0.3.4: circular MSE mod 12)
                     if ssf_pred is not None and model.config.use_ssf_reconstruction:
                         ssf_target = batch['ssf_fields'].to(self.device)
                         valid_mask = (labels != -100).unsqueeze(-1).float()
-                        ssf_loss = nn.functional.mse_loss(
-                            ssf_pred.float() * valid_mask,
-                            ssf_target.float() * valid_mask,
-                            reduction='sum',
-                        ) / max(1, valid_mask.sum())
+                        if model.config.use_circular_ssf_loss:
+                            diff = (ssf_pred.float() - ssf_target.float()).abs()
+                            cyclic_diff = torch.min(diff, 12.0 - diff)
+                            ssf_loss = (cyclic_diff * valid_mask).square().sum() / max(1, valid_mask.sum())
+                        else:
+                            ssf_loss = nn.functional.mse_loss(
+                                ssf_pred.float() * valid_mask,
+                                ssf_target.float() * valid_mask,
+                                reduction='sum',
+                            ) / max(1, valid_mask.sum())
                         ssf_loss_val = ssf_loss.item()
                         loss = loss + model.config.ssf_loss_weight * ssf_loss
+
+                    # ── v0.3.4: MTP loss (Multi-Token Prediction) ──
+                    mtp_loss_val = 0.0
+                    if mtp_logits is not None and model.config.num_mtp_heads > 0:
+                        decay = model.config.mtp_decay
+                        for k, head_logits in enumerate(mtp_logits):
+                            # head k predicts token at position t+k+1
+                            # shift labels by (k+1) positions
+                            future_labels = labels[:, k + 1:]
+                            head_logits_shifted = head_logits[:, :future_labels.size(1)]
+                            if head_logits_shifted.size(1) > 0:
+                                mtp_ce = nn.functional.cross_entropy(
+                                    head_logits_shifted.contiguous().view(-1, head_logits_shifted.size(-1)).float(),
+                                    future_labels.contiguous().view(-1),
+                                    ignore_index=-100,
+                                    reduction='sum',
+                                )
+                                n_mtp = max(1, (future_labels != -100).sum().item())
+                                weight = decay ** (k + 1)
+                                mtp_loss_component = weight * mtp_ce / n_mtp
+                                loss = loss + mtp_loss_component
+                                mtp_loss_val += mtp_loss_component.item()
+
+                    # ── v0.3.4: Cadence contrastive loss (NT-Xent) ─
+                    cadence_contra_val = 0.0
+                    if cadence_proj is not None and 'cadence_ids' in batch:
+                        cadence_tgt = batch['cadence_ids'].to(self.device)
+                        cadence_contra_val = self._compute_cadence_contrastive(
+                            cadence_proj, cadence_tgt, labels, model.config)
+                        if cadence_contra_val > 0:
+                            loss = loss + model.config.cadence_contrastive_weight * cadence_contra_val
 
                 total_loss += loss.item()
                 loss = loss / config.grad_accum_steps
@@ -570,6 +653,10 @@ class Trainer:
                             self.writer.add_scalar('train/sec_loss', sec_loss_val, self.global_step)
                         if ssf_loss_val > 0:
                             self.writer.add_scalar('train/ssf_loss', ssf_loss_val, self.global_step)
+                        if mtp_loss_val > 0:
+                            self.writer.add_scalar('train/mtp_loss', mtp_loss_val, self.global_step)
+                        if cadence_contra_val > 0:
+                            self.writer.add_scalar('train/cadence_contra_loss', cadence_contra_val, self.global_step)
                         if _fp8_enabled:
                             from .fp8_linear import FP8Linear
                             scales_x, scales_w = [], []
@@ -583,11 +670,13 @@ class Trainer:
                         elapsed = time.time() - start_time
                         sec_str = f' | Sec: {sec_loss_val:.4f}' if sec_loss_val > 0 else ''
                         ssf_str = f' | SSF: {ssf_loss_val:.4f}' if ssf_loss_val > 0 else ''
+                        mtp_str = f' | MTP: {mtp_loss_val:.4f}' if mtp_loss_val > 0 else ''
+                        ctr_str = f' | CadC: {cadence_contra_val:.4f}' if cadence_contra_val > 0 else ''
                         logger.info(
                             f'{prefix}Step {local_step + resume_offset}/{adjusted_total}'
                             f' | Loss: {avg_loss:.4f} | '
                             f'LR: {self.scheduler.get_last_lr()[0]:.2e} | '
-                            f'GN: {total_norm:.2f}{sec_str}{ssf_str} | '
+                            f'GN: {total_norm:.2f}{sec_str}{ssf_str}{mtp_str}{ctr_str} | '
                             f'Time: {elapsed:.1f}s'
                         )
                         total_loss = 0.0
@@ -786,6 +875,26 @@ class Trainer:
                     else:
                         run_len = 1
 
+        # ── v0.3.4: 声部加权 loss (V0/V3 外声部 ×1.5) ────────
+        if (model_config := getattr(self, 'model_config', None)) and \
+           getattr(model_config, 'use_voice_weighted_loss', False):
+            outer_w = model_config.voice_outer_weight
+            inner_w = model_config.voice_inner_weight
+            if abs(outer_w - inner_w) > 1e-6:
+                from chopinote_dataset.tokenizer import REMITokenizer
+                tk = REMITokenizer(grid_size=16, velocity_levels=8)
+                voice_tids = [tk.encode_token(f'<Voice {v}>') for v in range(4)]
+                cur_voice = 0
+                ids_flat = input_ids.view(-1)
+                for i in range(B * T):
+                    tid = ids_flat[i].item()
+                    for v, vtid in enumerate(voice_tids):
+                        if tid == vtid:
+                            cur_voice = v
+                            break
+                    if valid_mask[i]:
+                        weights[i] *= outer_w if cur_voice in (0, 3) else inner_w
+
         # ── 音符密度过滤：同 Position > max 个 note → mask 整 bar ─
         if note_type_idx >= 0 and cfg.max_notes_per_position > 0:
             note_ids_flat = input_ids.view(-1)
@@ -826,6 +935,79 @@ class Trainer:
         per_token = per_token * weights
         n_valid = (valid_mask & (weights > 0)).sum()
         return per_token.sum() / max(1, n_valid)
+
+    # ── v0.3.4: Cadence contrastive loss ─────────────────────────
+
+    def _compute_cadence_contrastive(self, cadence_proj: torch.Tensor,
+                                      cadence_ids: torch.Tensor,
+                                      labels: torch.Tensor,
+                                      model_config) -> float:
+        """NT-Xent contrastive loss on cadence zone representations.
+
+        For each cadence type (1-5), pool hidden states within that zone,
+        then pull same-type representations together across the batch.
+        """
+        B, T, D = cadence_proj.shape
+        valid = (labels != -100) & (cadence_ids > 0)  # positions with cadence
+
+        # Pool per cadence type per sample: (B, n_cadence_types, D)
+        pooled = torch.zeros(B, model_config.n_cadence_types, D,
+                             device=cadence_proj.device, dtype=cadence_proj.dtype)
+        counts = torch.zeros(B, model_config.n_cadence_types,
+                             device=cadence_proj.device, dtype=torch.float)
+
+        for b in range(B):
+            for ctype in range(1, model_config.n_cadence_types):
+                mask = valid[b] & (cadence_ids[b] == ctype)
+                if mask.any():
+                    pooled[b, ctype] = cadence_proj[b][mask].mean(dim=0)
+                    counts[b, ctype] = 1.0
+
+        # Gather valid representations (skip ctype=0 "none")
+        reps = []
+        rep_types = []
+        for b in range(B):
+            for ctype in range(1, model_config.n_cadence_types):
+                if counts[b, ctype] > 0:
+                    reps.append(pooled[b, ctype])
+                    rep_types.append(ctype)
+
+        if len(reps) < 2:
+            return 0.0
+
+        reps = torch.stack(reps)  # (N, D)
+        rep_types = torch.tensor(rep_types, device=cadence_proj.device)
+
+        # Normalize
+        reps = nn.functional.normalize(reps, dim=-1)
+
+        # Cosine similarity matrix
+        sim = reps @ reps.T  # (N, N)
+
+        # Temperature-scaled NT-Xent
+        temp = 0.1
+        sim = sim / temp
+
+        # Positive mask: same cadence type
+        pos_mask = (rep_types.unsqueeze(0) == rep_types.unsqueeze(1)).float()
+        pos_mask.fill_diagonal_(0.0)
+
+        # Denominator: sum over all except self
+        diag_mask = torch.eye(len(reps), device=cadence_proj.device)
+        neg_mask = 1.0 - diag_mask
+
+        exp_sim = sim.exp()
+        pos_sum = (exp_sim * pos_mask).sum(dim=1)
+        neg_sum = (exp_sim * neg_mask).sum(dim=1)
+
+        n_pos = pos_mask.sum(dim=1)
+        loss_per_sample = -torch.log(pos_sum / neg_sum.clamp(min=1e-8))
+        loss_per_sample = loss_per_sample[n_pos > 0]
+
+        if loss_per_sample.numel() == 0:
+            return 0.0
+
+        return loss_per_sample.mean().item()
 
     def _run_eval_generation(self):
         """在 checkpoint 后自动评估生成，填充 reward_log。
