@@ -543,29 +543,18 @@ def _key_interval(k1: str, k2: str) -> Optional[int]:
     return None
 
 
-# ── 主标注管道 ───────────────────────────────────────────────────────────────
+# ── 核心标注逻辑（I/O 无关）─────────────────────────────────────────────────
 
-def annotate_file(token_path: str, output_dir: str) -> Optional[str]:
-    """标注单个文件的段落结构。
-
-    Args:
-        token_path: token JSON 文件路径
-        output_dir: 输出目录
+def _analyze_tokens(tokens: list) -> Optional[dict]:
+    """从 token 列表计算段落结构，返回可序列化的 dict。
 
     Returns:
-        生成的 .sec.json 路径，或 None（跳过）
+        dict with section_ids / section_types / section_token_positions / section_attrs
+        或 None（跳过）
     """
-    try:
-        with open(token_path, 'r', encoding='utf-8') as f:
-            tokens = json.load(f)
-    except Exception as e:
-        logger.warning(f'读取失败 {token_path}: {e}')
-        return None
-
     if not isinstance(tokens, list) or len(tokens) < 50:
         return None
 
-    # 解码 token → 字符串（支持整数 ID 和字符串两种格式）
     tokenizer = _get_tokenizer()
     token_strs = []
     for t in tokens:
@@ -574,12 +563,10 @@ def annotate_file(token_path: str, output_dir: str) -> Optional[str]:
         else:
             token_strs.append(str(t))
 
-    # 提取小节特征
     bars = extract_bar_features(token_strs)
     if len(bars) < MIN_SECTION_BARS * 2:
         return None
 
-    # 计算各信号
     key_signal = compute_key_change_signal(bars)
     density_signal = compute_density_shift_signal(bars)
     repeat_signal = compute_repeat_signal(bars)
@@ -587,7 +574,6 @@ def annotate_file(token_path: str, output_dir: str) -> Optional[str]:
     program_signal = compute_program_change_signal(bars)
     silence_signal = compute_silence_gap_signal(bars)
 
-    # 加权融合
     n = len(bars)
     fused = np.zeros(n, dtype=np.float32)
     fused += key_signal * SIGNAL_WEIGHTS['key_change']
@@ -596,32 +582,38 @@ def annotate_file(token_path: str, output_dir: str) -> Optional[str]:
     fused += tempo_signal * SIGNAL_WEIGHTS['tempo_change']
     fused += program_signal * SIGNAL_WEIGHTS['program_change']
     fused += silence_signal * SIGNAL_WEIGHTS['silence_gap']
-    fused = fused / sum(SIGNAL_WEIGHTS.values())  # 归一化到 [0, 1]
+    fused = fused / sum(SIGNAL_WEIGHTS.values())
 
-    # Viterbi 解码
     boundaries = viterbi_segmentation(fused, MIN_SECTION_BARS)
-
-    # 过滤低置信度边界
     for i in range(n):
         if boundaries[i] and fused[i] < BOUNDARY_THRESHOLD:
             boundaries[i] = 0
 
-    # 如果没有高置信度边界 → 整曲作为一个段落
     if boundaries.sum() == 0:
-        return _write_single_section(token_path, output_dir, bars)
+        sec_type = _section_fallback_id(0)
+        primary_key = _get_primary_key(bars, 0, n)
+        return {
+            'section_ids': [1] * len(token_strs),
+            'section_types': [sec_type] * len(token_strs),
+            'section_token_positions': [0],
+            'section_attrs': [{'bars': n, 'key': _key_to_id(primary_key), 'type': sec_type}],
+        }
 
-    # 推断段落类型
     section_types = infer_section_types(bars, boundaries)
-
-    # 构建输出
     boundary_list = [i for i in range(1, n) if boundaries[i]]
     section_boundaries = [0] + boundary_list + [n - 1]
     section_boundaries = sorted(set(section_boundaries))
 
     if len(section_boundaries) < 2:
-        return _write_single_section(token_path, output_dir, bars)
+        sec_type = _section_fallback_id(0)
+        primary_key = _get_primary_key(bars, 0, n)
+        return {
+            'section_ids': [1] * len(token_strs),
+            'section_types': [sec_type] * len(token_strs),
+            'section_token_positions': [0],
+            'section_attrs': [{'bars': n, 'key': _key_to_id(primary_key), 'type': sec_type}],
+        }
 
-    # 计算每个段落的属性
     n_tokens = len(token_strs)
     section_ids = np.zeros(n_tokens, dtype=np.int32)
     section_types_arr = np.zeros(n_tokens, dtype=np.int32)
@@ -629,27 +621,19 @@ def annotate_file(token_path: str, output_dir: str) -> Optional[str]:
     section_attrs = []
 
     for s in range(len(section_boundaries) - 1):
-        sec_id = s + 1  # section_id 从 1 开始
+        sec_id = s + 1
         bar_start = section_boundaries[s]
         bar_end = section_boundaries[s + 1]
-
-        # 计算该段落占用的 token 范围
         start_bar = bars[bar_start]
-        end_bar = bars[min(bar_end, len(bars) - 1)]
+        end_bar = bars[min(bar_end, n - 1)]
         token_start = start_bar.get('_start_token', 0)
         token_end = end_bar.get('_end_token', n_tokens)
-
-        # 分配 section_id 和 section_type
         for ti in range(token_start, min(token_end, n_tokens)):
             section_ids[ti] = sec_id
             sec_type = section_types[s] if s < len(section_types) else _section_fallback_id(s)
             section_types_arr[ti] = sec_type
-
-        # Section token 位置：该段第一个 token
         if token_start < n_tokens:
             section_token_positions.append(token_start)
-
-        # 段落属性
         n_bars_in_sec = bar_end - bar_start
         primary_key = _get_primary_key(bars, bar_start, bar_end)
         section_attrs.append({
@@ -658,51 +642,67 @@ def annotate_file(token_path: str, output_dir: str) -> Optional[str]:
             'type': sec_type if s < len(section_types) else _section_fallback_id(s),
         })
 
-    # 生成输出
-    sec_path = _get_sec_path(token_path, output_dir)
-    os.makedirs(os.path.dirname(sec_path), exist_ok=True)
-    with open(sec_path, 'w', encoding='utf-8') as f:
-        json.dump({
-            'section_ids': section_ids.tolist(),
-            'section_types': section_types_arr.tolist(),
-            'section_token_positions': section_token_positions,
-            'section_attrs': section_attrs,
-        }, f, ensure_ascii=False)
-
-    return sec_path
+    return {
+        'section_ids': section_ids.tolist(),
+        'section_types': section_types_arr.tolist(),
+        'section_token_positions': section_token_positions,
+        'section_attrs': section_attrs,
+    }
 
 
-def _get_sec_path(token_path: str, output_dir: str) -> str:
-    return str(Path(output_dir) / (Path(token_path).stem + '.sec.json'))
+# ── 文件模式 ─────────────────────────────────────────────────────────────────
 
-
-def _write_single_section(token_path: str, output_dir: str, bars: List[dict]) -> str:
-    """整曲作为一个段落写入（无边界检测时使用）。"""
-    sec_path = _get_sec_path(token_path, output_dir)
+def annotate_file(token_path: str, output_dir: str) -> Optional[str]:
+    """文件模式：读 token JSON → 标注 → 写 .sec.json"""
     try:
         with open(token_path, 'r', encoding='utf-8') as f:
             tokens = json.load(f)
-    except Exception:
+    except Exception as e:
+        logger.warning(f'读取失败 {token_path}: {e}')
         return None
-    n_tokens = len(tokens)
-    n_bars = len(bars)
-    primary_key = _get_primary_key(bars, 0, n_bars)
-    sec_type = _section_fallback_id(0)  # section0 (通用)
+    data = _analyze_tokens(tokens)
+    if data is None:
+        return None
+    sec_path = str(Path(output_dir) / (Path(token_path).stem + '.sec.json'))
     os.makedirs(os.path.dirname(sec_path), exist_ok=True)
     with open(sec_path, 'w', encoding='utf-8') as f:
-        json.dump({
-            'section_ids': [1] * n_tokens,
-            'section_types': [sec_type] * n_tokens,
-            'section_token_positions': [0],
-            'section_attrs': [
-                {
-                    'bars': n_bars,
-                    'key': _key_to_id(primary_key),
-                    'type': sec_type,
-                }
-            ],
-        }, f, ensure_ascii=False)
+        json.dump(data, f, ensure_ascii=False)
     return sec_path
+
+
+def _annotate_worker(args):
+    return annotate_file(args[0], args[1])
+
+
+# ── LMDB 模式 ────────────────────────────────────────────────────────────────
+
+_worker_lmdb_store = None  # per-process global
+
+
+def _worker_init_lmdb(lmdb_path: str):
+    """Pool initializer: 每个 worker 打开一次只读 LMDB。"""
+    global _worker_lmdb_store
+    from chopinote_dataset.lmdb_store import LMDBStore
+    _worker_lmdb_store = LMDBStore.open(lmdb_path, readonly=True,
+                                         map_size=400 * 1024**3)
+
+
+def _annotate_worker_lmdb(file_id: str) -> Optional[tuple]:
+    """LMDB worker: 读 token → 标注 → 返回 (file_id, data)。"""
+    global _worker_lmdb_store
+    store = _worker_lmdb_store
+    if store is None:
+        logger.error(f'Worker LMDB not initialized')
+        return None
+    try:
+        tokens = store.get_tokens(file_id)
+    except Exception as e:
+        logger.warning(f'get_tokens 失败 {file_id}: {e}')
+        return None
+    data = _analyze_tokens(tokens)
+    if data is None:
+        return None
+    return (file_id, data)
 
 
 def _get_primary_key(bars: List[dict], start: int, end: int) -> Optional[str]:
@@ -740,35 +740,85 @@ def _annotate_worker(args):
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
 def cmd_annotate(args):
-    input_dir = Path(args.input_dir)
-    output_dir = Path(args.output_dir)
-    token_files = list(input_dir.glob('*.tokens'))
-    if args.max_files > 0:
-        token_files = token_files[args.start_index:args.start_index + args.max_files]
-    logger.info(f'找到 {len(token_files)} 个 token 文件 (start={args.start_index})')
+    if args.lmdb_path:
+        # ── LMDB 模式 ──
+        logger.info(f'LMDB 模式: {args.lmdb_path}')
+        from chopinote_dataset.lmdb_store import LMDBStore
+        ro_store = LMDBStore.open(args.lmdb_path, readonly=True, map_size=400 * 1024**3)
+        all_ids = list(ro_store.iter_file_ids())
+        ro_store.close()
+        file_ids = all_ids
+        if args.max_files > 0:
+            file_ids = file_ids[args.start_index:args.start_index + args.max_files]
+        logger.info(f'LMDB 文件数: {len(file_ids)}')
 
-    total = len(token_files)
-    if args.num_workers > 1:
+        total = len(file_ids)
         annotated = 0
-        task_args = [(str(f), str(output_dir)) for f in token_files]
-        with multiprocessing.Pool(args.num_workers) as pool:
+        pool = multiprocessing.Pool(args.num_workers, initializer=_worker_init_lmdb,
+                                     initargs=(args.lmdb_path,))
+        write_store = LMDBStore.open(args.lmdb_path, readonly=False, map_size=400 * 1024**3)
+        BATCH_SIZE = 2000
+        batch = []
+        try:
             for i, result in enumerate(pool.imap_unordered(
-                _annotate_worker, task_args, chunksize=500
+                _annotate_worker_lmdb, file_ids, chunksize=100
             )):
+                if result is not None:
+                    fid, data = result
+                    batch.append((fid, data))
+                    annotated += 1
+                if len(batch) >= BATCH_SIZE:
+                    _flush_sec_batch(write_store, batch)
+                    batch.clear()
+                if (i + 1) % 50000 == 0 or (i + 1) == total:
+                    logger.info(f'  [{i+1}/{total}] ✓{annotated} ({(i+1)/total*100:.0f}%)')
+            if batch:
+                _flush_sec_batch(write_store, batch)
+        finally:
+            pool.terminate()
+            pool.join()
+            write_store.close()
+        logger.info(f'标注完成: {annotated}/{total}')
+    else:
+        # ── 文件模式 ──
+        input_dir = Path(args.input_dir)
+        output_dir = Path(args.output_dir)
+        token_files = list(input_dir.glob('*.tokens'))
+        if args.max_files > 0:
+            token_files = token_files[args.start_index:args.start_index + args.max_files]
+        logger.info(f'找到 {len(token_files)} 个 token 文件 (start={args.start_index})')
+
+        total = len(token_files)
+        if args.num_workers > 1:
+            annotated = 0
+            task_args = [(str(f), str(output_dir)) for f in token_files]
+            with multiprocessing.Pool(args.num_workers) as pool:
+                for i, result in enumerate(pool.imap_unordered(
+                    _annotate_worker, task_args, chunksize=500
+                )):
+                    if result is not None:
+                        annotated += 1
+                    if (i + 1) % 50000 == 0 or (i + 1) == total:
+                        logger.info(f'  [{i+1}/{total}] ✓{annotated} ({(i+1)/total*100:.0f}%)')
+        else:
+            annotated = 0
+            for i, f in enumerate(token_files):
+                result = annotate_file(str(f), str(output_dir))
                 if result is not None:
                     annotated += 1
                 if (i + 1) % 50000 == 0 or (i + 1) == total:
                     logger.info(f'  [{i+1}/{total}] ✓{annotated} ({(i+1)/total*100:.0f}%)')
-    else:
-        annotated = 0
-        for i, f in enumerate(token_files):
-            result = annotate_file(str(f), str(output_dir))
-            if result is not None:
-                annotated += 1
-            if (i + 1) % 50000 == 0 or (i + 1) == total:
-                logger.info(f'  [{i+1}/{total}] ✓{annotated} ({(i+1)/total*100:.0f}%)')
 
-    logger.info(f'标注完成: {annotated}/{len(token_files)}')
+        logger.info(f'标注完成: {annotated}/{len(token_files)}')
+
+
+def _flush_sec_batch(store, batch: list):
+    """批量写入 sec 到 LMDB。"""
+    if not batch:
+        return
+    with store.env.begin(db=store.main_db, write=True) as txn:
+        for fid, data in batch:
+            store.put_sec(fid, data, txn=txn)
 
 
 def cmd_check(args):
@@ -797,8 +847,10 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
 
     p_annotate = sub.add_parser('annotate', help='执行标注')
-    p_annotate.add_argument('--input-dir', required=True)
+    p_annotate.add_argument('--input-dir', default=None)
     p_annotate.add_argument('--output-dir', default=None)
+    p_annotate.add_argument('--lmdb-path', default=None,
+                            help='LMDB 路径（设置后从 LMDB 读写，替代 --input-dir）')
     p_annotate.add_argument('--num-workers', type=int, default=1)
     p_annotate.add_argument('--verbose', action='store_true')
     p_annotate.add_argument('--max-files', type=int, default=0)
@@ -810,9 +862,14 @@ def main():
     args = parser.parse_args()
 
     if args.command == 'annotate':
-        if args.output_dir is None:
-            args.output_dir = args.input_dir
-        cmd_annotate(args)
+        if args.lmdb_path:
+            cmd_annotate(args)
+        elif args.input_dir:
+            if args.output_dir is None:
+                args.output_dir = args.input_dir
+            cmd_annotate(args)
+        else:
+            parser.error('annotate 需要 --input-dir 或 --lmdb-path')
     elif args.command == 'check':
         cmd_check(args)
 

@@ -92,6 +92,7 @@ class REMIToMusicXML:
                fast_path: bool = False):
         """Convert REMI events to music21 Score. Optionally write MusicXML."""
         parsed = self._parse_events(events)
+        parsed = self._merge_piano_parts(parsed)  # 4-voice → 2-staff merge
         if fast_path and output_path:
             self._render_raw_xml(parsed, output_path)
             return None  # No music21 Score in fast path
@@ -181,11 +182,16 @@ class REMIToMusicXML:
                             ET.SubElement(clef_el, 'sign').text = cl_sign
                             ET.SubElement(clef_el, 'line').text = cl_line
 
-                # ── Notes / Rests ──
+                # ── Notes / Rests (with chord support for merged piano parts) ──
                 positions = sorted(part_data.get(m, {}).keys())
                 for pos in positions:
                     items = part_data[m][pos]
+                    # 如果既有 note 又有 rest → 去掉 rest（合并后可能引入冲突）
+                    has_note = any(ni['type'] == 'note' for ni in items)
+                    note_first = True
                     for ni in items:
+                        if ni['type'] == 'rest' and has_note:
+                            continue
                         if ni['type'] == 'rest':
                             note_el = ET.SubElement(measure_el, 'note')
                             ET.SubElement(note_el, 'rest')
@@ -193,6 +199,10 @@ class REMIToMusicXML:
                             ET.SubElement(note_el, 'duration').text = str(int(dur))
                         elif ni['type'] == 'note':
                             note_el = ET.SubElement(measure_el, 'note')
+                            # 第二个及之后的 note → 标记为 chord
+                            if not note_first:
+                                ET.SubElement(note_el, 'chord')
+                            note_first = False
                             # Pitch: stored as integer MIDI number in parsed events
                             midi_pitch = ni.get('pitch')
                             if midi_pitch is not None:
@@ -275,7 +285,7 @@ class REMIToMusicXML:
 
             # ── Position ──
             elif token_type == '<Position':
-                cur_position = value
+                cur_position = int(value)
                 pos_articulations.clear()
                 pos_ornaments.clear()
 
@@ -300,7 +310,13 @@ class REMIToMusicXML:
                     current_sub = int(parts_l[1])
                 else:
                     current_prog = int(s)
-                    current_sub = 0
+                    current_sub = 0  # reset; Voice token (next in stream) overrides
+
+            # ── Voice token (v0.3.4: separate from Program) ──
+            elif token_type == '<Voice':
+                current_sub = int(value)
+
+            # ── Old-style <Program 0_3> format: Voice encoded in sub ──
 
             # ── Tuplet context ──
             elif token_type == '<TupletStart':
@@ -316,7 +332,7 @@ class REMIToMusicXML:
             elif token_type == '<Note_ON':
                 # Chord support: accumulate multiple Note_ON before Duration
                 pending_notes.append({
-                    'interval': value,
+                    'interval': int(value),
                     'vel': 0,
                     'prog': current_prog,
                     'sub': current_sub,
@@ -329,9 +345,10 @@ class REMIToMusicXML:
             elif token_type == '<Velocity':
                 # Apply velocity to ALL pending notes
                 for pn in pending_notes:
-                    pn['vel'] = value
+                    pn['vel'] = int(value)
 
             elif token_type == '<Duration':
+                dur_val = int(value)
                 if pending_notes:
                     tonic = key_name_to_tonic_midi(current_key_name)
                     for pn in pending_notes:
@@ -341,7 +358,7 @@ class REMIToMusicXML:
                             'type': 'note',
                             'pitch': midi_pitch,
                             'velocity': pn['vel'],
-                            'duration': value,
+                            'duration': dur_val,
                             'articulations': list(pn['articulations']),
                             'ornaments': list(pn['ornaments']),
                             'grace_type': pending_grace_type,
@@ -352,7 +369,7 @@ class REMIToMusicXML:
                 elif pending_rest:
                     parts[(pending_rest_prog, pending_rest_sub)][cur_measure][cur_position].append({
                         'type': 'rest',
-                        'duration': value,
+                        'duration': dur_val,
                     })
                     pending_rest = False
 
@@ -419,6 +436,91 @@ class REMIToMusicXML:
             'arpeggio_events': arpeggio_events,
             'total_measures': total_measures,
         }
+
+    def _merge_piano_parts(self, parsed: dict) -> dict:
+        """将 4 声部钢琴 (prog=0) 合并为 2 行谱表。
+
+        V0+V1 → 右手 (sub=0, 高音谱号)
+        V2+V3 → 左手 (sub=1, 低音谱号)
+        非钢琴乐器保持不变。
+
+        同时 remap performance events (力度/踏板/连奏号等) 中的 sub。
+        """
+        parts = parsed['parts']
+        piano_keys = [(p, s) for (p, s) in parts if p == 0]
+        if not piano_keys:
+            return parsed  # 没有钢琴声部，无需合并
+
+        right_hand: dict = defaultdict(lambda: defaultdict(list))
+        left_hand: dict = defaultdict(lambda: defaultdict(list))
+        new_parts: dict = {}
+
+        for (prog, sub), part_data in parts.items():
+            if prog != 0:
+                new_parts[(prog, sub)] = part_data
+                continue
+            target = right_hand if sub in (0, 1) else left_hand
+            for m, positions in part_data.items():
+                for pos, items in positions.items():
+                    target[m][pos].extend(items)
+
+        new_parts[(0, 0)] = {m: dict(ps) for m, ps in right_hand.items()}
+        new_parts[(0, 1)] = {m: dict(ps) for m, ps in left_hand.items()}
+        parsed['parts'] = new_parts
+
+        # ── Remap clefs: 右手→高音, 左手→低音 ──
+        new_clefs: dict = defaultdict(list)
+        for m, clef_list in parsed.get('clef_per_measure', {}).items():
+            has_rh = any(p == 0 and s in (0, 1) for p, s, _ in clef_list)
+            has_lh = any(p == 0 and s in (2, 3) for p, s, _ in clef_list)
+            for prog, sub, clef_name in clef_list:
+                if prog != 0:
+                    new_clefs[m].append((prog, sub, clef_name))
+            if has_rh:
+                new_clefs[m].append((0, 0, 'treble'))
+            if has_lh:
+                new_clefs[m].append((0, 1, 'bass'))
+
+        # 没有 clef 信息的钢琴→从第一个有内容的 measure 推断
+        piano_has_clef = any(
+            prog == 0 for cl in new_clefs.values() for prog, _, _ in cl
+        )
+        if not piano_has_clef and parsed.get('total_measures', 0) > 0:
+            for m in range(parsed['total_measures']):
+                if right_hand.get(m) or left_hand.get(m) or m == 0:
+                    new_clefs[m].append((0, 0, 'treble'))
+                    new_clefs[m].append((0, 1, 'bass'))
+                    break
+        parsed['clef_per_measure'] = dict(new_clefs)
+
+        # ── Remap performance events ──
+        def _remap_sub(prog: int, sub: int) -> int:
+            if prog == 0:
+                return 0 if sub in (0, 1) else 1
+            return sub
+
+        for ev_key in ('dynamics', 'pedal_events', 'hairpin_events',
+                        'octave_events'):
+            if ev_key not in parsed:
+                continue
+            parsed[ev_key] = [
+                (m, pos, prog, _remap_sub(prog, sub), val)
+                for (m, pos, prog, sub, val) in parsed[ev_key]
+            ]
+
+        if 'slur_events' in parsed:
+            parsed['slur_events'] = [
+                (m, pos, prog, _remap_sub(prog, sub), val)
+                for (m, pos, prog, sub, val) in parsed['slur_events']
+            ]
+
+        if 'arpeggio_events' in parsed:
+            parsed['arpeggio_events'] = [
+                (m, pos, prog, _remap_sub(prog, sub))
+                for (m, pos, prog, sub) in parsed['arpeggio_events']
+            ]
+
+        return parsed
 
     def _build_score(self, parsed: dict):
         """Build music21 Score from parsed data."""
@@ -566,7 +668,7 @@ class REMIToMusicXML:
                                 pending_slurs.pop(i)
                                 break
 
-                    if rests_at_pos:
+                    if rests_at_pos and not notes_at_pos:
                         ri = rests_at_pos[0]
                         r = note.Rest(
                             quarterLength=ri.get('duration', 1) * self.quarter_per_position)

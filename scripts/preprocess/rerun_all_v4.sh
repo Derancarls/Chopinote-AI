@@ -39,16 +39,16 @@ python scripts/structure_annotator.py annotate \
 log "Stage 4/6 done ($(date '+%H:%M:%S'))"
 
 # ── Stage 5: SSF annotation ─────────────────────────────────
-log "Stage 5/6: SSF annotation → .ssf.json"
+log "Stage 5/6: SSF annotation → LMDB (v5:<id>:ssf)"
 python scripts/generate_ssf.py annotate \
-    --input-dir /root/autodl-tmp/data/processed/tokens_v0.3.4 \
+    --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb \
     --num-workers 25 2>&1 || log "SSF exit=$? (non-fatal)"
 log "Stage 5/6 done ($(date '+%H:%M:%S'))"
 
 # ── Stage 6: Figuration annotation ──────────────────────────
-log "Stage 6/6: Figuration annotation → inject FigV tokens"
+log "Stage 6/6: Figuration annotation → LMDB (v5:<id>:fig)"
 python scripts/generate_fig.py annotate \
-    --input-dir /root/autodl-tmp/data/processed/tokens_v0.3.4 \
+    --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb \
     --num-workers 25 2>&1 || log "Fig exit=$? (non-fatal)"
 log "Stage 6/6 done ($(date '+%H:%M:%S'))"
 
