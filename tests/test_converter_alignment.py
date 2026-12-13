@@ -159,7 +159,7 @@ class TestPDMXRestHasDuration:
             if ttype == '<Rest>':
                 if i + 1 < len(events) and events[i + 1][0] == '<Duration':
                     dur = events[i + 1][1]
-                    assert dur == 4, f'4/4 拍 rest duration 应为 4, 实际 {dur}'
+                    assert int(dur) == 4, f'4/4 拍 rest duration 应为 4, 实际 {dur}'
 
 
 # ── 测试: PDMX Grace Note ───────────────────────────────────
@@ -217,7 +217,7 @@ class TestFastMIDIGraceNote:
                 assert events[i + 3][0] == '<Duration', (
                     f'Velocity 后应为 Duration，实际 {events[i + 3][0]}')
                 # Grace note duration should be 1
-                assert events[i + 3][1] == 1, (
+                assert int(events[i + 3][1]) == 1, (
                     f'倚音 duration 应为 1，实际 {events[i + 3][1]}')
                 break
 

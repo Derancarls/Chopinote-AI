@@ -7,6 +7,7 @@ Chopinote-AI CLI: 钢琴谱续写命令行工具
     chopin best.pt input.musicxml -n 3
 """
 import argparse
+from dataclasses import fields
 import logging
 import os
 import sys
@@ -24,6 +25,7 @@ if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
 from chopinote_model.config import ModelConfig
+from chopinote_model.checkpoint import load_checkpoint
 from chopinote_model.model import MusicTransformer
 from chopinote_model.generate import GenerationParams
 from chopinote_dataset.tokenizer import REMITokenizer
@@ -48,12 +50,15 @@ def load_model(checkpoint_path: str, device: torch.device, infer_cfg=None):
         print(f'  [X] checkpoint 文件不存在: {checkpoint_path}')
         sys.exit(1)
 
-    ckpt = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+    ckpt = load_checkpoint(checkpoint_path, map_location='cpu')
 
     # 重建配置（优先用 checkpoint 中的值）
     saved_config = ckpt.get('config')
     if isinstance(saved_config, dict):
-        config = ModelConfig(**saved_config)
+        valid_fields = {f.name for f in fields(ModelConfig)}
+        config = ModelConfig(**{
+            k: v for k, v in saved_config.items() if k in valid_fields
+        })
     elif saved_config is not None:
         config = saved_config
     else:
@@ -188,7 +193,11 @@ def _estimate_seed_complexity(seed_tokens: torch.Tensor, tokenizer) -> float:
             note_count += 1
         elif etype == tokenizer.DURATION:
             total_durs += 1
-            if evalue <= 4:
+            try:
+                dur_val = int(evalue)
+            except (TypeError, ValueError):
+                dur_val = 4
+            if dur_val <= 4:
                 short_durs += 1
         elif etype == tokenizer.REST:
             rest_count += 1
@@ -348,6 +357,7 @@ def generate_with_progress(
     from chopinote_model.generate import (
         GM_INSTRUMENT_RANGES, SUBTRACK_RANGES, KEY_TO_DIATONIC_PITCHES,
         _parse_program, _parse_subtrack, get_polyphony_cap,
+        _build_inference_conditioning,
     )
     from chopinote_dataset.tokenizer import key_name_to_tonic_midi
     _OFFSET = 60
@@ -425,8 +435,11 @@ def generate_with_progress(
     current_tonic_midi: int = 60
     for tid in reversed(seed_tokens[0].tolist()):
         ts = tokenizer.decode_token(tid)
-        if ts.startswith('<Key'):
-            current_key = ts[len('<Key') + 1:-1]  # 如 'C', 'Am', 'F#'
+        if ts.startswith(tokenizer.TONIC) or ts.startswith('<Key'):
+            prefix = tokenizer.TONIC if ts.startswith(tokenizer.TONIC) else '<Key'
+            current_key = ts[len(prefix) + 1:-1]
+            if current_key.endswith('m'):
+                current_key = current_key[:-1]
             current_tonic_midi = key_name_to_tonic_midi(current_key)
             break
 
@@ -467,7 +480,12 @@ def generate_with_progress(
         if step > 0:
             next_token = generated[:, -1:]
 
-        logits = model.forward(next_token, kv_caches=kv_caches, measure_ids=cached_measure_ids)
+        conditioning = _build_inference_conditioning(
+            generated[0].tolist(), tokenizer, model,
+            None, seed_measure_count, [0, 1, 2, 3],
+        )
+        logits = model.forward(
+            next_token, kv_caches=kv_caches, **conditioning)
         logits = logits[:, -1, :] / temperature  # (1, V)
 
         # ── 复杂度控制 ──────────────────────────────────
@@ -577,13 +595,21 @@ def generate_with_progress(
 
         # 追踪 Program / Position / NOTE_ON
         ts = tokenizer.decode_token(token_id)
-        if ts.startswith('<Key'):
-            current_key = ts[len('<Key') + 1:-1]
+        if ts.startswith(tokenizer.TONIC) or ts.startswith('<Key'):
+            prefix = tokenizer.TONIC if ts.startswith(tokenizer.TONIC) else '<Key'
+            current_key = ts[len(prefix) + 1:-1]
+            if current_key.endswith('m'):
+                current_key = current_key[:-1]
             current_tonic_midi = key_name_to_tonic_midi(current_key)
         if ts.startswith(_prog_prefix):
             cur_program = _parse_program(ts)
             cur_subtrack = _parse_subtrack(ts)
             notes_since_last_switch = 0
+        elif ts.startswith(tokenizer.VOICE):
+            try:
+                cur_subtrack = int(ts.split(' ')[1].rstrip('>'))
+            except (IndexError, ValueError):
+                pass
         elif ts.startswith(_pos_prefix):
             cur_position = int(ts[len(_pos_prefix) + 1:-1])
             notes_this_pos.clear()
@@ -1148,49 +1174,20 @@ def generate_section_aware_once(
     model, tokenizer, seed_tokens, device,
     params: dict, model_vocab_size: int,
 ) -> tuple[list[int], dict]:
-    """段落感知两阶段生成，返回 (token_id_list, stats)。"""
+    """段落感知生成兼容入口。
+
+    The old Stage-1/Stage-2 chord pipeline referenced tokens removed in
+    v0.3. Route this public CLI mode through the maintained Stage-3 engine.
+    """
     import time
-    from chopinote_model.generate import generate_structure_plan, section_aware_generate
+    from chopinote_model.generate import stage3_iterative_generate
 
     start_time = time.time()
-
-    # Stage 1: 结构规划
-    print('  [Stage 1/2] 结构规划...')
-    form_constraint = {
-        'form': params.get('section_form', 'sonata'),
-        'total_bars': params.get('section_total_bars', 64),
-    }
-
-    structure_tokens = generate_structure_plan(
+    full_tokens, report = stage3_iterative_generate(
         model, tokenizer, list(seed_tokens),
-        form_constraint=form_constraint,
-        max_new_tokens=params.get('structure_max_tokens', 32),
-        temperature=params.get('temperature', 1.0),
-        top_k=params.get('top_k', 20),
-    )
-
-    # Parse structure tokens into section plan
-    section_plan = _parse_structure_tokens(structure_tokens, tokenizer)
-    if not section_plan:
-        print('  [!] 结构规划为空，使用默认奏鸣曲式')
-        section_plan = [
-            {'type': 'exposition', 'bars': 16, 'key': 'C'},
-            {'type': 'development', 'bars': 16, 'key': 'G'},
-            {'type': 'recapitulation', 'bars': 16, 'key': 'C'},
-            {'type': 'coda', 'bars': 8, 'key': 'C'},
-        ]
-
-    print(f'  结构规划: {len(section_plan)} 段')
-    for i, sec in enumerate(section_plan):
-        print(f'    段{i+1}: {sec["type"]} x {sec["bars"]}bars key={sec.get("key", "?")}')
-
-    # Stage 2: 段落条件生成
-    print('  [Stage 2/2] 段落条件生成...')
-    full_tokens = section_aware_generate(
-        model, tokenizer, list(seed_tokens),
-        section_plan=section_plan,
         max_bars=params.get('max_bars', 64),
-        max_new_tokens=params.get('max_new_tokens', 4096),
+        form=params.get('section_form', 'free'),
+        max_retries=params.get('max_retries', 1),
         temperature=params.get('temperature', 1.0),
         top_k=params.get('top_k', 20),
     )
@@ -1207,6 +1204,7 @@ def generate_section_aware_once(
         'total_tokens': len(full_tokens),
         'time_seconds': elapsed,
         'tokens_per_sec': max(0, new_tokens) / elapsed if elapsed > 0 else 0,
+        'abc_report': report,
     }
 
     return full_tokens, stats
@@ -1513,6 +1511,7 @@ def main():
     params['section_form'] = args.section_form if args.section_form is not None else cfg.section_form
     params['section_total_bars'] = args.section_total_bars if args.section_total_bars is not None else cfg.section_total_bars
     params['structure_max_tokens'] = 64  # 结构规划最多 64 tokens
+    params['max_retries'] = args.max_retries
     # ─────────────────────────────────────────────────────
 
     print()
@@ -1644,7 +1643,10 @@ def main():
             # 写 reward log — 统一路径 + 传 dataclass 字段
             try:
                 write_reward_log(
-                    '/root/autodl-tmp/chopinote/reward_log.jsonl',
+                    os.environ.get(
+                        'CHOPINOTE_REWARD_LOG',
+                        str(Path.cwd() / 'rewards' / 'reward_log.jsonl'),
+                    ),
                     eval_report,
                     novelty,
                     diversity,

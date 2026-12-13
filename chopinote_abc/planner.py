@@ -27,6 +27,18 @@ FORM_TEMPLATES: dict[str, list[tuple[str, float, list[str], float | None]]] = {
         ('section_a', 0.50, [], 0.10),
         ('section_b', 0.50, [], 0.15),
     ],
+    'aba': [
+        ('section_a', 0.40, [], 0.08),
+        ('section_b', 0.20, [], 0.25),
+        ('section_a', 0.40, [], 0.08),
+    ],
+    'rondo': [
+        ('section_a', 0.25, [], 0.08),
+        ('section_b', 0.15, [], 0.20),
+        ('section_a', 0.20, [], 0.08),
+        ('section_c', 0.15, [], 0.25),
+        ('section_a', 0.25, [], 0.08),
+    ],
     'theme_variations': [
         ('theme1',    0.20, [], 0.05),
         ('variation', 0.20, [], 0.25),
@@ -120,10 +132,42 @@ def plan_structure(seed_tokens: list[int], tokenizer,
     # 3. 计算需要生成的小节数
     remaining_bars = max(1, target_bars - seed_bar_count)
 
-    # 4. 取模板
-    template = FORM_TEMPLATES.get(form, FORM_TEMPLATES['free'])
+    # 4. 保留 seed 的实际拍号/速度/乐器，避免生成框架覆盖输入元数据
+    seed_timesig = '4/4'
+    seed_tempo = 120
+    seed_programs: list[int] = []
+    for tid in seed_tokens:
+        ts = tokenizer.decode_token(tid)
+        if ts.startswith(tokenizer.TIMESIG):
+            value = ts[len(tokenizer.TIMESIG) + 1:-1]
+            if value in tokenizer.TIME_SIGNATURES:
+                seed_timesig = value
+        elif ts.startswith(tokenizer.TEMPO):
+            try:
+                seed_tempo = int(ts[len(tokenizer.TEMPO) + 1:-1])
+            except ValueError:
+                pass
+        elif ts.startswith(tokenizer.PROGRAM):
+            try:
+                prog = int(ts[len(tokenizer.PROGRAM) + 1:-1].split('_')[0])
+            except ValueError:
+                continue
+            if prog not in seed_programs:
+                seed_programs.append(prog)
+    if not seed_programs:
+        seed_programs = [0]
 
-    # 5. 按比例分配
+    # 5. 取模板（兼容 CLI 使用的连字符命名）
+    form_aliases = {
+        'theme-variations': 'theme_variations',
+        'variations': 'theme_variations',
+    }
+    form = form_aliases.get(form, form)
+    template = FORM_TEMPLATES.get(form, FORM_TEMPLATES['free'])
+    if remaining_bars < len(template):
+        template = template[:remaining_bars]
+
+    # 6. 按比例分配
     sections = []
     total_ratio = sum(r for _, r, _, _ in template)
     bar_allocated = 0
@@ -166,6 +210,9 @@ def plan_structure(seed_tokens: list[int], tokenizer,
             cadence=cadence,
             innovation_budget=innov_budget or 0.1,
             development_ops=dev_ops,
+            time_signature=seed_timesig,
+            tempo=seed_tempo,
+            programs=list(seed_programs),
         ))
 
     return sections

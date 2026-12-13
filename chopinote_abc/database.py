@@ -94,6 +94,12 @@ class SectionPlan:
         # v0.3.2: PhrasePlan 列表, 由 plan_phrases_for_section() 填充
     voice_figs: dict[int, int] = field(default_factory=dict)
         # v0.3.2 gen5: A1 显式指定 per-voice fig {voice_idx: fig_type_idx}
+    time_signature: str = '4/4'
+        # 本段默认拍号，来自 seed
+    tempo: int = 120
+        # 本段默认速度，来自 seed
+    programs: list[int] = field(default_factory=list)
+        # 本段乐器 program，空列表表示使用 Piano 0
 
     def get_phrase_at_bar(self, bar_idx: int):
         """查询 bar_idx (段内偏移) 属于哪个乐句。"""
@@ -282,8 +288,12 @@ class A1DB:
 
     def adjust_section_bars(self, section_idx: int, delta: int):
         """调整某段的小节数。"""
+        if not 0 <= section_idx < len(self.sections):
+            return
         self.section_adjustments[section_idx] = (
             self.section_adjustments.get(section_idx, 0) + delta)
+        self.sections[section_idx].bars = max(1, self.sections[section_idx].bars + delta)
+        self._reindex()
 
     def insert_cadence(self, bar: int, cadence_type: str):
         """C 补终止式标记。"""
@@ -340,14 +350,21 @@ class A1DB:
                     f'{tokenizer.TONIC} {sec.key}>')
                 tokens.append(tonic_tid)
 
-                # ── TimeSig (仅变化时输出) ──
-                # 简化：段级拍号固定 4/4
-                ts_tid = tokenizer.encode_token('<TimeSig 4/4>')
+                # ── TimeSig / Tempo（来自 seed 或段落计划）──
+                timesig = sec.time_signature or '4/4'
+                ts_tid = tokenizer.encode_token(f'{tokenizer.TIMESIG} {timesig}>')
                 tokens.append(ts_tid)
 
-                # ── Tempo (仅变化时输出) ──
-                tempo_tid = tokenizer.encode_token('<Tempo 120>')
+                tempo = int(max(30, min(240, sec.tempo or 120)))
+                tempo = (tempo // 10) * 10
+                tempo_tid = tokenizer.encode_token(f'{tokenizer.TEMPO} {tempo}>')
                 tokens.append(tempo_tid)
+
+                # ── Program（内容槽不采样乐器）──
+                programs = sec.programs or [0]
+                for prog in programs:
+                    tokens.append(tokenizer.encode_token(
+                        f'{tokenizer.PROGRAM} {int(prog)}>'))
 
                 # ── Clefs (每 bar 活跃声部对应谱号) ──
                 for v in voice_plan:
@@ -378,9 +395,16 @@ class A1DB:
                     cad_tid = tokenizer.encode_token(
                         f'{tokenizer.CADENCE} {sec.cadence}>')
                     tokens.append(cad_tid)
+                    if bar_offset == sec.bars - 1:
+                        self.cadence_markers[global_bar] = sec.cadence
 
                 # ── Position → 内容槽 ──
-                for pos in range(tokenizer.grid_size):
+                num, den = (int(v) for v in timesig.split('/', 1))
+                positions = max(1, min(
+                    tokenizer.grid_size,
+                    int(round(num * tokenizer.grid_size / den)),
+                ))
+                for pos in range(positions):
                     pos_tid = tokenizer.encode_token(
                         f'{tokenizer.POSITION} {pos}>')
                     tokens.append(pos_tid)
@@ -414,32 +438,11 @@ class A1DB:
         return tokens
 
     def build_harmony_tokens(self, tokenizer) -> list[int]:
-        """序列化全曲 harmony（含 overrides）→ token 序列，供 prefix ②。"""
-        tokens = []
-        combined: dict[int, ChordAtBar] = {}
-        for c in self.harmony:
-            combined[c.bar] = c
-        combined.update(self.overrides)
-
-        last_func = None
-        last_inv = None
-        for bar in sorted(combined.keys()):
-            c = combined[bar]
-            # 去重：和弦功能+转位都没变就跳过
-            if c.func == last_func and c.inv == last_inv:
-                continue
-            last_func = c.func
-            last_inv = c.inv
-
-            bar_tid = tokenizer.encode_token(tokenizer.BAR)
-            tokens.append(bar_tid)
-            chord_tid = tokenizer.encode_token(f'<Chord {c.func}>')
-            tokens.append(chord_tid)
-            inv_label = 'Root' if c.inv == 'root' else c.inv
-            inv_tid = tokenizer.encode_token(f'<Inv {inv_label}>')
-            tokens.append(inv_tid)
-
-        return tokens
+        """Deprecated: Chord/Inv tokens were removed in v0.3."""
+        raise NotImplementedError(
+            'Harmony is encoded through SSF fields; use '
+            'chopinote_abc.planner.harmony_to_ssf() instead.'
+        )
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -876,10 +879,20 @@ class A3DB:
         """C 用：从 bar 0 到当前的全曲统计画像。"""
         if not self.bar_log:
             return SectionStats(section_idx=-1)
-        dummy = A3DB()
-        dummy.bar_log = self.bar_log
-        dummy.snapshot_section(-1, [], None)
-        return dummy.section_snapshots.get(-1, SectionStats(section_idx=-1))
+        n = len(self.bar_log)
+        cumulative = SectionStats(section_idx=-1)
+        cumulative.density = sum(b.density for b in self.bar_log) / n
+        cumulative.rest_ratio = sum(b.rest_ratio for b in self.bar_log) / n
+        cumulative.velocity_mean = sum(b.velocity_mean for b in self.bar_log) / n
+        cumulative.harmonic_rhythm = (
+            sum(b.harmonic_rhythm for b in self.bar_log) / n)
+        if self.bar_log[0].pitch_class_dist:
+            dim = len(self.bar_log[0].pitch_class_dist)
+            cumulative.pitch_class_dist = [
+                sum(b.pitch_class_dist[i] for b in self.bar_log) / n
+                for i in range(dim)
+            ]
+        return cumulative
 
     def get_last_bar(self) -> BarStats:
         """B 用：刚写完的那个 bar 的完整统计。"""
@@ -1190,12 +1203,13 @@ class A2DB:
         for label_tag, bar_idx in landmarks:
             # 从 A3 bar_log 定位该 bar 的 token 范围
             label = f'seed_{label_tag}'
+            purified = purify_tokens(seed_tokens[-256:], tokenizer)
             self.records[label] = MotifRecord(
                 section_idx=-1,
                 source_bars=[bar_idx],
                 label=label,
-                purified_tokens=purify_tokens(seed_tokens[-256:], tokenizer),
-                dna=extract_dna(seed_tokens[-256:], tokenizer),
+                purified_tokens=purified,
+                dna=extract_dna(purified, tokenizer),
             )
 
     def from_section(self, section_idx: int, section_tokens: list[int],
@@ -1232,13 +1246,14 @@ class A2DB:
             bar_tokens = _slice_bar_tokens(
                 section_tokens, tokenizer, bar_offset,
                 section.bars)
+            purified = purify_tokens(bar_tokens, tokenizer)
 
             self.records[label] = MotifRecord(
                 section_idx=section_idx,
                 source_bars=[bar_idx],
                 label=label,
-                purified_tokens=purify_tokens(bar_tokens, tokenizer),
-                dna=extract_dna(purify_tokens(bar_tokens, tokenizer), tokenizer),
+                purified_tokens=purified,
+                dna=extract_dna(purified, tokenizer),
             )
 
     def archive_from_section(self, section_idx: int, tokens: list[int],

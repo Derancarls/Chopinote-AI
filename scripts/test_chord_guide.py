@@ -30,7 +30,8 @@ def main():
     tokenizer = REMITokenizer(grid_size=16, velocity_levels=8)
 
     # Load model
-    ckpt = torch.load(CKPT, map_location='cpu', weights_only=False)
+    from chopinote_model.checkpoint import load_checkpoint
+    ckpt = load_checkpoint(CKPT, map_location='cpu')
     config = ModelConfig(**ckpt['config']) if isinstance(ckpt['config'], dict) else ckpt['config']
     model = MusicTransformer(config)
     state = model.state_dict()

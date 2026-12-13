@@ -644,6 +644,10 @@ class REMITokenizer:
         """All framework tokens that should NOT be sampled during generation."""
         ids = set()
         ids.add(self.bar_token_id)
+        for prog in self.PROGRAM_NAMES:
+            ids.add(self.encode_token(f'{self.PROGRAM} {prog}>'))
+            for sub in range(1, self.MAX_SUBTRACKS):
+                ids.add(self.encode_token(f'{self.PROGRAM} {prog}_{sub}>'))
         ids.update(self.tonic_token_ids)
         for ts in self.TIME_SIGNATURES:
             ids.add(self.encode_token(f'{self.TIMESIG} {ts}>'))

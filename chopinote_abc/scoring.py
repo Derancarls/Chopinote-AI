@@ -319,8 +319,11 @@ def _evaluate_specific(score: Score, seed_tokens: list[int],
     seed_keys = set()
     for t in seed_tokens:
         s = tokenizer.decode_token(t)
-        if s.startswith('<Key'):
-            seed_keys.add(s)
+        if s.startswith(tokenizer.TONIC):
+            seed_keys.add(s[len(tokenizer.TONIC) + 1:-1])
+        elif s.startswith('<Key'):
+            name = s[len('<Key') + 1:-1]
+            seed_keys.add(name[:-1] if name.endswith('m') else name)
     key_match = 1.0 if not seed_keys or seed_keys & gen_keys else 0.5
 
     consistency = {

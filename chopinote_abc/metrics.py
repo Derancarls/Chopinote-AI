@@ -297,12 +297,15 @@ def interval_step_ratio(tokens: list[int], tokenizer) -> float:
 
 
 def key_consistency(tokens: list[int], tokenizer) -> float:
-    """调性稳定性（KEY token 变化检测）。"""
+    """调性稳定性（Tonic/legacy Key token 变化检测）。"""
     keys = set()
     for t in tokens:
         s = tokenizer.decode_token(t)
-        if s.startswith("<Key"):
-            keys.add(s)
+        if s.startswith(tokenizer.TONIC):
+            keys.add(s[len(tokenizer.TONIC) + 1:-1])
+        elif s.startswith("<Key"):
+            name = s[len("<Key") + 1:-1]
+            keys.add(name[:-1] if name.endswith("m") else name)
     if len(keys) <= 1:
         return 1.0
     return max(0.0, 1.0 - (len(keys) - 1) * 0.5)
@@ -565,7 +568,7 @@ def token_type_kl(tokens: list[int], tokenizer,
     """Token 类型分布 KL 散度。"""
     _TT_PREFIXES = [
         '<Note_ON', '<Duration', '<Position', '<Rest', '<Velocity',
-        '<Bar', '<Key', '<TimeSig', '<Tempo', '<Program',
+        '<Bar', '<Tonic', '<Key', '<TimeSig', '<Tempo', '<Program',
         '<Chord ', '<Pedal', '<Slur', '<Hairpin', '<Dynamic',
         '<Artic', '<Ornament', '<GraceNote', '<Tuplet',
         '<Octave', '<Arpeggio', '<Tie',
@@ -731,6 +734,19 @@ def progression_validity(tokens: list[int], tokenizer) -> float:
 
 def cadence_quality(tokens: list[int], tokenizer) -> float:
     """终止式质量 — 检查段落结尾是否有合理终止式。"""
+    for tid in reversed(tokens[-128:]):
+        ts = tokenizer.decode_token(tid)
+        if ts.startswith(tokenizer.CADENCE):
+            cadence = ts[len(tokenizer.CADENCE) + 1:-1]
+            return {
+                'PAC': 1.0,
+                'IAC': 0.8,
+                'HC': 0.6,
+                'DC': 0.5,
+                'PC': 0.75,
+                'none': 0.1,
+            }.get(cadence, 0.5)
+
     chords = _extract_chord_sequence(tokens, tokenizer)
     if len(chords) < 3:
         return 0.5

@@ -5,6 +5,7 @@ import shutil
 import time
 import logging
 import threading
+from dataclasses import asdict
 from pathlib import Path
 from typing import Optional, List
 
@@ -17,6 +18,7 @@ from torch.amp import autocast
 from torch.utils.tensorboard import SummaryWriter
 
 from .config import ModelConfig, TrainingConfig
+from .checkpoint import load_checkpoint
 from .dataset import TokenDataset, collate_fn, collate_fn_packed
 
 try:
@@ -141,7 +143,7 @@ class Trainer:
                 'optimizer_state_dict': opt_cpu,
                 'scheduler_state_dict': sched_cpu,
                 'loss': loss,
-                'config': self.model_config,
+                'config': asdict(self.model_config),
                 'ema_state_dict': self._ema_model,  # None if disabled
             }
             torch.save(step_state, step_path)
@@ -175,7 +177,7 @@ class Trainer:
                     'step': step,
                     'model_state_dict': model_cpu,
                     'loss': loss,
-                    'config': self.model_config,
+                    'config': asdict(self.model_config),
                     'ema_state_dict': self._ema_model,
                 }
                 torch.save(best_state, tmp_path)
@@ -211,7 +213,7 @@ class Trainer:
 
     def load_checkpoint(self, checkpoint_path: str):
         """恢复 checkpoint（支持 vocab/参数量变化，自动跳过 shape 不匹配的权重）。"""
-        checkpoint = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
+        checkpoint = load_checkpoint(checkpoint_path, map_location=self.device)
         state_dict = checkpoint['model_state_dict']
         model_state = self.model.state_dict()
 
@@ -462,6 +464,7 @@ class Trainer:
                         model_kwargs['section_ids'] = batch['section_ids'].to(self.device)
                         model_kwargs['section_types'] = batch['section_types'].to(self.device)
                         model_kwargs['return_sec_head'] = True
+                    model_kwargs['return_aux'] = True
                     output = model(input_ids, attention_mask, **model_kwargs)
 
                     # ── v0.3.4: 解析多任务输出 ─────────────────
@@ -1296,6 +1299,7 @@ class Trainer:
                     model_kwargs['section_types'] = batch['section_types'].to(self.device)
                     model_kwargs['return_sec_head'] = True
 
+                model_kwargs['return_aux'] = True
                 with autocast('cuda', dtype=torch.bfloat16):
                     output = self.model(input_ids, attention_mask, **model_kwargs)
 

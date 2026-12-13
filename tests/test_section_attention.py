@@ -20,7 +20,15 @@ cuda_only = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires C
 
 @pytest.fixture
 def config():
-    return ModelConfig()
+    return ModelConfig(
+        vocab_size=574,
+        d_model=64,
+        n_layers=1,
+        n_heads=4,
+        d_ff=128,
+        max_seq_len=512,
+        dropout=0.0,
+    )
 
 
 @pytest.fixture
@@ -182,13 +190,12 @@ class TestForwardSection:
                        return_sec_head=True)
 
         assert isinstance(result, tuple)
-        logits, sec_head = result
+        logits = result[0]
+        sec_head = next(item for item in result[1:] if isinstance(item, dict))
         assert logits.shape == (B, T, model.config.vocab_size)
-        assert 'bars' in sec_head
         assert 'key' in sec_head
         assert 'type' in sec_head
-        assert sec_head['bars'].shape == (B, T, model.config.n_section_bars_classes + 1)
-        assert sec_head['key'].shape == (B, T, 31)
+        assert sec_head['key'].shape == (B, T, model.config.ssf_dim)
         assert sec_head['type'].shape == (B, T, 23)
 
     def test_forward_section_ids_longer_than_input(self, model):
@@ -339,7 +346,10 @@ class TestSectionConstants:
 
     def test_section_embedding_zero_vector(self):
         """section_embedding[NO_SECTION_ID] 为零向量。"""
-        config = ModelConfig(use_section_attention=True)
+        config = ModelConfig(
+            d_model=64, n_heads=4, n_layers=1, d_ff=128,
+            max_seq_len=128, use_section_attention=True, dropout=0.0,
+        )
         model = MusicTransformer(config)
         zero_row = model.section_embedding.weight[NO_SECTION_ID]
         assert torch.all(zero_row == 0), \
@@ -357,6 +367,5 @@ class TestSectionPredictionHead:
         x = torch.randn(B, T, model.config.d_model, device=device)
         out = model.section_head(x)
 
-        assert out['bars'].shape == (B, T, model.config.n_section_bars_classes + 1)
-        assert out['key'].shape == (B, T, 31)
+        assert out['key'].shape == (B, T, model.config.ssf_dim)
         assert out['type'].shape == (B, T, 23)

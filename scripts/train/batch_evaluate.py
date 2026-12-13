@@ -264,7 +264,8 @@ def main():
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     cfg = ModelConfig()
     model = MusicTransformer(cfg)
-    ckpt = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
+    from chopinote_model.checkpoint import load_checkpoint
+    ckpt = load_checkpoint(args.checkpoint, map_location='cpu')
     model.load_state_dict(ckpt['model_state_dict'], strict=False)
     model = model.bfloat16().to(device)
     model.eval()

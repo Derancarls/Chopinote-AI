@@ -7,6 +7,9 @@ import pytest
 
 from chopinote_model.fp8_linear import FP8Linear, FP8LinearFn, compute_scale
 
+cuda_only = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='FP8 _scaled_mm requires CUDA')
+
 
 # ==============================================================
 # 辅助函数
@@ -47,6 +50,7 @@ class TestComputeScale:
 # FP8LinearFn autograd Function
 # ==============================================================
 
+@cuda_only
 class TestFP8LinearFn:
 
     def _make_inputs(self, M=2048, K=2048, N=2048):
@@ -136,6 +140,7 @@ class TestFP8LinearFn:
 # FP8Linear nn.Module
 # ==============================================================
 
+@cuda_only
 class TestFP8LinearModule:
 
     def test_init(self):
@@ -335,6 +340,7 @@ class TestFP8LinearModule:
 # 维度对齐约束 — FP8 _scaled_mm 要求 dims 为 16 的倍数
 # ==============================================================
 
+@cuda_only
 class TestFP8DimensionAlignment:
 
     @pytest.mark.parametrize("K,N", [

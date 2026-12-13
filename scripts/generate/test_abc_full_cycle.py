@@ -35,7 +35,8 @@ def main():
     print('\n[1/4] 加载模型...')
     cfg = ModelConfig()
     model = MusicTransformer(cfg)
-    ckpt = torch.load(CKPT, map_location='cpu', weights_only=False)
+    from chopinote_model.checkpoint import load_checkpoint
+    ckpt = load_checkpoint(CKPT, map_location='cpu')
     model.load_state_dict(ckpt['model_state_dict'], strict=False)
     model = model.bfloat16().to(device)
     model.set_fp8_mode(True)  # 启用 FP8 推理加速（_scaled_mm）

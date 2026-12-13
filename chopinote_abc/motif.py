@@ -14,8 +14,8 @@ from .database import MotifDNA, BarStats
 
 # 提纯时剥离的 token 前缀（演奏/装饰层）
 _PURIFY_DROP_PREFIXES = [
-    'Ornament', 'Grace', 'Artic.', 'Pedal',
-    'Octave', 'Hairpin', 'Dynamic', 'Slur',
+    '<Ornament', '<GraceNote', '<Artic', '<Pedal',
+    '<Octave', '<Hairpin', '<Dynamic', '<Slur',
 ]
 
 
@@ -86,10 +86,9 @@ def purify_tokens(tokens: list[int], tokenizer) -> list[int]:
             continue
 
         # Velocity 归一化
-        if ts.startswith('Velocity'):
+        if ts.startswith('<Velocity'):
             vel_tid = tokenizer.encode_token('<Velocity 4>')
-            if vel_tid != tokenizer.mask_token_id:
-                purified.append(vel_tid)
+            purified.append(vel_tid)
             continue
 
         purified.append(tid)
@@ -130,8 +129,9 @@ def extract_dna(tokens: list[int], tokenizer,
                 pitch = 0
             note_pitches.append(pitch)
 
-            # scale degree: (semitones from tonic) % 12 → degree
-            degree = ((pitch - tonic_midi) % 12)
+            # Note_ON stores an interval relative to the tonic, so the interval
+            # itself is already the pitch class relative to scale degree 1.
+            degree = pitch % 12
             dna.scale_degrees.append(_semitone_to_degree(degree))
 
             dna.chord_at_position.append(current_chord)
@@ -156,8 +156,11 @@ def extract_dna(tokens: list[int], tokenizer,
                 tonic_name = ts.split(' ')[1].rstrip('>')
             except IndexError:
                 tonic_name = 'C'
-            # 用 tonic_name → tonic_id (0-11) 作和声上下文
-            current_chord = hash(tonic_name) % 1000 if tonic_name else 0
+            # Deterministic tonic id (avoid Python's randomized hash()).
+            try:
+                current_chord = tokenizer.TONIC_NAMES.index(tonic_name) + 1
+            except ValueError:
+                current_chord = 0
 
     # contour: 相邻 Note_ON 的半音差
     if len(note_pitches) >= 2:
@@ -475,11 +478,14 @@ def diminish_tokens(tokens: list[int], tokenizer, factor: float = 0.5) -> list[i
         if ts.startswith(_PREFIX_DUR):
             m = re.search(r'([\d.]+)', ts)
             if m:
-                orig = float(m.group(1))
-                new_val = max(0.0625, orig * factor)
+                orig = int(float(m.group(1)))
+                new_val = max(
+                    1,
+                    min(tokenizer.grid_size, int(round(orig * factor))),
+                )
                 new_ts = re.sub(r'[\d.]+', str(new_val), ts)
                 new_tid = tokenizer.encode_token(new_ts)
-                if new_tid != tokenizer.mask_token_id:
+                if new_tid != tokenizer.encode_token(tokenizer.MASK):
                     result.append(new_tid)
                     continue
         result.append(tid)

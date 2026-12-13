@@ -184,26 +184,36 @@ class REMIToMusicXML:
 
                 # ── Notes / Rests (with chord support for merged piano parts) ──
                 positions = sorted(part_data.get(m, {}).keys())
+                timeline = 0
                 for pos in positions:
                     items = part_data[m][pos]
                     # 如果既有 note 又有 rest → 去掉 rest（合并后可能引入冲突）
                     has_note = any(ni['type'] == 'note' for ni in items)
-                    note_first = True
-                    for ni in items:
-                        if ni['type'] == 'rest' and has_note:
-                            continue
-                        if ni['type'] == 'rest':
+                    active_items = (
+                        [ni for ni in items if ni['type'] == 'note']
+                        if has_note
+                        else [ni for ni in items if ni['type'] == 'rest']
+                    )
+                    if not active_items:
+                        continue
+
+                    # MusicXML is sequential: rewind for overlaps and advance
+                    # for gaps. Without this, every note collapses onto the
+                    # preceding note's end and the original rhythm is lost.
+                    if pos > timeline:
+                        forward_el = ET.SubElement(measure_el, 'forward')
+                        ET.SubElement(forward_el, 'duration').text = str(int(pos - timeline))
+                    elif pos < timeline:
+                        backup_el = ET.SubElement(measure_el, 'backup')
+                        ET.SubElement(backup_el, 'duration').text = str(int(timeline - pos))
+                    timeline = pos
+
+                    if has_note:
+                        advance = max(int(ni.get('duration', 1)) for ni in active_items)
+                        for note_idx, ni in enumerate(active_items):
                             note_el = ET.SubElement(measure_el, 'note')
-                            ET.SubElement(note_el, 'rest')
-                            dur = ni.get('duration', 1)
-                            ET.SubElement(note_el, 'duration').text = str(int(dur))
-                        elif ni['type'] == 'note':
-                            note_el = ET.SubElement(measure_el, 'note')
-                            # 第二个及之后的 note → 标记为 chord
-                            if not note_first:
+                            if note_idx > 0:
                                 ET.SubElement(note_el, 'chord')
-                            note_first = False
-                            # Pitch: stored as integer MIDI number in parsed events
                             midi_pitch = ni.get('pitch')
                             if midi_pitch is not None:
                                 step_str, octave, alter = _midi_to_step_octave(midi_pitch)
@@ -212,8 +222,22 @@ class REMIToMusicXML:
                                 ET.SubElement(pitch_el, 'octave').text = str(octave)
                                 if alter != 0:
                                     ET.SubElement(pitch_el, 'alter').text = str(alter)
-                            dur = ni.get('duration', 1)
-                            ET.SubElement(note_el, 'duration').text = str(int(dur))
+                            ET.SubElement(note_el, 'duration').text = str(advance)
+                        timeline += advance
+                    else:
+                        rest_dur = max(int(ni.get('duration', 1)) for ni in active_items)
+                        note_el = ET.SubElement(measure_el, 'note')
+                        ET.SubElement(note_el, 'rest')
+                        ET.SubElement(note_el, 'duration').text = str(rest_dur)
+                        timeline += rest_dur
+
+                # Pad the measure to its nominal length when possible.
+                if ts_str and '/' in ts_str:
+                    num, den = (int(v) for v in ts_str.split('/', 1))
+                    measure_len = int(round(num * divisions * 4 / den))
+                    if timeline < measure_len:
+                        forward_el = ET.SubElement(measure_el, 'forward')
+                        ET.SubElement(forward_el, 'duration').text = str(measure_len - timeline)
 
         tree.write(output_path, xml_declaration=True, encoding='utf-8')
 
@@ -290,8 +314,10 @@ class REMIToMusicXML:
                 pos_ornaments.clear()
 
             # ── Context tokens ──
-            elif token_type == '<Key':
-                current_key_name = value
+            elif token_type in (self.tokenizer.TONIC, '<Key'):
+                # <Tonic> is the v0.3+ token. Keep <Key> as a read-only
+                # compatibility path for old token files.
+                current_key_name = value[:-1] if str(value).endswith('m') else value
 
             elif token_type == '<TimeSig':
                 current_timesig = value
@@ -481,16 +507,17 @@ class REMIToMusicXML:
             if has_lh:
                 new_clefs[m].append((0, 1, 'bass'))
 
-        # 没有 clef 信息的钢琴→从第一个有内容的 measure 推断
-        piano_has_clef = any(
-            prog == 0 for cl in new_clefs.values() for prog, _, _ in cl
-        )
-        if not piano_has_clef and parsed.get('total_measures', 0) > 0:
-            for m in range(parsed['total_measures']):
-                if right_hand.get(m) or left_hand.get(m) or m == 0:
-                    new_clefs[m].append((0, 0, 'treble'))
-                    new_clefs[m].append((0, 1, 'bass'))
-                    break
+        # Ensure each piano hand has the expected clef even when the token
+        # stream declared clefs before any Voice/Program context.
+        for m in range(parsed.get('total_measures', 0)):
+            if right_hand.get(m) and not any(
+                p == 0 and s == 0 for p, s, _ in new_clefs.get(m, [])
+            ):
+                new_clefs[m].append((0, 0, 'treble'))
+            if left_hand.get(m) and not any(
+                p == 0 and s == 1 for p, s, _ in new_clefs.get(m, [])
+            ):
+                new_clefs[m].append((0, 1, 'bass'))
         parsed['clef_per_measure'] = dict(new_clefs)
 
         # ── Remap performance events ──

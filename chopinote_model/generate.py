@@ -299,6 +299,259 @@ def _parse_subtrack(token_str: str) -> int:
     return int(parts[1]) if len(parts) > 1 else 0
 
 
+def _parse_tonic_token(token_str: str, tokenizer) -> str | None:
+    """Extract a tonic from v0.3 <Tonic> or legacy <Key>."""
+    if token_str.startswith(tokenizer.TONIC):
+        value = token_str[len(tokenizer.TONIC) + 1:-1]
+    elif token_str.startswith('<Key'):
+        value = token_str[len('<Key') + 1:-1]
+    else:
+        return None
+    return value[:-1] if value.endswith('m') else value
+
+
+_SECTION_TYPE_IDS: dict[str, int] = {
+    'exposition': 1,
+    'development': 2,
+    'recapitulation': 3,
+    'intro': 4,
+    'coda': 5,
+    'bridge': 6,
+    'cadenza': 7,
+    'transition': 8,
+    'theme1': 9,
+    'theme2': 10,
+    'themen': 11,
+    'variation': 12,
+    'episode': 13,
+    '0': 14,
+    '1': 15,
+    '2': 16,
+    '3': 17,
+    '4': 18,
+    '5': 19,
+    '6': 20,
+    '7': 21,
+    'section_a': 14,
+    'section_b': 15,
+    'section_c': 16,
+}
+
+
+def _func_category(func: str | None) -> int:
+    """Map a planned chord function to the 5-way functional-harmony field."""
+    if not func:
+        return 0
+    if '/' in func:
+        return 4  # secondary dominant / applied function
+    if func in ('V', 'v', 'V7', 'vii', 'vii°', 'vii°7'):
+        return 3
+    if func.startswith(('IV', 'iv', 'ii', 'ii°', 'N', 'It6', 'Fr6', 'Ger6')):
+        return 2
+    if func.startswith(('I', 'i', 'vi', 'VI', 'iii', 'III')):
+        return 1
+    return 0
+
+
+def _bar_note_intervals(tokens: list[int], tokenizer) -> dict[int, list[int]]:
+    """Collect tonic-relative Note_ON intervals for each bar."""
+    result: dict[int, list[int]] = {}
+    bar = -1
+    for tid in tokens:
+        if tid == tokenizer.bar_token_id:
+            bar += 1
+            result.setdefault(max(0, bar), [])
+            continue
+        ts = tokenizer.decode_token(tid)
+        if ts.startswith(tokenizer.NOTE_ON):
+            try:
+                interval = int(ts[len(tokenizer.NOTE_ON) + 1:-1])
+            except ValueError:
+                continue
+            result.setdefault(max(0, bar), []).append(interval)
+    return result
+
+
+def _build_inference_conditioning(
+    tokens: list[int],
+    tokenizer,
+    model: MusicTransformer,
+    a1,
+    seed_bar_count: int,
+    voice_plan: list[int],
+) -> dict[str, torch.Tensor]:
+    """Build training-aligned side channels for autoregressive inference.
+
+    The model consumes several side channels in training. During KV-cache
+    decoding only one new token is passed to forward(), so these fields must
+    be reconstructed from the full token history on every step.
+    """
+    from chopinote_abc.planner import chord_func_to_ssf
+    from chopinote_model.dataset import _compute_voice_counts
+
+    n = len(tokens)
+    if n == 0:
+        empty_long = torch.empty(0, dtype=torch.long, device=next(model.parameters()).device)
+        return {
+            'measure_ids': empty_long,
+            'section_ids': empty_long,
+            'section_types': empty_long,
+            'measure_in_section_ids': empty_long,
+            'voice_count_ids': empty_long,
+            'voice_ids': empty_long,
+            'dur_sat_ids': empty_long,
+            'fig_ids': empty_long,
+            'cadence_ids': empty_long,
+            'func_sec_ids': empty_long,
+            'func_bar_ids': empty_long,
+            'func_beat_ids': empty_long,
+            'ssf_fields': torch.empty(
+                (0, model.config.ssf_dim),
+                dtype=torch.float32,
+                device=next(model.parameters()).device,
+            ),
+        }
+
+    bar_ids: list[int] = []
+    position_vals: list[int] = []
+    current_bar = -1
+    current_position = 0
+    position_tids = getattr(model, 'position_tids', set())
+    for tid in tokens:
+        if tid == tokenizer.bar_token_id:
+            current_bar += 1
+            current_position = 0
+        elif tid in position_tids:
+            ts = tokenizer.decode_token(tid)
+            try:
+                current_position = int(ts[len(tokenizer.POSITION) + 1:-1])
+            except ValueError:
+                current_position = 0
+        bar_ids.append(max(0, current_bar))
+        position_vals.append(current_position)
+
+    bar_count = max(bar_ids) + 1
+
+    def _section_info(bar_idx: int) -> tuple[int, int, int]:
+        if bar_idx < seed_bar_count or not getattr(a1, 'sections', None):
+            return 0, 0, min(bar_idx, model.config.max_measures_in_section)
+        relative_bar = bar_idx - seed_bar_count
+        for sec_idx, sec in enumerate(a1.sections):
+            if sec.start_bar <= relative_bar < sec.start_bar + sec.bars:
+                return (
+                    sec_idx + 1,
+                    _SECTION_TYPE_IDS.get(sec.type, 0),
+                    min(
+                        relative_bar - sec.start_bar,
+                        model.config.max_measures_in_section,
+                    ),
+                )
+        return 0, 0, min(relative_bar, model.config.max_measures_in_section)
+
+    section_info = [_section_info(b) for b in range(bar_count)]
+    note_intervals = _bar_note_intervals(tokens, tokenizer)
+
+    def _ssf_for_bar(bar_idx: int) -> list[float]:
+        intervals = note_intervals.get(bar_idx, [])
+        if intervals:
+            counts = [0] * model.config.ssf_dim
+            for interval in intervals:
+                if 0 <= interval % 12 < len(counts):
+                    counts[interval % 12] += 1
+            peak = max(counts)
+            if peak > 0:
+                return [count / peak for count in counts]
+
+        if bar_idx >= seed_bar_count and getattr(a1, 'harmony', None):
+            chord = a1.get_chord(bar_idx - seed_bar_count)
+            if chord is not None:
+                return chord_func_to_ssf(chord.func)
+
+        tonic = [0.5] * model.config.ssf_dim
+        tonic[0] = 1.0
+        return tonic
+
+    ssf_by_bar = [_ssf_for_bar(b) for b in range(bar_count)]
+
+    def _func_for_bar(bar_idx: int) -> int:
+        if bar_idx < seed_bar_count or not getattr(a1, 'harmony', None):
+            return 0
+        chord = a1.get_chord(bar_idx - seed_bar_count)
+        return _func_category(chord.func if chord else None)
+
+    func_by_bar = [_func_for_bar(b) for b in range(bar_count)]
+    func_by_section: dict[int, int] = {}
+    for rel_bar, chord in enumerate(getattr(a1, 'harmony', []) or []):
+        sec_id, _, _ = _section_info(seed_bar_count + rel_bar)
+        func_by_section.setdefault(sec_id, _func_category(chord.func))
+
+    voice_counts = _compute_voice_counts(tokens)
+    device = next(model.parameters()).device
+    input_tensor = torch.tensor([tokens], dtype=torch.long, device=device)
+    zeros = torch.zeros(n, dtype=torch.long, device=device)
+    voice_ids = (
+        model._build_voice_ids(input_tensor)[0]
+        if model.config.use_voice_identity else zeros
+    )
+    dur_sat_ids = (
+        model._build_dur_sat_ids(input_tensor)[0]
+        if model.config.use_dur_sat else zeros
+    )
+    fig_ids = (
+        model._build_voicefig_ids(input_tensor)[0]
+        if model.config.use_figuration else zeros
+    )
+    cadence_ids = (
+        model._build_cadence_ids(input_tensor)[0]
+        if model.config.use_cadence else zeros
+    )
+
+    ssf_fields = torch.tensor(
+        [ssf_by_bar[bar_ids[i]] for i in range(n)],
+        dtype=torch.float32,
+        device=device,
+    )
+
+    return {
+        'measure_ids': torch.tensor(bar_ids, dtype=torch.long, device=device),
+        'section_ids': torch.tensor(
+            [section_info[b][0] for b in bar_ids], dtype=torch.long, device=device),
+        'section_types': torch.tensor(
+            [section_info[b][1] for b in bar_ids], dtype=torch.long, device=device),
+        'measure_in_section_ids': torch.tensor(
+            [section_info[b][2] for b in bar_ids], dtype=torch.long, device=device),
+        'voice_count_ids': torch.tensor(voice_counts, dtype=torch.long, device=device),
+        'voice_ids': voice_ids,
+        'dur_sat_ids': dur_sat_ids,
+        'fig_ids': fig_ids,
+        'cadence_ids': cadence_ids,
+        'func_sec_ids': torch.tensor(
+            [func_by_section.get(section_info[b][0], 0) for b in bar_ids],
+            dtype=torch.long,
+            device=device,
+        ),
+        'func_bar_ids': torch.tensor(
+            [func_by_bar[b] for b in bar_ids], dtype=torch.long, device=device),
+        'func_beat_ids': torch.tensor(
+            [func_by_bar[b] for b in bar_ids], dtype=torch.long, device=device),
+        'ssf_fields': ssf_fields,
+    }
+
+
+def _split_token_bars(tokens: list[int], tokenizer) -> list[list[int]]:
+    """Split a token stream into complete Bar-leading segments."""
+    bars: list[list[int]] = []
+    current: list[int] = []
+    for tid in tokens:
+        if tid == tokenizer.bar_token_id and current:
+            bars.append(current)
+            current = []
+        current.append(tid)
+    if current:
+        bars.append(current)
+    return bars
+
+
 @torch.no_grad()
 def generate(model: MusicTransformer, tokenizer: REMITokenizer,
              seed_tokens: list[int], max_bars: int = 32,
@@ -332,7 +585,7 @@ def generate(model: MusicTransformer, tokenizer: REMITokenizer,
                    for i in range(121)]
     # Program token 前缀（不含末尾 >，匹配用 startswith）
     _prog_prefix = '<Program'
-    _key_prefix = '<Key'
+    _key_prefix = tokenizer.TONIC
     # 从 seed 中查找当前 program 和 key
     cur_program: int | None = None
     current_key: str | None = None
@@ -343,8 +596,8 @@ def generate(model: MusicTransformer, tokenizer: REMITokenizer,
             break
     for tid in reversed(seed_tokens):
         ts = tokenizer.decode_token(tid)
-        if ts.startswith(_key_prefix):
-            current_key = ts[len(_key_prefix) + 1:-1]
+        if ts.startswith(_key_prefix) or ts.startswith('<Key'):
+            current_key = _parse_tonic_token(ts, tokenizer)
             break
     tonic_midi = key_name_to_tonic_midi(current_key)
     # ──────────────────────────────────────────────────────────
@@ -404,8 +657,8 @@ def generate(model: MusicTransformer, tokenizer: REMITokenizer,
         ts = tokenizer.decode_token(token_id)
         if ts.startswith(_prog_prefix):
             cur_program = _parse_program(ts)
-        elif ts.startswith(_key_prefix):
-            current_key = ts[len(_key_prefix) + 1:-1]
+        elif ts.startswith(_key_prefix) or ts.startswith('<Key'):
+            current_key = _parse_tonic_token(ts, tokenizer)
             tonic_midi = key_name_to_tonic_midi(current_key)
 
         if token_id == bar_id:
@@ -518,8 +771,9 @@ def generate_structure_plan(model: MusicTransformer, tokenizer: REMITokenizer,
 
     # 额外允许的结构 token
     structure_prefixes = [
-        tokenizer.KEY, tokenizer.BAR, tokenizer.ANTICIPATE,
-        tokenizer.TEMPO, tokenizer.TIMESIG, tokenizer.SEC_SUM,
+        tokenizer.TONIC, tokenizer.BAR, tokenizer.TEMPO,
+        tokenizer.TIMESIG, tokenizer.SEC_SUM, tokenizer.SECTION,
+        tokenizer.CADENCE,
     ]
     for tid in range(tokenizer.vocab_size):
         ts = tokenizer.decode_token(tid)
@@ -595,109 +849,10 @@ def generate_harmony_skeleton(model: MusicTransformer, tokenizer: REMITokenizer,
     Returns:
         完整的 token 序列（seed + structure + harmony skeleton）
     """
-    model.eval()
-    device = next(model.parameters()).device
-
-    # 前缀 = seed + structure plan
-    prefix = seed_tokens + structure_plan_tokens
-    prefix_tensor = torch.tensor([prefix], dtype=torch.long, device=device)
-
-    eos_id = tokenizer.eos_token_id
-    bar_id = tokenizer.bar_token_id
-
-    # ── 构建和声词表（只允许 Chord/Inv/Chord7/Bar/Key/Section/EOS）──
-    harmony_ids_set = set()
-    # Chord func tokens
-    for func_name in tokenizer.CHORD_FUNCTIONS:
-        tid = tokenizer.encode_token(f'<Chord {func_name}>')
-        harmony_ids_set.add(tid)
-    # Chord7
-    harmony_ids_set.add(tokenizer.encode_token('<Chord 7>'))
-    # Inv tokens
-    for inv_name in tokenizer.CHORD_INVERSIONS:
-        tid = tokenizer.encode_token(f'<Inv {inv_name}>')
-        harmony_ids_set.add(tid)
-    # Bar / Key / Section
-    for tid in range(tokenizer.vocab_size):
-        ts = tokenizer.decode_token(tid)
-        if ts.startswith(tokenizer.KEY) or ts.startswith(tokenizer.SECTION) or \
-           ts == tokenizer.BAR or ts == tokenizer.SEC_SUM:
-            harmony_ids_set.add(tid)
-    # EOS
-    harmony_ids_set.add(eos_id)
-
-    harmony_vocab = torch.tensor(list(harmony_ids_set), device=device)
-
-    # 预计算 token ID 集合用于状态机
-    inv_ids = [tokenizer.encode_token(f'<Inv {n}>') for n in tokenizer.CHORD_INVERSIONS]
-    chord7_id = tokenizer.encode_token('<Chord 7>')
-    chord_func_ids = [tokenizer.encode_token(f'<Chord {n}>') for n in tokenizer.CHORD_FUNCTIONS]
-
-    # ── KV cache 生成 ──
-    kv_caches = [[None, None] for _ in range(model.config.n_layers)]
-    generated = prefix_tensor.clone()
-    next_token = prefix_tensor
-    ctx_len = generated.size(1)
-
-    state = 'chord'  # 'chord' | 'inv_after_chord' | 'inv_after_chord7'
-
-    for _ in range(max_new_tokens):
-        if ctx_len > model.config.max_seq_len:
-            next_token = generated[:, -1:]
-
-        logits = model.forward(next_token, kv_caches=kv_caches)
-        logits = logits[:, -1, :] / max(temperature, 1e-8)
-
-        # ── 状态机约束 ──
-        if state == 'chord':
-            # 不允许 Inv/Chord7 在无 Chord func 时单独出现
-            for tid in inv_ids:
-                logits[0, tid] = float('-inf')
-            logits[0, chord7_id] = float('-inf')
-        elif state == 'inv_after_chord':
-            # 只允许 Inv 或 Chord7
-            full_mask = torch.full_like(logits, float('-inf'))
-            for tid in inv_ids:
-                full_mask[0, tid] = 0.0
-            full_mask[0, chord7_id] = 0.0
-            logits = logits + full_mask
-        elif state == 'inv_after_chord7':
-            # 只允许 Inv
-            full_mask = torch.full_like(logits, float('-inf'))
-            for tid in inv_ids:
-                full_mask[0, tid] = 0.0
-            logits = logits + full_mask
-
-        # 和声词表约束
-        harmony_mask = torch.full_like(logits, float('-inf'))
-        harmony_mask[:, harmony_vocab] = 0.0
-        logits = logits + harmony_mask
-
-        # top-k
-        if top_k > 0:
-            vals, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-            logits[logits < vals[:, -1:]] = float('-inf')
-
-        probs = torch.softmax(logits, dim=-1)
-        next_token = torch.multinomial(probs, num_samples=1)
-        generated = torch.cat([generated, next_token], dim=1)
-        ctx_len = generated.size(1)
-
-        tid = next_token.item()
-
-        # 更新状态机
-        if tid in chord_func_ids:
-            state = 'inv_after_chord'
-        elif tid == chord7_id:
-            state = 'inv_after_chord7'
-        elif tid in inv_ids:
-            state = 'chord'
-        # Bar / Key / Section 不改变 state
-
-        if tid == eos_id:
-            break
-
-    return generated[0].tolist()
+    raise NotImplementedError(
+        'Chord/Inv harmony skeletons were removed in v0.3. '
+        'Use chopinote_abc.planner.plan_harmony() + harmony_to_ssf() instead.'
+    )
 
 
 @torch.no_grad()
@@ -749,7 +904,7 @@ def section_aware_generate(model: MusicTransformer, tokenizer: REMITokenizer,
     # 根据 section_plan 预构建段落时间线
     section_token_map = _build_section_token_map(tokenizer)
     # section type name → section type index (0-based, used for section_type_embedding)
-    _sec_name_to_type_idx = {name: i for i, name in enumerate(tokenizer.SECTION_NAMES)}
+    _sec_name_to_type_idx = dict(_SECTION_TYPE_IDS)
     section_schedule = []  # [(start_bars, type_idx, type_token_id, key), ...]
     if section_plan:
         planned_bars = 0
@@ -796,44 +951,9 @@ def section_aware_generate(model: MusicTransformer, tokenizer: REMITokenizer,
     next_token = seed
     ctx_len = seed.size(1)
 
-    # ── 和弦上下文追踪 ─────────────────────────────────────
-    # 从 harmony_skeleton 解析和弦上下文
-    chord_func_ids_list = []
-    current_chord_func = 0  # 0 = no chord
-    current_chord_inv = 0
-
-    chord_func_token_ids = {tokenizer.encode_token(f'<Chord {n}>'): i + 1
-                           for i, n in enumerate(tokenizer.CHORD_FUNCTIONS)}
-    chord_inv_token_ids = {tokenizer.encode_token(f'<Inv {n}>'): i + 1
-                          for i, n in enumerate(tokenizer.CHORD_INVERSIONS)}
-
-    # 解析 harmony_skeleton 中的和弦上下文
-    if harmony_skeleton:
-        for tid in harmony_skeleton:
-            if tid in chord_func_token_ids:
-                current_chord_func = chord_func_token_ids[tid]
-                current_chord_inv = 0
-            elif tid in chord_inv_token_ids:
-                current_chord_inv = chord_inv_token_ids[tid]
-
-    # 对 seed_tokens 也追溯初始和弦上下文
-    for tid in seed_tokens:
-        if tid in chord_func_token_ids:
-            current_chord_func = chord_func_token_ids[tid]
-            current_chord_inv = 0
-        elif tid in chord_inv_token_ids:
-            current_chord_inv = chord_inv_token_ids[tid]
-
     # 构建 seed 段的 section_ids 和 section_types（完整列表）
     section_ids_list = []
     section_types_list = []
-    chord_func_ids_list = []
-    # 重新遍历 seed_tokens 构建初始列表
-    chord_func = 0
-    for tid in seed_tokens:
-        if tid in chord_func_token_ids:
-            chord_func = chord_func_token_ids[tid]
-        chord_func_ids_list.append(chord_func)
     current_bar_idx = 0
     section_name_map = {v: k for k, v in section_token_map.items()} if section_plan else {}
 
@@ -882,11 +1002,6 @@ def section_aware_generate(model: MusicTransformer, tokenizer: REMITokenizer,
             sec_kwargs['section_ids'] = sec_ids_tensor
             sec_kwargs['section_types'] = sec_types_tensor
 
-        # 和弦上下文（chord_bias 在 Stage 3 生效）
-        if model.config.use_chord_attention and harmony_skeleton is not None:
-            chord_ids_tensor = torch.tensor([chord_func_ids_list], dtype=torch.long, device=device)
-            sec_kwargs['chord_func_ids'] = chord_ids_tensor
-
         logits = model.forward(
             next_token, kv_caches=kv_caches,
             measure_ids=cached_measure_ids, **sec_kwargs,
@@ -910,11 +1025,6 @@ def section_aware_generate(model: MusicTransformer, tokenizer: REMITokenizer,
         cached_measure_ids = torch.cat(
             [cached_measure_ids, torch.tensor([new_measure], device=device)]
         )
-
-        # 更新和弦追踪
-        if token_id in chord_func_token_ids:
-            current_chord_func = chord_func_token_ids[token_id]
-        chord_func_ids_list.append(current_chord_func)
 
         # 更新段落追踪
         if section_plan is not None:
@@ -1011,10 +1121,19 @@ def stage3_iterative_generate(
         abc_logger.a3_baseline(a3.baselines)
 
     a1 = A1DB(sections=plan_structure(
-        seed_tokens, tokenizer, max_bars, form, seed_bar_count))
+        seed_tokens, tokenizer, seed_bar_count + max_bars,
+        form, seed_bar_count))
+    seed_programs: list[int] = []
+    for tid in seed_tokens:
+        ts = tokenizer.decode_token(tid)
+        if ts.startswith(tokenizer.PROGRAM):
+            prog = _parse_program(ts)
+            if prog not in seed_programs:
+                seed_programs.append(prog)
     a1.seed_context = SeedContext(
         final_key=_detect_seed_key(seed_tokens, tokenizer),
         bar_count=seed_bar_count,
+        programs=seed_programs,
     )
     a1.harmony = plan_harmony(a1, seed_tokens, tokenizer)
 
@@ -1031,6 +1150,10 @@ def stage3_iterative_generate(
         abc_logger.a1_harmony(a1.harmony, len(a1.harmony))
 
     a2 = A2DB()
+    for seed_bar, seed_bar_tokens in enumerate(
+        _split_token_bars(seed_tokens, tokenizer)
+    ):
+        a3.record_bar(seed_bar, seed_bar_tokens, tokenizer)
     a2.from_seed(seed_tokens, a3, tokenizer)
 
     all_tokens, report = _stage3_generate_once(
@@ -1074,104 +1197,147 @@ def _stage3_generate_once(
     phrase_state=None,
     abc_logger=None,
 ) -> tuple[list[int], dict]:
-    """单次逐段生成 — v0.3.2 框架-内容分离版。
-
-    核心流程:
-      1. A1.build_framework() → 完整框架骨架
-      2. 逐 token 推进: 框架 token → 直接追加; Voice token → 内容槽采样
-      3. 模型采样时禁止所有框架 token
-      4. B1 仅保留 ~6 条硬约束规则
-    """
+    """单次逐段生成，保持完整 KV 上下文与训练侧信道。"""
     from chopinote_abc.decision import BHardBans, BFeedback, apply_zone_temperature
-    from chopinote_abc.planner import reharmonize_from_bar, cadence_ssf_boost
+    from chopinote_abc.planner import reharmonize_from_bar
 
     device = next(model.parameters()).device
     eos_id = tokenizer.eos_token_id
     seed_bar_count = a1.seed_context.bar_count if a1.seed_context else 0
 
-    # ── 构建框架骨架 ─────────────────────────────────────────
     framework_tokens = a1.build_framework(
         tokenizer, voice_plan=voice_plan, seed_bar_count=seed_bar_count)
-    framework_ids = tokenizer.framework_token_ids  # 模型禁止采样这些
+    framework_ids = tokenizer.framework_token_ids
 
-    # ── v0.3.2 gen4: 预计算呼吸点 token ID ───────────────────
     _REST_TOKEN_ID = tokenizer.encode_token('<Rest>')
     _LONG_DUR_IDS: set[int] = set()
-    for d in range(4, tokenizer.grid_size + 1):  # >= quarter note
+    for d in range(4, tokenizer.grid_size + 1):
         _LONG_DUR_IDS.add(tokenizer.encode_token(f'<Duration {d}>'))
 
-    # ── 预计算内容槽起点索引 ──────────────────────────────
-    # Voice token 之后的位置就是内容槽
     _voice_prefix = tokenizer.VOICE
-    content_slot_starts: set[int] = set()
-    for i, ftok in enumerate(framework_tokens):
-        ts = tokenizer.decode_token(ftok)
-        if ts.startswith(_voice_prefix):
-            content_slot_starts.add(i)
-
-    # ── 初始化 ─────────────────────────────────────────────
     all_tokens = list(seed_tokens)
+
     cumulative_bar_count = seed_bar_count
     b_feedback = BFeedback()
-
-    # ── 简化 B1 禁令 (v0.3.2: 仅 ~6 条规则) ─────────────
-    # 框架 token 不再需要禁止 — 模型永远不会采样它们
-    # 只保留: 音域 + 平行 + 交错 + 跳跃 + DurSat Rule1/2
     hard_bans = BHardBans()
+    hard_bans.ban_inactive_voices(voice_plan, tokenizer)
+    gen_params = GenerationParams(temperature=base_temperature, top_k=top_k)
 
-    # ── KV cache: 先 forward seed ──────────────────────────
     kv_caches = [[None, None] for _ in range(model.config.n_layers)]
-    if seed_tokens:
-        seed_tensor = torch.tensor([seed_tokens], dtype=torch.long, device=device)
-        model.forward(seed_tensor, kv_caches=kv_caches)
+    uncached_tokens = list(seed_tokens)
 
-    # ── 段落追踪 ─────────────────────────────────────────
+    def _flush_pending() -> torch.Tensor:
+        """Feed every pending seed/framework/content token, returning logits."""
+        nonlocal uncached_tokens
+        if not uncached_tokens:
+            raise RuntimeError('No pending token to feed into the model')
+
+        last_logits = None
+        while uncached_tokens:
+            chunk = uncached_tokens[:model.config.max_seq_len]
+            cache_len = (
+                kv_caches[0][0].size(2)
+                if kv_caches and kv_caches[0] and kv_caches[0][0] is not None
+                else 0
+            )
+            prefix_len = cache_len + len(chunk)
+            prefix = all_tokens[:prefix_len]
+            conditioning = _build_inference_conditioning(
+                prefix, tokenizer, model, a1, seed_bar_count, voice_plan)
+            chunk_tensor = torch.tensor([chunk], dtype=torch.long, device=device)
+            output = model.forward(
+                chunk_tensor,
+                kv_caches=kv_caches,
+                **conditioning,
+            )
+            if isinstance(output, tuple):
+                output = output[0]
+            last_logits = output[:, -1, :]
+            del uncached_tokens[:len(chunk)]
+        return last_logits
+
     section_idx = 0
     current_section = a1.sections[0] if a1.sections else None
     bar_in_section = 0
+    current_bar_tokens: list[int] = []
+    section_token_buffer: list[int] = []
+    bar_cum_dur = [0, 0, 0, 0]
+    current_position_value = 0
+    temperature = gen_params.temperature
+    aborted = False
 
-    # ── 主循环: 逐框架 token 推进 ─────────────────────────
     fw_idx = 0
     total_fw = len(framework_tokens)
 
-    while fw_idx < total_fw:
+    while fw_idx < total_fw and not aborted:
         ftok = framework_tokens[fw_idx]
         fw_ts = tokenizer.decode_token(ftok)
 
-        # ═══════════════════════════════════════════════════════
-        #  Case 1: 结构级 token — 直接追加, 更新状态
-        # ═══════════════════════════════════════════════════════
         if ftok == bar_id:
-            # 段切换检测
+            # Finalize the preceding generated bar before advancing sections.
+            if current_bar_tokens:
+                a3.record_bar(
+                    cumulative_bar_count - 1, current_bar_tokens, tokenizer)
+                last_stats = a3.get_last_bar()
+                b1_score = _compute_b1_proxy(current_bar_tokens, tokenizer)
+                decision = b_feedback.on_bar_complete(
+                    last_stats, b1_score, current_section)
+                if decision.get('adjustments'):
+                    gen_params.apply_adjustments(decision['adjustments'])
+                if decision.get('admit_innovation'):
+                    surprise = _compute_deviation_surprise(
+                        last_stats, a3.baselines)
+                    a3.record_innovation(
+                        cumulative_bar_count - 1,
+                        {'type': 'surprising_but_coherent',
+                         'surprise': surprise,
+                         'tokens': list(current_bar_tokens)},
+                    )
+                fatal = decision.get('fatal')
+                if fatal == 'abort':
+                    aborted = True
+                    break
+                if fatal == 'reharmonize':
+                    new_chords = reharmonize_from_bar(
+                        a1, cumulative_bar_count - 1, seed_bar_count)
+                    if new_chords:
+                        a1.override_harmony(cumulative_bar_count - 1, new_chords)
+
             if current_section and bar_in_section >= current_section.bars:
-                # 段完成: A3 快照 + A2 归档 + 段间 C→B 反馈
-                a3.snapshot_section(section_idx, [], tokenizer, a1)
+                a3.snapshot_section(
+                    section_idx, section_token_buffer, tokenizer, a1)
                 if current_section.type.startswith('theme') or current_section.type == 'exposition':
-                    a2.from_section(section_idx, [], a3, tokenizer, a1)
+                    a2.from_section(
+                        section_idx, section_token_buffer, a3, tokenizer, a1)
                 section_idx += 1
                 if section_idx < len(a1.sections):
-                    # 段间反馈
                     try:
                         _apply_section_c_feedback(
-                            all_tokens, [], section_idx - 1, a1, tokenizer,
-                            GenerationParams(temperature=base_temperature, top_k=top_k),
+                            all_tokens, section_token_buffer, section_idx - 1,
+                            a1, tokenizer, gen_params,
                             seed_bar_count, abc_logger=abc_logger)
                     except Exception:
-                        pass
+                        logger.debug('section feedback failed', exc_info=True)
                     current_section = a1.sections[section_idx]
                     bar_in_section = 0
+                    section_token_buffer = []
                     b_feedback.reset_per_section()
+                    b_feedback.innovations_used = 0
+                    temperature = gen_params.temperature
 
             all_tokens.append(ftok)
+            uncached_tokens.append(ftok)
+            current_bar_tokens = [ftok]
+            section_token_buffer.append(ftok)
             cumulative_bar_count += 1
             bar_in_section += 1
+            bar_cum_dur = [0, 0, 0, 0]
+            current_position_value = 0
 
-            # 温区退火
             temperature = apply_zone_temperature(
-                current_section, bar_in_section - 1, base_temperature
-            ) if current_section else base_temperature
+                current_section, bar_in_section - 1, gen_params.temperature
+            ) if current_section else gen_params.temperature
 
-            # ── v0.3.2: 终止区温度微调 ──
             if current_section and current_section.cadence:
                 cadence_bars = CADENCE_ZONE_LENGTH.get(current_section.cadence, 2)
                 in_cadence = bar_in_section > current_section.bars - cadence_bars
@@ -1179,7 +1345,6 @@ def _stage3_generate_once(
                     delta = CADENCE_TEMPERATURE_DELTA.get(current_section.cadence, 0.0)
                     temperature += delta
 
-            # ── v0.3.2: 乐句追踪 ──
             if phrase_state and current_section and current_section.phrases:
                 new_phrase = current_section.get_phrase_at_bar(bar_in_section - 1)
                 if new_phrase and new_phrase is not phrase_state.plan:
@@ -1188,78 +1353,83 @@ def _stage3_generate_once(
                     phrase_state.contour_so_far = []
                 if phrase_state.plan:
                     phrase_state.bars_generated += 1
-                    # 乐句级温度微调: 开头×0.9, 中段×1.0, 终止×0.7
                     progress = phrase_state.progress()
                     if progress < 0.2:
-                        temperature *= 0.9   # 保守开端
+                        temperature *= 0.9
                     elif progress > 0.7:
-                        temperature *= 0.85  # 收敛终止
+                        temperature *= 0.85
 
-            # 每 bar 开始清空动态禁令
             hard_bans.clear()
+            hard_bans.ban_inactive_voices(voice_plan, tokenizer)
 
             fw_idx += 1
             continue
 
-        # 结构 token (Tonic/TimeSig/Tempo/Clef/Position/Section/Cadence)
         if (fw_ts.startswith(tokenizer.TONIC) or
             fw_ts.startswith(tokenizer.TIMESIG) or
             fw_ts.startswith(tokenizer.TEMPO) or
             fw_ts.startswith(tokenizer.CLEF) or
+            fw_ts.startswith(tokenizer.PROGRAM) or
             fw_ts.startswith(tokenizer.POSITION) or
-            fw_ts.startswith(tokenizer.CADENCE)):
+            fw_ts.startswith(tokenizer.CADENCE) or
+            fw_ts.startswith(tokenizer.FIGV) or
+            fw_ts.startswith(tokenizer.SECTION)):
             all_tokens.append(ftok)
+            uncached_tokens.append(ftok)
+            current_bar_tokens.append(ftok)
+            section_token_buffer.append(ftok)
+            if fw_ts.startswith(tokenizer.POSITION):
+                try:
+                    current_position_value = int(fw_ts.split(' ')[1].rstrip('>'))
+                except (IndexError, ValueError):
+                    current_position_value = 0
             fw_idx += 1
             continue
 
-        # ═══════════════════════════════════════════════════════
-        #  Case 2: Voice token → 内容槽 — 模型采样
-        # ═══════════════════════════════════════════════════════
         if fw_ts.startswith(_voice_prefix):
             all_tokens.append(ftok)
+            uncached_tokens.append(ftok)
+            current_bar_tokens.append(ftok)
+            section_token_buffer.append(ftok)
 
-            # 解析当前声部
             try:
                 current_voice = int(fw_ts.split(' ')[1].rstrip('>'))
             except (IndexError, ValueError):
                 current_voice = 0
 
-            # ── v0.3.2 gen4: 乐句呼吸点 bias ──────────
             _rest_bias, _long_dur_bias = (0.0, 0.0)
             if phrase_state:
                 _rest_bias, _long_dur_bias = phrase_state.breathing_bias()
 
-            # ── DurSat: 检查声部是否已满 ────────────────
-            # (简化: 基于 token 流实时追踪 cum_dur)
-            voice_full = False
+            hard_bans.ban_overflow_durations(
+                current_voice, current_position_value, tokenizer,
+                tokenizer.grid_size, bar_cum_dur)
+            voice_full = hard_bans.ban_note_on_if_full(
+                current_voice, current_position_value, tokenizer,
+                tokenizer.grid_size, bar_cum_dur)
 
-            # 内容槽循环
             slot_tokens = []
+            saw_note = False
+            saw_velocity = False
+            saw_duration = False
+            logits = None
             for _ in range(_MAX_CONTENT_TOKENS_PER_SLOT):
-                last_tok = all_tokens[-1]
-                next_input = torch.tensor([[last_tok]], dtype=torch.long, device=device)
+                logits = _flush_pending() / max(temperature, 1e-8)
 
-                logits = model.forward(next_input, kv_caches=kv_caches)
-                logits = logits[:, -1, :] / max(temperature, 1e-8)
-
-                # ── 禁止所有框架 token ──
                 for fid in framework_ids:
                     if 0 <= fid < logits.size(-1):
                         logits[0, fid] = float('-inf')
 
-                # ── B1 硬约束 ──
                 if hard_bans.has_bans():
                     for bid in hard_bans.merge_all():
                         if 0 <= bid < logits.size(-1):
                             logits[0, bid] = float('-inf')
 
-                # ── DurSat: 声部已满时禁止 Note_ON ──
                 if voice_full:
                     for nid in _all_note_on_ids(tokenizer):
                         if 0 <= nid < logits.size(-1):
                             logits[0, nid] = float('-inf')
 
-                # ── v0.3.2 gen4: 乐句呼吸点 — Rest / 长 Duration boost ──
                 if _rest_bias > 0.0 and 0 <= _REST_TOKEN_ID < logits.size(-1):
                     logits[0, _REST_TOKEN_ID] += _rest_bias
                 if _long_dur_bias > 0.0:
@@ -1267,7 +1437,6 @@ def _stage3_generate_once(
                         if 0 <= did < logits.size(-1):
                             logits[0, did] += _long_dur_bias
 
-                # top-k
                 if top_k > 0:
                     vals, _ = torch.topk(logits, min(top_k, logits.size(-1)))
                     logits[logits < vals[:, -1:]] = float('-inf')
@@ -1277,10 +1446,14 @@ def _stage3_generate_once(
                 tid = next_tok.item()
                 slot_tokens.append(tid)
                 all_tokens.append(tid)
+                uncached_tokens.append(tid)
+                current_bar_tokens.append(tid)
+                section_token_buffer.append(tid)
 
                 ts = tokenizer.decode_token(tid)
+                saw_note = saw_note or ts.startswith(tokenizer.NOTE_ON)
+                saw_velocity = saw_velocity or ts.startswith(tokenizer.VELOCITY)
 
-                # ── v0.3.2 gen4: 轮廓追踪 (Voice 0 only) ──
                 if phrase_state and current_voice == 0 and ts.startswith(tokenizer.NOTE_ON):
                     try:
                         pitch = int(ts.split(' ')[1].rstrip('>'))
@@ -1288,7 +1461,6 @@ def _stage3_generate_once(
                     except (IndexError, ValueError):
                         pass
 
-                # Token 级日志
                 if abc_logger and abc_logger.file_level <= 10:
                     _ttype = ts.split(' ')[0] if ' ' in ts else ts
                     abc_logger.log_token_sample(
@@ -1299,35 +1471,59 @@ def _stage3_generate_once(
                         logits[logits > float('-inf')].min().item(),
                         logits[logits > float('-inf')].max().item())
 
-                # Duration token → 音符/休止事件完成
                 if ts.startswith(tokenizer.DURATION):
+                    if saw_note and not saw_velocity:
+                        vel_tid = tokenizer.encode_token('<Velocity 4>')
+                        all_tokens.insert(-1, vel_tid)
+                        current_bar_tokens.insert(-1, vel_tid)
+                        section_token_buffer.insert(-1, vel_tid)
+                        # Duration is currently the only pending token.
+                        uncached_tokens.insert(max(0, len(uncached_tokens) - 1), vel_tid)
+                        saw_velocity = True
+                    saw_duration = True
+                    try:
+                        dur_val = int(ts.split(' ')[1].rstrip('>'))
+                    except (IndexError, ValueError):
+                        dur_val = 1
+                    bar_cum_dur[current_voice] += dur_val
                     break
 
-                # EOS → 立即终止
                 if tid == eos_id:
+                    aborted = True
                     break
 
-            # ── DurSat 追踪 (简化: 基于 slot_tokens 判断) ──
-            _note_count = sum(1 for t in slot_tokens
-                            if tokenizer.decode_token(t).startswith(tokenizer.NOTE_ON))
-            if _note_count > 0:
-                # 有音符 → 声部未满
-                pass
+            if not aborted and not saw_duration:
+                if saw_note and not saw_velocity:
+                    vel_tid = tokenizer.encode_token('<Velocity 4>')
+                    all_tokens.append(vel_tid)
+                    uncached_tokens.append(vel_tid)
+                    current_bar_tokens.append(vel_tid)
+                    section_token_buffer.append(vel_tid)
+                dur_tid = tokenizer.encode_token('<Duration 4>')
+                all_tokens.append(dur_tid)
+                uncached_tokens.append(dur_tid)
+                current_bar_tokens.append(dur_tid)
+                section_token_buffer.append(dur_tid)
+                bar_cum_dur[current_voice] += min(
+                    4, max(1, tokenizer.grid_size - current_position_value))
 
             fw_idx += 1
             continue
 
-        # ═══════════════════════════════════════════════════════
-        #  Case 3: 未知 token — 直接追加
-        # ═══════════════════════════════════════════════════════
         all_tokens.append(ftok)
+        uncached_tokens.append(ftok)
+        if current_bar_tokens:
+            current_bar_tokens.append(ftok)
+        section_token_buffer.append(ftok)
         fw_idx += 1
 
-    # ── BFeedback 致命信号检测 (框架模式下简化) ──
-    # 框架模式几乎不会产生致命信号 (Bar/Position 由 A1 保证)
-    # 但仍保留空 bar 检测
+    if not aborted and current_bar_tokens:
+        a3.record_bar(cumulative_bar_count - 1, current_bar_tokens, tokenizer)
+        if current_section:
+            a3.snapshot_section(
+                min(section_idx, len(a1.sections) - 1),
+                section_token_buffer, tokenizer, a1)
 
-    # ── C 复盘 ─────────────────────────────────────────────
     sbc = a1.seed_context.bar_count if a1.seed_context else 0
     report = _c_evaluate(all_tokens, a1, a2, a3, tokenizer,
                          seed_tokens, sbc, abc_logger=abc_logger)
@@ -1691,7 +1887,7 @@ def _c_evaluate(all_tokens, a1, a2, a3, tokenizer,
     report = {
         'structural_fixes': fixes,
         'archive_commands': archive_cmds,
-        'total_bars_generated': len(a3.bar_log),
+        'total_bars_generated': max(0, len(a3.bar_log) - seed_bar_count),
         'novelty_score': novelty,
         'diversity_score': diversity,
         # Phase 3: MusicXML 级评价
@@ -1724,7 +1920,10 @@ def _c_evaluate(all_tokens, a1, a2, a3, tokenizer,
                                 f'→ {ps["overall"]:.3f}')
 
     # ── Phase 2: DPO reward log ──
-    reward_path = '/root/autodl-tmp/chopinote/rewards/reward_log.jsonl'
+    reward_path = os.environ.get(
+        'CHOPINOTE_REWARD_LOG',
+        os.path.join(os.getcwd(), 'rewards', 'reward_log.jsonl'),
+    )
     try:
         from chopinote_abc.database import write_reward_log
         write_reward_log(reward_path, report, novelty, diversity,
@@ -1738,8 +1937,9 @@ def _c_evaluate(all_tokens, a1, a2, a3, tokenizer,
 def _detect_seed_key(tokens, tokenizer) -> str:
     for tid in reversed(tokens):
         ts = tokenizer.decode_token(tid)
-        if ts.startswith('<Key ') and ts.endswith('>'):
-            return ts[5:-1]
+        tonic = _parse_tonic_token(ts, tokenizer)
+        if tonic is not None and ts.endswith('>'):
+            return tonic
     return 'C'
 
 

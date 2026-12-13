@@ -132,10 +132,8 @@ class TestTokenMetrics:
 
 class TestChordMetrics:
     def test_cadence_quality_perfect(self, tokenizer):
-        """V-I 应识别为完全终止。"""
-        tokens = []
-        for chord in ['IV', 'V', 'I']:
-            tokens.append(tokenizer.encode_token(f'<Chord {chord}>'))
+        """显式 <Cad PAC> 应识别为完全终止。"""
+        tokens = [tokenizer.encode_token('<Cad PAC>')]
         score = cadence_quality(tokens, tokenizer)
         assert score >= 0.9
 
@@ -178,4 +176,4 @@ class TestBDecision:
 
 class TestTokenizer:
     def test_vocab_size(self, tokenizer):
-        assert tokenizer.vocab_size == 929
+        assert tokenizer.vocab_size == 574

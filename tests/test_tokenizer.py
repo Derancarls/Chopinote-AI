@@ -3,7 +3,7 @@ from chopinote_dataset.tokenizer import REMITokenizer
 
 class TestVocabSize:
     def test_vocab_size(self, tokenizer):
-        assert tokenizer.vocab_size == 929  # 908 + 21 chord function/section tokens
+        assert tokenizer.vocab_size == 574
 
     def test_grid16_vel8_determines_vocab(self):
         t1 = REMITokenizer(grid_size=16, velocity_levels=8)
@@ -49,7 +49,7 @@ class TestEncodeDecodeRoundtrip:
             assert tokenizer.decode_token(tokenizer.encode_token(t)) == t
 
     def test_program(self, tokenizer):
-        for p in [0, 40, 127]:
+        for p in [0, 40, 89]:
             t = f'<Program {p}>'
             assert tokenizer.decode_token(tokenizer.encode_token(t)) == t
             for sub in range(1, 4):
@@ -89,25 +89,35 @@ class TestEncodeDecodeRoundtrip:
 class TestTokenizeDetokenizeRoundtrip:
     def test_simple_sequence(self, tokenizer):
         events = [
-            ('<BOS>', None), ('<Key', 'C'), ('<TimeSig', '4/4'), ('<Tempo', 120),
+            ('<BOS>', None), ('<Tonic', 'C'), ('<TimeSig', '4/4'), ('<Tempo', 120),
             ('<Bar>', None), ('<Position', 0), ('<Program', '0'),
             ('<Note_ON', 60), ('<Velocity', 4), ('<Duration', 8),
             ('<EOS>', None),
         ]
         ids = tokenizer.tokenize(events)
         recovered = tokenizer.detokenize(ids)
-        assert recovered == events
+        assert recovered == [
+            ('<BOS>', None), ('<Tonic', 'C'), ('<TimeSig', '4/4'), ('<Tempo', '120'),
+            ('<Bar>', None), ('<Position', '0'), ('<Program', '0'),
+            ('<Note_ON', '60'), ('<Velocity', '4'), ('<Duration', '8'),
+            ('<EOS>', None),
+        ]
 
     def test_multitrack(self, tokenizer):
         events = [
             ('<BOS>', None), ('<Bar>', None), ('<Position', 0),
             ('<Program', '0'), ('<Note_ON', 60), ('<Velocity', 4), ('<Duration', 8),
-            ('<Program', '0_1'), ('<Note_ON', 36), ('<Velocity', 3), ('<Duration', 16),
+            ('<Voice', '1'), ('<Note_ON', 36), ('<Velocity', 3), ('<Duration', 16),
             ('<EOS>', None),
         ]
         ids = tokenizer.tokenize(events)
         recovered = tokenizer.detokenize(ids)
-        assert recovered == events
+        assert recovered == [
+            ('<BOS>', None), ('<Bar>', None), ('<Position', '0'),
+            ('<Program', '0'), ('<Note_ON', '60'), ('<Velocity', '4'), ('<Duration', '8'),
+            ('<Voice', '1'), ('<Note_ON', '36'), ('<Velocity', '3'), ('<Duration', '16'),
+            ('<EOS>', None),
+        ]
 
 
 class TestUnknownToken:

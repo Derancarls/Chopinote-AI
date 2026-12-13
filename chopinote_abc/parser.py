@@ -104,8 +104,8 @@ def score_to_duration_seconds(score: Score) -> float:
     tempo = score.tempo or 120  # 默认 120 BPM
     total_beats = 0.0
     for m in score.measures:
-        for n in m.notes:
-            total_beats += n.duration
+        if m.notes:
+            total_beats += max(n.onset + n.duration for n in m.notes)
     return total_beats / (tempo / 60)
 
 

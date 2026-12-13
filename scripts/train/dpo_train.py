@@ -511,7 +511,8 @@ def main():
 
     # 加载模型
     logger.info("加载基础模型...")
-    ckpt = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
+    from chopinote_model.checkpoint import load_checkpoint
+    ckpt = load_checkpoint(args.checkpoint, map_location='cpu')
     saved_config = ckpt.get('config')
     if isinstance(saved_config, dict):
         config = ModelConfig(**saved_config)

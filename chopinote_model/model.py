@@ -1,5 +1,6 @@
 """Decoder-only Transformer (GPT 风格) 用于音乐生成，RoPE 位置编码 + 段落感知注意力。"""
 import math
+import contextlib
 import weakref
 from typing import Optional
 
@@ -53,6 +54,7 @@ class CausalSelfAttention(nn.Module):
         self.max_len = config.max_seq_len
         self.use_section = config.use_section_attention
         self.attn_logit_cap = config.attn_logit_cap
+        self.rope_theta = config.rope_theta
 
         self.qkv = FP8Linear(config.d_model, 3 * config.d_model, bias=False)
         self.out_proj = FP8Linear(config.d_model, config.d_model, bias=False)
@@ -82,7 +84,10 @@ class CausalSelfAttention(nn.Module):
         need_len = max(self.max_len, min_len) if not self.training else self.max_len
         if self._rope_cos is not None and self._rope_cos.device == device and self._rope_cos.dtype == dtype and self._rope_cos.size(0) >= need_len:
             return
-        theta = 1.0 / (10000.0 ** (torch.arange(0, self.head_dim, 2, device=device).float() / self.head_dim))
+        theta = 1.0 / (
+            self.rope_theta
+            ** (torch.arange(0, self.head_dim, 2, device=device).float() / self.head_dim)
+        )
         pos = torch.arange(need_len, device=device).float()
         freqs = torch.outer(pos, theta)
         self._rope_cos = freqs.cos().to(dtype)
@@ -115,14 +120,15 @@ class CausalSelfAttention(nn.Module):
         q = self.q_norm(q) * self.q_head_scale.to(dtype=q.dtype).view(1, -1, 1, 1)
         k = self.k_norm(k) * self.k_head_scale.to(dtype=k.dtype).view(1, -1, 1, 1)
 
-        if kv_cache is not None and kv_cache[0] is not None:
+        had_cached_kv = kv_cache is not None and kv_cache[0] is not None
+        if had_cached_kv:
             cache_len = kv_cache[0].size(2)
         else:
             cache_len = 0
 
         self._ensure_rope_cache(x.device, q.dtype, min_len=cache_len + T)
 
-        if kv_cache is not None and kv_cache[0] is not None:
+        if had_cached_kv:
             k_new = self._apply_rope(k, self._rope_cos[cache_len:cache_len + T],
                                       self._rope_sin[cache_len:cache_len + T])
             k = torch.cat([kv_cache[0], k_new], dim=2)
@@ -140,9 +146,9 @@ class CausalSelfAttention(nn.Module):
             kv_cache[0] = k
             kv_cache[1] = v
 
-        # 推理时始终 is_causal=True（单 token 生成等价且 SDPA 内核更稳定）
-        use_causal = (kv_cache is None or kv_cache[0] is None) if not self.training else (
-            kv_cache is None or kv_cache[0] is None or cache_len == 0)
+        # Initial prefill is causal; subsequent KV-cache decode steps attend to
+        # the full prefix and only produce logits for the new token(s).
+        use_causal = not had_cached_kv
         # v0.3.4: 检测 packed 4D mask → 禁自动 causal
         is_packed = mask is not None and mask.dim() >= 3
         if is_packed:
@@ -168,11 +174,24 @@ class CausalSelfAttention(nn.Module):
                     pad = F.pad(pad, (0, T_kv - pad.size(-1)), value=_NEG_INF)
                 attn_mask = attn_mask + pad.view(1, 1, 1, -1)
             sdpa_backends_4d = _SDPA_BACKENDS_INFER if not self.training else _SDPA_BACKENDS_4D
-            with sdpa_kernel(sdpa_backends_4d):
-                y = F.scaled_dot_product_attention(
-                    q, k, v, attn_mask=attn_mask,
-                    dropout_p=self.dropout.p if self.training else 0.0,
-                    is_causal=False)
+            try:
+                if q.device.type == 'cuda':
+                    attention_ctx = sdpa_kernel(sdpa_backends_4d)
+                else:
+                    attention_ctx = contextlib.nullcontext()
+                with attention_ctx:
+                    y = F.scaled_dot_product_attention(
+                        q, k, v, attn_mask=attn_mask,
+                        dropout_p=self.dropout.p if self.training else 0.0,
+                        is_causal=False)
+            except RuntimeError:
+                scale = self.head_dim ** -0.5
+                attn = (q @ k.transpose(-2, -1)) * scale
+                if self.attn_logit_cap > 0:
+                    attn = self.attn_logit_cap * torch.tanh(attn / self.attn_logit_cap)
+                attn = attn + attn_mask
+                attn = F.softmax(attn, dim=-1, dtype=torch.float32).to(q.dtype)
+                y = attn @ v
         else:
             # ── v0.3.4: 4D packed mask → 直接用作 attn_mask ──
             if is_packed:
@@ -259,7 +278,7 @@ class TransformerBlock(nn.Module):
             sec_ids, sec_types, bar_pos, qslice = sec_bias
             m = self._model_ref()
             sec_b = m._compute_sec_bias(sec_ids, sec_types, bar_pos, qslice)
-            sec_bias = sec_b.detach() if sec_b is not None else None
+            sec_bias = sec_b
         x = x + self.attn(self.ln1(x), mask, kv_cache, sec_bias)
         x = x + self.ffn(self.ln2(x))
         return x
@@ -607,7 +626,7 @@ class MusicTransformer(nn.Module):
             current = 0
             for t in range(T):
                 tid = input_ids[b, t].item()
-                if tid == 4:  # BAR: reset cadence for new bar
+                if tid == self.config.bar_token_id:  # BAR: reset cadence for new bar
                     current = 0
                 else:
                     for ci, ctid in enumerate(self.cadence_tids):
@@ -683,7 +702,9 @@ class MusicTransformer(nn.Module):
                 func_sec_ids: Optional[torch.Tensor] = None,
                 func_bar_ids: Optional[torch.Tensor] = None,
                 func_beat_ids: Optional[torch.Tensor] = None,
-                return_sec_head: bool = False) -> torch.Tensor:
+                voice_ids: Optional[torch.Tensor] = None,
+                return_aux: bool = False,
+                return_sec_head: bool = False) -> torch.Tensor | tuple:
         B, T = input_ids.shape
         assert T <= self.config.max_seq_len, \
             f'序列长度 {T} 超过 max_seq_len {self.config.max_seq_len}'
@@ -752,8 +773,23 @@ class MusicTransformer(nn.Module):
 
         # ── Voice identity embedding ────────────────────────────
         if self.config.use_voice_identity:
-            voice_ids = self._build_voice_ids(input_ids[:, -T:])
+            if voice_ids is None:
+                voice_ids = self._build_voice_ids(input_ids[:, -T:])
+            elif voice_ids.ndim == 1:
+                voice_ids = voice_ids.unsqueeze(0)
+            voice_ids = voice_ids[:, -T:].clamp(0, self.config.n_voice_ids - 1)
             x = x + self.voice_embedding(voice_ids)
+
+            # v0.4.0: activate the learnable voice bias scalars. They scale
+            # voice-bearing tokens and positions where multiple voices concur.
+            if self.config.use_voice_bias:
+                active_voice = (voice_ids > 0).to(x.dtype).unsqueeze(-1)
+                x = x + active_voice * self.voice_same_bonus.to(x.dtype)
+                if voice_count_ids is not None:
+                    multi_voice = (
+                        voice_count_ids[:, -T:].clamp(0, self.config.n_voices) > 1
+                    ).to(x.dtype).unsqueeze(-1)
+                    x = x + multi_voice * self.voice_samepos_bonus.to(x.dtype)
 
         # ── Figuration embedding (v0.3.4: side-channel from dataset) ──
         if self.config.use_figuration:
@@ -834,22 +870,24 @@ class MusicTransformer(nn.Module):
         x = self.ln_f(x)
         logits = self.lm_head(x)
 
+        request_aux = bool(return_aux or return_sec_head)
+
         # ── v0.3.4: MTP heads ─────────────────────────────────
         mtp_logits = []
-        if self.num_mtp_heads > 0:
+        if request_aux and self.num_mtp_heads > 0:
             for head in self.mtp_heads:
                 mtp_logits.append(head(x))
 
         # ── v0.3.4: Cadence contrastive projection ────────────
         cadence_proj = None
-        if self.cadence_proj is not None and cadence_ids is not None:
+        if request_aux and self.cadence_proj is not None and cadence_ids is not None:
             cadence_proj = self.cadence_proj(x)
 
         # ── SSF reconstruction + Section head ─────────────────────
         result = [logits]
         if return_sec_head and use_sec:
             result.append(self.section_head(x))
-        if self.config.use_ssf and self.config.use_ssf_reconstruction:
+        if request_aux and self.config.use_ssf and self.config.use_ssf_reconstruction:
             result.append(self.ssf_reconstruction_head(x))
         # v0.3.4: MTP logits
         if mtp_logits:

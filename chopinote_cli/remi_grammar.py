@@ -27,7 +27,7 @@ def _classify_token(token_str: str) -> str:
         return 'bar'
     if token_str.startswith('<Program'):
         return 'program'
-    if token_str.startswith('<Key'):
+    if token_str.startswith(('<Tonic', '<Key')):
         return 'tonic'
     if token_str.startswith('<TimeSig'):
         return 'timesig'
@@ -195,6 +195,7 @@ def patch_token_sequence(token_ids: list[int], tokenizer) -> list[int]:
     patched = []
     pending_notes = 0     # 等 Duration 的 Note_ON 数
     pending_vel = False   # Note_ON 存在但还没有 Velocity
+    pending_note_start = 0
     last_vel = 4          # 默认力度（mf）
     last_pos = 0
     bar_id = tokenizer.bar_token_id
@@ -205,11 +206,8 @@ def patch_token_sequence(token_ids: list[int], tokenizer) -> list[int]:
         ttype = _classify_token(ts)
 
         if ttype == 'note_on':
-            if pending_notes > 0 and not pending_vel:
-                # 前一个 Note_ON 还没有 Velocity → 补一个
-                vel_token = _make_velocity_token(tokenizer, last_vel)
-                if vel_token >= 0:
-                    patched.append(vel_token)
+            if pending_notes == 0:
+                pending_note_start = len(patched)
             pending_notes += 1
             pending_vel = True
             patched.append(tid)
@@ -224,14 +222,10 @@ def patch_token_sequence(token_ids: list[int], tokenizer) -> list[int]:
 
         elif ttype == 'duration':
             if pending_notes > 0 and pending_vel:
-                # Note_ON 没有 Velocity → 补一个
+                # One Velocity applies to the whole pending chord.
                 vel_token = _make_velocity_token(tokenizer, last_vel)
                 if vel_token >= 0:
-                    patched.insert(-pending_notes if pending_notes < len(patched) else len(patched), vel_token)
-            # 处理所有 pending notes
-            dur_val = _parse_duration_value(ts)
-            for _ in range(pending_notes):
-                patched.append(tid)
+                    patched.insert(pending_note_start, vel_token)
             pending_notes = 0
             pending_vel = False
             patched.append(tid)
@@ -274,7 +268,8 @@ def patch_token_sequence(token_ids: list[int], tokenizer) -> list[int]:
 
 def _make_velocity_token(tokenizer, vel: int) -> int:
     try:
-        return tokenizer.encode_token(f'<Velocity {max(1, min(8, vel))}>')
+        return tokenizer.encode_token(
+            f'<Velocity {max(1, min(tokenizer.velocity_levels - 1, vel))}>')
     except Exception:
         return -1
 
@@ -291,7 +286,8 @@ def _flush_pending_notes(buf: list[int], count: int, vel: int, tokenizer):
     vel_token = _make_velocity_token(tokenizer, vel)
     dur_token = tokenizer.encode_token('<Duration 4>')  # 1 拍默认
 
-    for _ in range(count):
-        if vel_token >= 0:
-            buf.append(vel_token)
-        buf.append(dur_token)
+    if count <= 0:
+        return
+    if vel_token >= 0:
+        buf.append(vel_token)
+    buf.append(dur_token)
