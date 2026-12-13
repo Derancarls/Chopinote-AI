@@ -357,8 +357,10 @@ chopin checkpoints/step_N.pt input.musicxml --config my_cfg.yaml --max-bars 64
 | **v0.2.6** | Section-aware attention, chord bias, 929 vocab |
 | **v0.3.0** | SSF encoding, Voice SATB, Figuration, Cadence, 542 vocab, RoPE, ABC Engine |
 | **v0.3.1** | Voice splitting, DurSat, quality filtering, 3-phase curriculum, cadence boost |
-| **v0.3.2** | Framework/content separation, VoicePlan, A1 pre-inserted framework tokens |
+| **v0.3.2** | Framework/content separation, VoicePlan, per-voice FigV, 574 vocab |
 | **v0.3.3** | BeatField (3-granularity SSF), functional harmony 3-granularity |
+| **v0.3.4** | Hand-aware four-voice split, Cadence side-channel, LMDB, training optimizations |
+| **v0.4.0** | Correct inference contract, Tonic rendering, full KV/side-channel context, ABC feedback, attention-level voice bias |
 
 ---
 
@@ -651,8 +653,10 @@ flowchart LR
 | **v0.2.6** | 段落感知注意力，和弦偏置，929 词表 |
 | **v0.3.0** | SSF 编码，声部 SATB，织体，终止式，542 词表，RoPE，ABC 引擎 |
 | **v0.3.1** | 声部拆分，DurSat，质量过滤，三阶段课程，终止式增强 |
-| **v0.3.2** | 框架/内容分离，VoicePlan，A1 预插框架 token |
+| **v0.3.2** | 框架/内容分离，VoicePlan，per-voice FigV，574 词表 |
 | **v0.3.3** | BeatField 三粒度 SSF，功能化和声三粒度 |
+| **v0.3.4** | 手感知四声部拆分，Cadence 侧信道，LMDB，训练优化代码 |
+| **v0.4.0** | 推理返回契约，Tonic 渲染，完整 KV/侧信道上下文，ABC 反馈，attention 级 voice bias |
 
 ---
 

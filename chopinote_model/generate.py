@@ -399,6 +399,7 @@ def _build_inference_conditioning(
             'measure_in_section_ids': empty_long,
             'voice_count_ids': empty_long,
             'voice_ids': empty_long,
+            'position_ids': empty_long,
             'dur_sat_ids': empty_long,
             'fig_ids': empty_long,
             'cadence_ids': empty_long,
@@ -522,6 +523,7 @@ def _build_inference_conditioning(
             [section_info[b][2] for b in bar_ids], dtype=torch.long, device=device),
         'voice_count_ids': torch.tensor(voice_counts, dtype=torch.long, device=device),
         'voice_ids': voice_ids,
+        'position_ids': torch.tensor(position_vals, dtype=torch.long, device=device),
         'dur_sat_ids': dur_sat_ids,
         'fig_ids': fig_ids,
         'cadence_ids': cadence_ids,
@@ -621,8 +623,12 @@ def generate(model: MusicTransformer, tokenizer: REMITokenizer,
         if ctx_len > model.config.max_seq_len:
             next_token = generated[:, -1:]
 
-        logits = model.forward(next_token, kv_caches=kv_caches,
-                               measure_ids=cached_measure_ids)  # (1, T', V)
+        conditioning = _build_inference_conditioning(
+            generated[0].tolist(), tokenizer, model,
+            None, seed_measure_count, [0, 1, 2, 3],
+        )
+        logits = model.forward(
+            next_token, kv_caches=kv_caches, **conditioning)  # (1, T', V)
         logits = logits[:, -1, :] / max(temperature, 1e-8)  # (1, V)
 
         # ── 音高限制：遮盖当前乐器音域外的 NOTE_ON token ──
@@ -1002,9 +1008,15 @@ def section_aware_generate(model: MusicTransformer, tokenizer: REMITokenizer,
             sec_kwargs['section_ids'] = sec_ids_tensor
             sec_kwargs['section_types'] = sec_types_tensor
 
+        conditioning = _build_inference_conditioning(
+            generated[0].tolist(), tokenizer, model,
+            None, seed_measure_count, [0, 1, 2, 3],
+        )
+        conditioning.pop('section_ids', None)
+        conditioning.pop('section_types', None)
         logits = model.forward(
             next_token, kv_caches=kv_caches,
-            measure_ids=cached_measure_ids, **sec_kwargs,
+            **conditioning, **sec_kwargs,
         )
         logits = logits[:, -1, :] / cur_params.temperature
 

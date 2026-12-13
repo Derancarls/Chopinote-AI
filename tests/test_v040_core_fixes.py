@@ -42,6 +42,42 @@ def test_model_default_returns_tensor_and_aux_is_opt_in():
     assert output[0].shape == logits.shape
 
 
+def test_voice_bias_is_attention_relation_and_receives_gradients():
+    tokenizer = REMITokenizer()
+    config = ModelConfig(
+        vocab_size=tokenizer.vocab_size,
+        d_model=32,
+        n_layers=1,
+        n_heads=2,
+        d_ff=64,
+        max_seq_len=32,
+        dropout=0.0,
+        gradient_checkpointing=False,
+        use_section_attention=False,
+        use_voice_bias=True,
+    )
+    model = MusicTransformer(config)
+
+    voices = torch.tensor([[0, 0, 1, 1, 2, 2]])
+    positions = torch.zeros_like(voices)
+    bias = model._compute_voice_bias(voices, positions)
+    assert bias.shape == (1, 1, 6, 6)
+    assert bias[0, 0, 2, 3] > 0  # same voice
+    assert bias[0, 0, 3, 4] > 0  # same position, different voices
+    assert bias[0, 0, 0, 2] == 0  # structural token is not voice-conditioned
+
+    token_ids = tokenizer.tokenize([
+        (tokenizer.BAR, None), (tokenizer.POSITION, 0),
+        (tokenizer.VOICE, 0), (tokenizer.NOTE_ON, 0),
+        (tokenizer.VELOCITY, 4), (tokenizer.DURATION, 4),
+        (tokenizer.VOICE, 1), (tokenizer.NOTE_ON, 4),
+        (tokenizer.VELOCITY, 4), (tokenizer.DURATION, 4),
+    ])
+    model(torch.tensor([token_ids])).mean().backward()
+    assert model.voice_same_bonus.grad is not None
+    assert model.voice_samepos_bonus.grad is not None
+
+
 def test_renderer_uses_tonic_for_interval_pitch():
     tokenizer = REMITokenizer()
     events = tokenizer.detokenize(tokenizer.tokenize([

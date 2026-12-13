@@ -4,6 +4,10 @@ structure.txt
 
 # 内部设计文档（不公开）
 docs/
+!docs/
+docs/*
+!docs/ROADMAP.md
+!docs/known_issues_v0.4.0.md
 
 # Claude 配置
 .claude/

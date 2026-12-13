@@ -1,9 +1,10 @@
 # Chopinote-AI Roadmap
 
 > 已实现功能按版本号记录。Y 增量为大版本（架构/能力升级），Z 增量为小版本（优化/修复）。
-> 每个版本对应的已知问题见 `known_issues_<version>.md`。
 >
-> **当前状态 (2026-06-07)**：v0.2.x 训练已放弃。v0.3.0~v0.3.3-annotate1 全部代码完成。LMDB 数据管线全面完成 (1.6M 文件, 11.2M keys)。SSF/Fig/Func v3 三类标注通过审计。v0.3.3 opt1~opt5 五个作曲能力模块全部代码完成 (主题发展/功能和声/张力曲线/对位/情感, 零训练)。训练排至 v0.3.4。剩余缺口: VoicePlan/Cadence Zone 生成侧、课程训练、DPO 闭环。
+> **当前状态 (2026-12-13)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X` 为活动开发分支。v0.4.0-fix1 已修复推理输出契约、KV cache 因果性、Tonic 渲染、生成侧信道、ABC bar 统计与闭环、框架元数据及 checkpoint 安全加载；v0.4.0-fix2 工作区完成 voice-bias attention 语义恢复与 Roadmap/AGENTS/包版本同步。v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
+>
+> 当前已知问题见 [`known_issues_v0.4.0.md`](known_issues_v0.4.0.md)。
 
 ---
 
@@ -617,7 +618,7 @@ chopin best.pt input.musicxml --random-seed            # 随机种子
 
 | # | 内容 | 状态 |
 |---|------|------|
-| 1 | **词表重构**: 30 Key→12 Tonic, 512 Program→43+4 Voice, +12 Fig, +5 Cadence, 929→542 | ✅ |
+| 1 | **词表重构**: 30 Key→12 Tonic, 512 Program→43×4+4 Voice, +12 Fig, +5 Cadence, 929→542（v0.3.0 基线；v0.3.2-gen5 per-voice Fig 后为 574） | ✅ |
 | 2 | **SSF 注入**: ssf_proj (12→d_model) + SSFReconstructionHead + key_head→12dim MSE | ✅ |
 | 3 | **Voice 注入**: voice_embedding (5×d_model) + voice_bias (2 scalar) + _build_voice_ids() | ✅ |
 | 4 | **Fig 注入**: fig_embedding (12×d_model) + _build_fig_ids() | ✅ |
@@ -663,11 +664,11 @@ chopin best.pt input.musicxml --random-seed            # 随机种子
 
 | # | 内容 | 状态 |
 |---|------|------|
-| 1 | **A1 build_framework()**: 预插入 Bar/Tonic/TimeSig/Tempo/Clef/Position/Section/Voice/Fig/Cadence | ✅ |
+| 1 | **A1 build_framework()**: 预插入 Bar/Tonic/TimeSig/Tempo/Program/Clef/Position/Fig/Cadence/Voice；Section 通过 `section_ids/section_types` 侧信道注入 | ✅ |
 | 2 | **内容槽采样**: 模型只在 Position 后的内容槽采样; 禁采样框架 token | ✅ |
 | 3 | **B1 禁令精简**: ~570→6 条 (音域+平行+交错+跳跃+DurSat Rule1/2) | ✅ |
 | 4 | **训练-推理 gap**: 框架 token CE loss ×0.1; 训练序列不变 | ✅ |
-| 5 | **generate.py 旧引用清理**: tokenizer.KEY→TONIC, CHORD_FUNCTIONS→移除 等 13 处 | ✅ |
+| 5 | **generate.py 旧引用清理**: tokenizer.KEY→TONIC, CHORD_FUNCTIONS→移除；v0.4.0-fix1 补齐旧 Key/Chord/hidden_states 残留 | ✅ |
 | 6 | **BarFramework + VoicePlan 集成**: A1 框架含活跃声部 mask | ✅ |
 
 #### v0.3.2-gen2 — 声部配置（VoicePlan）
@@ -676,9 +677,9 @@ chopin best.pt input.musicxml --random-seed            # 随机种子
 
 | # | 内容 | 状态 |
 |---|------|------|
-| 1 | **Seed 声部检测**: detect_active_voices() — 扫描 seed 出现 ≥3 次的 Voice | ❌ |
+| 1 | **Seed 声部检测**: detect_active_voices() — 扫描 seed 出现 ≥3 次的 Voice | ✅ |
 | 2 | **用户 CLI**: --voices 2/3/4 覆盖 seed 检测 | ❌ |
-| 3 | **A1 VoicePlan 预填**: inactive 声部不插框架 token; B1 兜底禁止 inactive Voice token | ❌ |
+| 3 | **A1 VoicePlan 预填**: inactive 声部不插框架 token; B1 兜底禁止 inactive Voice token | ✅ |
 
 #### v0.3.2-gen3 — 终止式 Zone 生成
 
@@ -686,8 +687,8 @@ chopin best.pt input.musicxml --random-seed            # 随机种子
 
 | # | 内容 | 状态 |
 |---|------|------|
-| 1 | **终止区检测**: 段末 N bar 进入终止区, 自动插入 `<Cad X>` token | ❌ |
-| 2 | **终止区温区**: PAC -0.2, IAC -0.1, HC/DC 不变, PC -0.15 | ❌ |
+| 1 | **终止区检测**: 段末 N bar 进入终止区, 自动插入 `<Cad X>` token | ✅ |
+| 2 | **终止区温区**: PAC -0.2, IAC -0.1, HC/DC 不变, PC -0.15 | ✅ |
 | 3 | **终止区 SSF boost**: 推理时可选增强（训练时不改 SSF） | ❌ |
 
 #### v0.3.2-gen4 — 乐句层集成
@@ -800,6 +801,8 @@ chopin best.pt input.musicxml --random-seed            # 随机种子
 
 实现文件: `chopinote_abc/affect.py`, `chopinote_abc/decision.py`, `chopinote_abc/planner.py`
 
+> 运行时说明：上述 v0.3.3 模块均已有实现，但 Stage3 当前直接启用的是 Motif 提取/归档、功能字段、PhraseState、BFeedback、VoicePlan、Fig/Cadence 侧信道。`select_development_action()`、`apply_motif_guidance()`、`build_dramatic_curve()`、`apply_dramatic_params()`、`ContourBias`、`AffectCalculator`/`apply_affect_bias()` 尚未接入主采样循环，不能把“模块完成”理解为“生成链路已全部启用”。
+
 ---
 
 ### 第四阶段：训练（v0.3.4）
@@ -871,6 +874,18 @@ SSF + Voice + Fig   Voice Splitting ──→ Framework-C.S. ──→ 标注管
 | 2 | **structure_annotator.py LMDB 模式**: --lmdb-path 参数 | ✅ |
 | 3 | **rerun_all_v4.sh 修复**: SSF/Fig 参数补全 | ✅ |
 
+### v0.3.4-opt1 — 五项训练优化 (2026-07-20)
+
+| # | 内容 | 状态 |
+|---|------|------|
+| 1 | **Circular SSF loss** | ✅ 代码实现，待训练验证 |
+| 2 | **Voice-weighted loss** | ✅ 代码实现，待训练验证 |
+| 3 | **Cadence contrastive loss** | ✅ 代码实现，默认关闭 |
+| 4 | **MTP output heads** | ✅ 代码实现，默认关闭 |
+| 5 | **Sequence packing** | ✅ 代码实现，待长序列训练验证 |
+
+> v0.4.0-fix1 将辅助输出改为显式 `return_aux=True`，训练路径仍会请求 Section/SSF/MTP/Cadence 辅助头；推理默认只返回 logits，避免旧版 tuple 返回导致生成器崩溃。
+
 ### 预处理管线全量运行 (2026-07-19~20)
 
 | 阶段 | 数据 | 状态 |
@@ -889,6 +904,36 @@ SSF + Voice + Fig   Voice Splitting ──→ Framework-C.S. ──→ 标注管
 - 钢琴音符保留率: 100% ✅
 - 零空文件/损坏文件 ✅
 
+## v0.4.X 系列 — 推理链路与 ABC 闭环修复
+
+### v0.4.0-fix1 — 核心推理修复
+
+| # | 内容 | 状态 |
+|---|------|------|
+| 1 | **推理返回契约**: 默认 Tensor；训练辅助头显式 `return_aux=True` | ✅ |
+| 2 | **KV cache**: 修复首次预填充因果掩码；缓存/非缓存 logits 对齐 | ✅ |
+| 3 | **Tonic 渲染**: `<Tonic>` 正确参与绝对音高/调号生成 | ✅ |
+| 4 | **训练对齐侧信道**: section/SSF/function/Voice/Fig/Cadence/DurSat/measure 注入推理 | ✅ |
+| 5 | **框架上下文**: Bar/Tonic/TimeSig/Tempo/Program/Clef/Position/Voice 全部进入 KV cache | ✅ |
+| 6 | **框架元数据**: 保留 seed 拍号/速度/Program；禁止内容槽采样框架 token | ✅ |
+| 7 | **ABC 闭环**: A3 逐 bar 记录；C→A1 结构修复生效；BFeedback 接入 | ✅ |
+| 8 | **VoicePlan**: seed 自动检测、inactive Voice 禁止、框架只生成活跃声部 | ✅ |
+| 9 | **Cadence Zone**: token 注入、终止区温度和 marker 记录 | ✅ |
+| 10 | **Voice bias**: 恢复为同声部历史/同位置跨声部 attention bias | ✅ |
+| 11 | **MusicXML**: 快速路径补齐 forward/backup；双谱表 clef 保底 | ✅ |
+| 12 | **Checkpoint**: 默认 weights_only 安全加载与旧 ModelConfig 白名单 | ✅ |
+
+### v0.4.0-fix2 — Voice bias 语义与文档同步（当前工作区）
+
+| # | 内容 | 状态 |
+|---|------|------|
+| 1 | **Voice bias**: `voice_same/samepos` 改为同声部历史/同位置跨声部 attention bias | ✅ |
+| 2 | **KV cache**: voice/position 侧信道贯穿预填充与逐 token 解码 | ✅ |
+| 3 | **文档同步**: Roadmap 状态、词表 574、Section side-channel、v0.3.4-opt1 状态 | ✅ |
+| 4 | **AGENTS 同步**: v0.4.X、vocab=574、Stage3 维护状态、运行时缺口 | ✅ |
+| 5 | **包版本**: `pyproject.toml` → 0.4.0 | ✅ |
+| 6 | **已知问题**: 新增 v0.4.0 known-issues 文档 | ✅ |
+
 ## 第五阶段：训练 (v0.3.5+)
 
 ### v0.3.5-train — 课程训练
@@ -902,13 +947,15 @@ SSF + Voice + Fig   Voice Splitting ──→ Framework-C.S. ──→ 标注管
 
 优化方案见: `docs/optimization_mathematics_v0.3.x.md`
 
-### 当前状态 (2026-07-20)
+### 当前状态 (2026-12-13)
 
-- **代码**: v0.3.0~v0.3.3 + v0.3.4-fix1~fix3 全部实现
-- **数据**: 1,605,578 token 文件 (15.3B tokens), 177G 磁盘
-- **LMDB**: 迁移中, SSF/Fig 待跑
-- **训练**: 管线就绪, 待标注 + 优化实施后启动
-- **剩余缺口**: VoicePlan/Cadence Zone 生成侧、层次化生成、Inpainting
+- **稳定代码基线**: `v0.3.4` / `6cfa7c2a`
+- **活动分支**: `v0.4.X`
+- **v0.4.0-fix1**: 推理 Tensor 契约、KV cache、Tonic 渲染、SSF/功能/声部/段落侧信道、ABC bar 统计与反馈、checkpoint 安全加载已修复
+- **数据**: 沿用 v0.3.4 的 1,605,578 token 文件记录；本地不重新认定历史数据处理结果
+- **训练**: v0.3.4 正式课程训练尚未启动；当前验证只覆盖 CPU 微型模型和单元/集成测试
+- **已补齐的生成侧**: VoicePlan 自动检测/框架应用、Cadence Zone token/温度、Tonic 渲染、框架元数据保留
+- **剩余缺口**: `--voices` 用户覆盖、Cadence SSF boost、v0.3.3 opt1/opt3/opt4/opt5 主循环接入、层次化生成、Inpainting、真实大模型 GPU 验收
 
 ---
 
@@ -930,6 +977,8 @@ SSF + Voice + Fig   Voice Splitting ──→ Framework-C.S. ──→ 标注管
 ## 考虑中的优化方向 (2026-07-20)
 
 > 详见 `docs/optimization_mathematics_v0.3.x.md`
+>
+> 注：Sequence packing、Voice-weighted loss、MTP、Circular SSF loss 已在 v0.3.4-opt1 落地；下表保留为训练验证与后续调优清单。
 
 ### 训练优化 (Phase A — 训练前)
 

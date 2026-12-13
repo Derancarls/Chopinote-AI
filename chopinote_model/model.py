@@ -275,10 +275,21 @@ class TransformerBlock(nn.Module):
                  sec_bias: Optional[torch.Tensor] = None) -> torch.Tensor:
         # ── 训练路径: 从 raw 数据重建 bias ──────────────
         if isinstance(sec_bias, tuple):
-            sec_ids, sec_types, bar_pos, qslice = sec_bias
             m = self._model_ref()
-            sec_b = m._compute_sec_bias(sec_ids, sec_types, bar_pos, qslice)
-            sec_bias = sec_b
+            if len(sec_bias) == 6:
+                (sec_ids, sec_types, bar_pos, voice_ids,
+                 position_ids, qslice) = sec_bias
+            else:
+                sec_ids, sec_types, bar_pos, qslice = sec_bias
+                voice_ids = position_ids = None
+            sec_bias = m._compute_sec_bias(
+                sec_ids, sec_types, bar_pos, qslice)
+            voice_bias = m._compute_voice_bias(
+                voice_ids, position_ids, qslice)
+            if sec_bias is None:
+                sec_bias = voice_bias
+            elif voice_bias is not None:
+                sec_bias = sec_bias + voice_bias
         x = x + self.attn(self.ln1(x), mask, kv_cache, sec_bias)
         x = x + self.ffn(self.ln2(x))
         return x
@@ -502,6 +513,48 @@ class MusicTransformer(nn.Module):
 
         return sec_bias
 
+    def _compute_voice_bias(self, voice_ids: Optional[torch.Tensor],
+                            position_ids: Optional[torch.Tensor],
+                            query_slice: int = 0) -> Optional[torch.Tensor]:
+        """Same-voice history and same-position cross-voice attention bias."""
+        if not self.config.use_voice_bias:
+            return None
+        if voice_ids is None or position_ids is None:
+            return None
+        if voice_ids.ndim == 1:
+            voice_ids = voice_ids.unsqueeze(0)
+        if position_ids.ndim == 1:
+            position_ids = position_ids.unsqueeze(0)
+
+        B, T_full = voice_ids.shape
+        voiced = voice_ids > 0
+        same_voice = (
+            (voice_ids.unsqueeze(-1) == voice_ids.unsqueeze(-2))
+            & voiced.unsqueeze(-1)
+            & voiced.unsqueeze(-2)
+        )
+        same_pos_cross_voice = (
+            (position_ids.unsqueeze(-1) == position_ids.unsqueeze(-2))
+            & voiced.unsqueeze(-1)
+            & voiced.unsqueeze(-2)
+            & (voice_ids.unsqueeze(-1) != voice_ids.unsqueeze(-2))
+        )
+        same_voice_f = same_voice.to(torch.bfloat16)
+        same_pos_f = same_pos_cross_voice.to(torch.bfloat16)
+
+        same_weight = self.voice_same_bonus.clamp(
+            0.0, self.config.sec_bias_param_max)
+        samepos_weight = self.voice_samepos_bonus.clamp(
+            0.0, self.config.sec_bias_param_max)
+        bias = (
+            same_weight * same_voice_f
+            + samepos_weight * same_pos_f
+        ).unsqueeze(1)
+
+        if query_slice > 0 and query_slice < T_full:
+            bias = bias[:, :, -query_slice:, :]
+        return bias
+
     def _compute_boundary_mask(self, section_ids: torch.Tensor,
                                 bar_positions: torch.Tensor) -> torch.Tensor:
         """计算边界桥接区域 mask：(B, T, T)，边界前后 4 小节的 token 间为 1。"""
@@ -567,7 +620,8 @@ class MusicTransformer(nn.Module):
         # 用临时的 tokenizer 实例来获取 token ID
         from chopinote_dataset.tokenizer import REMITokenizer
         tk = REMITokenizer()
-        if self.config.use_voice_identity or self.config.use_dur_sat or self.config.use_figuration:
+        if (self.config.use_voice_identity or self.config.use_voice_bias
+                or self.config.use_dur_sat or self.config.use_figuration):
             self.voice_tids: list[int] = [-1] * 4
             for v in range(4):
                 self.voice_tids[v] = tk.encode_token(f'<Voice {v}>')
@@ -590,8 +644,11 @@ class MusicTransformer(nn.Module):
         # DurSat: Position token ID 集合 + Duration token ID→value 映射
         if self.config.use_dur_sat:
             self.position_tids: set[int] = set()
+            self.position_tid_to_value: dict[int, int] = {}
             for i in range(tk.grid_size):
-                self.position_tids.add(tk.encode_token(f'<Position {i}>'))
+                pos_tid = tk.encode_token(f'<Position {i}>')
+                self.position_tids.add(pos_tid)
+                self.position_tid_to_value[pos_tid] = i
             self.dur_tid_to_value: dict[int, int] = {}
             for d in range(1, tk.grid_size + 1):
                 self.dur_tid_to_value[tk.encode_token(f'<Duration {d}>')] = d
@@ -612,6 +669,20 @@ class MusicTransformer(nn.Module):
                         break
                 voice_ids[b, t] = current
         return voice_ids
+
+    def _build_position_ids(self, input_ids):
+        """Return the current 0-15 grid position at every token."""
+        B, T = input_ids.shape
+        position_ids = torch.zeros(
+            B, T, dtype=torch.long, device=input_ids.device)
+        mapping = getattr(self, 'position_tid_to_value', {})
+        for b in range(B):
+            current = 0
+            for t in range(T):
+                tid = input_ids[b, t].item()
+                current = mapping.get(tid, current)
+                position_ids[b, t] = current
+        return position_ids
 
     # _build_fig_ids removed in v0.3.2-gen5 — replaced by _build_voicefig_ids above
 
@@ -703,6 +774,7 @@ class MusicTransformer(nn.Module):
                 func_bar_ids: Optional[torch.Tensor] = None,
                 func_beat_ids: Optional[torch.Tensor] = None,
                 voice_ids: Optional[torch.Tensor] = None,
+                position_ids: Optional[torch.Tensor] = None,
                 return_aux: bool = False,
                 return_sec_head: bool = False) -> torch.Tensor | tuple:
         B, T = input_ids.shape
@@ -771,25 +843,49 @@ class MusicTransformer(nn.Module):
             ssf_emb = self.ssf_proj(ssf_fields[:, -T:].to(x.dtype))
             x = x + ssf_emb
 
-        # ── Voice identity embedding ────────────────────────────
-        if self.config.use_voice_identity:
+        # ── Voice identity embedding + voice attention bias ─────
+        voice_ids_full = None
+        position_ids_full = None
+        use_voice_attn = False
+        if self.config.use_voice_identity or self.config.use_voice_bias:
             if voice_ids is None:
-                voice_ids = self._build_voice_ids(input_ids[:, -T:])
-            elif voice_ids.ndim == 1:
-                voice_ids = voice_ids.unsqueeze(0)
-            voice_ids = voice_ids[:, -T:].clamp(0, self.config.n_voice_ids - 1)
-            x = x + self.voice_embedding(voice_ids)
+                voice_ids_full = self._build_voice_ids(input_ids)
+            else:
+                voice_ids_full = voice_ids.unsqueeze(0) if voice_ids.ndim == 1 else voice_ids
+            voice_ids_full = voice_ids_full.clamp(0, self.config.n_voice_ids - 1)
 
-            # v0.4.0: activate the learnable voice bias scalars. They scale
-            # voice-bearing tokens and positions where multiple voices concur.
-            if self.config.use_voice_bias:
-                active_voice = (voice_ids > 0).to(x.dtype).unsqueeze(-1)
-                x = x + active_voice * self.voice_same_bonus.to(x.dtype)
-                if voice_count_ids is not None:
-                    multi_voice = (
-                        voice_count_ids[:, -T:].clamp(0, self.config.n_voices) > 1
-                    ).to(x.dtype).unsqueeze(-1)
-                    x = x + multi_voice * self.voice_samepos_bonus.to(x.dtype)
+            if position_ids is None:
+                position_ids_full = self._build_position_ids(input_ids)
+            else:
+                position_ids_full = (
+                    position_ids.unsqueeze(0)
+                    if position_ids.ndim == 1 else position_ids
+                )
+            position_ids_full = position_ids_full.clamp(0, 15)
+
+            if self.config.use_voice_identity:
+                x = x + self.voice_embedding(voice_ids_full[:, -T:])
+
+            use_voice_attn = (
+                self.config.use_voice_bias
+                and voice_ids_full.ne(0).any()
+                and position_ids_full.size(1) == voice_ids_full.size(1)
+            )
+            if use_voice_attn:
+                in_kv_decode_now = (
+                    kv_caches is not None and len(kv_caches) > 0
+                    and kv_caches[0] is not None
+                    and kv_caches[0][0] is not None
+                )
+                voice_bias = self._compute_voice_bias(
+                    voice_ids_full,
+                    position_ids_full,
+                    query_slice=T if in_kv_decode_now else 0,
+                )
+                if sec_bias is None:
+                    sec_bias = voice_bias
+                elif voice_bias is not None:
+                    sec_bias = sec_bias + voice_bias
 
         # ── Figuration embedding (v0.3.4: side-channel from dataset) ──
         if self.config.use_figuration:
@@ -845,20 +941,30 @@ class MusicTransformer(nn.Module):
         in_kv_decode = (kv_caches is not None and len(kv_caches) > 0
                        and kv_caches[0] is not None and kv_caches[0][0] is not None)
         bias_data = None
-        if use_sec:
-            zeros2d = torch.zeros(B, T, dtype=torch.long, device=input_ids.device)
+        if use_sec or use_voice_attn:
+            full_len = measure_ids_full.size(1)
+            zeros2d = torch.zeros(
+                B, full_len, dtype=torch.long, device=input_ids.device)
+            sec_ids_bias = section_ids_full if use_sec else zeros2d
+            sec_types_bias = section_types_full if use_sec else zeros2d
+            voice_ids_bias = voice_ids_full if use_voice_attn else zeros2d
+            position_ids_bias = position_ids_full if use_voice_attn else zeros2d
             if in_kv_decode:
                 bias_data = (
-                    section_ids_full if use_sec else zeros2d,
-                    section_types_full if use_sec else zeros2d,
+                    sec_ids_bias,
+                    sec_types_bias,
                     measure_ids_full,
+                    voice_ids_bias,
+                    position_ids_bias,
                     T,
                 )
             else:
                 bias_data = (
-                    section_ids_full[:, -T:] if use_sec else zeros2d,
-                    section_types_full[:, -T:] if use_sec else zeros2d,
+                    sec_ids_bias[:, -T:],
+                    sec_types_bias[:, -T:],
                     measure_ids_full[:, -T:],
+                    voice_ids_bias[:, -T:],
+                    position_ids_bias[:, -T:],
                     0,   # query_slice: 取全部 query 行
                 )
 
