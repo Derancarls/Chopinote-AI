@@ -69,24 +69,43 @@ def _compute_voice_counts(tokens: list[int]) -> list[int]:
     return result
 
 def _compute_dur_sat_ids(tokens: list[int], bar_token_id: int = 4) -> list[int]:
-    """按声部独立追踪 cum_dur, 在 Position token 位置填 bucket (0-16)。
+    """按声部独立追踪 cum_dur, 在 Position/Voice 位置填 bucket (0-16)。
 
-    非 Position token 位置填 0。
+    Position 在 Voice 之前，向前查看本位置第一个 Voice 后再取 bucket，
+    避免使用上一位置的声部状态。Voice token 也记录该声部自己的 bucket。
     """
     _init_dursat_ids()
     result = [0] * len(tokens)
     cum_dur = [0, 0, 0, 0]
     current_voice = 0
     for i, tid in enumerate(tokens):
-        if tid == bar_token_id:
+        if tid in (0, 1):
             cum_dur = [0, 0, 0, 0]
+            current_voice = 0
+        elif tid == bar_token_id:
+            cum_dur = [0, 0, 0, 0]
+            current_voice = 0
         elif tid in _DURSAT_POSITION_IDS:
-            result[i] = min(cum_dur[current_voice], 16)
-        # Voice token
-        for v in range(4):
-            if tid == _DURSAT_VOICE_TIDS[v]:
-                current_voice = v
-                break
+            position_voice = current_voice
+            for lookahead in range(i + 1, len(tokens)):
+                next_tid = tokens[lookahead]
+                if next_tid in (0, 1):
+                    break
+                if (next_tid == bar_token_id
+                        or next_tid in _DURSAT_POSITION_IDS):
+                    break
+                try:
+                    position_voice = _DURSAT_VOICE_TIDS.index(next_tid)
+                    break
+                except ValueError:
+                    continue
+            result[i] = min(cum_dur[position_voice], 16)
+        else:
+            for v, voice_tid in enumerate(_DURSAT_VOICE_TIDS):
+                if tid == voice_tid:
+                    current_voice = v
+                    result[i] = min(cum_dur[v], 16)
+                    break
         # Duration token
         dur_val = _DURSAT_DUR_TID_TO_VAL.get(tid, 0)
         if dur_val > 0:
@@ -156,6 +175,7 @@ def _compute_fig_ids(tokens: list[int], fig_data: Optional[dict],
     for i, tid in enumerate(tokens):
         if tid == bar_token_id:
             bar_idx += 1
+            current_fig = 0
             continue
         # Voice token: 更新 current_voice + 填入该声部 fig type
         for v in range(4):

@@ -79,9 +79,15 @@ def detect_active_voices(seed_tokens: list[int], tokenizer) -> list[int]:
             voice_counts[v] = voice_counts.get(v, 0) + 1
 
     active = sorted([v for v, c in voice_counts.items() if c >= 3])
-    if not active:
-        return [0, 1, 2, 3]  # 检测不到默认 SATB
-    return active
+    if active:
+        return active
+    if voice_counts:
+        # Short seeds may not reach the three-occurrence threshold. Preserve
+        # every voice that actually appeared instead of expanding to SATB.
+        return sorted(voice_counts)
+    # Legacy/malformed seeds without Voice annotations should remain a
+    # single melodic line; opening all four voices creates empty staves.
+    return [0]
 
 
 def voice_count_to_plan(count: int) -> list[int]:
@@ -263,6 +269,7 @@ _CADENCE_CHORDS: dict[str, list[str]] = {
     'IAC':  ['V', 'I'],       # 同样的和弦，但 I 可能不是根音位置
     'HC':   ['ii', 'V'],
     'DC':   ['V', 'vi'],
+    'PC':   ['IV', 'I'],
 }
 
 
@@ -275,7 +282,10 @@ def tonal_progression_template(
     """
     base = _HARMONY_TEMPLATES.get(section_type,
                                    _HARMONY_TEMPLATES['theme1'])
-    cadence_pair = _CADENCE_CHORDS.get(cadence, ['V', 'I'])
+    cadence_pair = (
+        _CADENCE_CHORDS.get(cadence, [])
+        if cadence and cadence != 'none' else []
+    )
 
     chords: list[ChordAtBar] = []
     base_idx = 0
@@ -302,7 +312,7 @@ def plan_harmony(A1: A1DB, seed_tokens: list[int],
 
     1. 从 seed 末尾提取当前调性
     2. 按段落类型套用模板进行 + 终止式约束
-    3. 段间转调自动插 pivot chord
+    3. 段间转调用 pivot chord 替换段首和弦（不额外增加 bar）
     """
     # 从 seed 推测当前和声上下文
     seed_key = A1.seed_context.final_key if A1.seed_context else 'C'
@@ -312,19 +322,20 @@ def plan_harmony(A1: A1DB, seed_tokens: list[int],
     global_bar = 0
 
     for section in A1.sections:
-        # 转调：在段首插入 pivot chord
+        # 转调：段首和弦由 pivot 替代，保持 harmony 与 section.bars 等长。
+        pivot_func = None
         if section.key != current_key:
-            pivot = _pivot_chord(current_key, section.key)
-            if pivot:
-                harmony.append(ChordAtBar(bar=global_bar, func=pivot,
-                                          inv='root'))
+            pivot_func = _pivot_chord(current_key, section.key)
             current_key = section.key
 
         # 模板进行
         sec_chords = tonal_progression_template(
             section.type, section.bars, section.cadence)
 
-        for c in sec_chords:
+        for idx, c in enumerate(sec_chords):
+            if idx == 0 and pivot_func:
+                c.func = pivot_func
+                c.inv = 'root'
             c.bar = global_bar
             global_bar += 1
             harmony.append(c)
@@ -348,7 +359,7 @@ def reharmonize_from_bar(A1: A1DB, from_bar: int, seed_bar_offset: int = 0) -> l
     1. 找到 from_bar 所属段落和后续段落
     2. 从当前调性出发，套用和声模板重新生成
     3. 保留 from_bar 前的和声不变
-    4. 后续段如果调性不同，自动插 pivot chord
+    4. 后续段如果调性不同，用 pivot chord 替换段首和弦
     """
     # 转为 0-based 段落内偏移（A1 的 start_bar 从 0 开始）
     local_bar = from_bar - seed_bar_offset
@@ -377,16 +388,16 @@ def reharmonize_from_bar(A1: A1DB, from_bar: int, seed_bar_offset: int = 0) -> l
     bar_offset = local_bar + remaining_bars
     current_key = section.key
     for sec in A1.sections[section_idx + 1:]:
+        pivot_func = None
         if sec.key != current_key:
-            pivot = _pivot_chord(current_key, sec.key)
-            if pivot:
-                new_chords.append(ChordAtBar(bar=bar_offset, func=pivot,
-                                             inv='root'))
-                bar_offset += 1
+            pivot_func = _pivot_chord(current_key, sec.key)
             current_key = sec.key
         sec_chords = tonal_progression_template(
             sec.type, sec.bars, sec.cadence)
-        for c in sec_chords:
+        for idx, c in enumerate(sec_chords):
+            if idx == 0 and pivot_func:
+                c.func = pivot_func
+                c.inv = 'root'
             c.bar = bar_offset
             bar_offset += 1
             new_chords.append(c)

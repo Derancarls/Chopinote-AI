@@ -25,6 +25,17 @@
    - 默认使用 `weights_only=True`。
    - 包含未知自定义 pickle 全局对象的旧 checkpoint 默认会被拒绝。
    - 仅在确认文件可信时设置 `CHOPINOTE_ALLOW_INSECURE_CHECKPOINT=1`。
+   - 无 `behavior_version` 的旧 checkpoint 在 CLI 推理时保持旧 attention/voice-bias 语义；
+     继续训练时日志会明确提示将启用新语义。
+
+6. **Beat-level 功能场仍是降级实现**
+   - A1 目前只规划和声到 bar 级，推理时 `func_beat_ids` 明确复用 bar-level 类别；
+     真正 Position/beat 级和声规划尚未实现。
+
+7. **旧 token corpus 的 Voice 声明**
+   - 当前 converter 会在每小节首个内容事件前显式声明 Voice（包括 Voice 0）。
+   - 修复前生成的旧 corpus 可能把默认 Voice 0 隐式省略；若要严格训练 Voice identity/bias，
+     需要重新转换，或者在数据侧补齐 Voice marker。
 
 ## Resolved In v0.4.0-fix1
 
@@ -41,3 +52,18 @@
 - 快速 MusicXML 渲染补齐 `<forward>/<backup>` 时间轴。
 - Motif 提纯、减值和确定性 DNA 修复。
 - 回归测试补齐。
+
+## Resolved In v0.4.0-fix3
+
+- KV cache 支持滚动窗口，绝对 RoPE 位置不因物理 cache 裁剪而重置。
+- 多 token cached chunk 恢复因果掩码，2D padding mask 左对齐 cache 历史。
+- DurSat 正确读取 Position 后随 Voice，并在 packed sequence 边界重置。
+- Stage3 retry 使用全新 A2/A3 seed 基线，结构修复后重建 harmony/phrases。
+- Stage3 内容槽加入语法状态机，禁止特殊 token、孤立 Velocity/Duration/Rest 和框架 token。
+- B1 Duration 溢出按实际剩余空间判断，避免 gaps/长音组合溢出。
+- C 层 pitch/interval/octave 禁令持久进入下一段内容采样。
+- Token↔XML 钢琴双谱表不再产生假保真度失败。
+- 终止式由最后两个实际 sonority 的根音/低音推断，不再使用恒真占位条件。
+- 平行五/八度改为比较不同 voice/staff 的同时发声。
+- 多 Program 框架按 Voice 写入对应 Program，避免最后一个 Program 覆盖全部声部。
+- Motif 渲染包含首个 scale degree，零 register centroid 不再把音高压到边界。

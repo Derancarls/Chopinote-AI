@@ -1,4 +1,4 @@
-# AGENTS.md — Chopinote-AI v0.4.0
+# AGENTS.md — Chopinote-AI v0.4.X
 
 This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
 
@@ -9,8 +9,9 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 - **v0.2.x**: abandoned at step ~51000/166000
 - **v0.3.4 training**: not started — curriculum/data readiness still pending
 - **v0.4.0-fix1**: completed inference-contract, KV-cache, Tonic, side-channel and ABC fixes
-- **v0.4.0-fix2 (working tree)**: attention-level voice bias and documentation/version synchronization
-- **Next**: finish runtime integration gaps and validate a real 1.21B checkpoint on GPU
+- **v0.4.0-fix2** (`3adcf5ae`): attention-level voice bias and documentation/version synchronization
+- **Current working tree**: second full-audit fixes for KV rolling, DurSat voice alignment, Stage3 retry hygiene, content grammar, C feedback and MusicXML review
+- **Next**: review and commit the current fixes, then validate a real 1.21B checkpoint on GPU
 
 ## Commands
 
@@ -96,7 +97,10 @@ A1 (框架记忆) → A2 (动机提取) → A3 (统计画像) → B1 (硬约束)
 
 - **`chopinote_abc/`** — ABC Engine. v0.3.3 advanced modules exist, but opt1/opt3/opt4/opt5 are not all wired into the Stage3 sampling loop yet.
   - `planner.py` — plan_structure, plan_harmony, **harmony_to_ssf()** (ChordAtBar→12-dim SSF), chord_func_to_ssf()
-  - Others unchanged from v0.2.6
+  - `decision.py` — B1 hard bans, DurSat overflow rules, B2 temperature/innovation and persistent C-feedback bans
+  - `scoring.py` — MusicXML review, cross-voice parallel checks, Token↔XML roundtrip, cadence detection and C feedback
+  - `database.py` — A1/A2/A3 state, per-voice Program framework mapping, phrase state and statistics
+  - `motif.py` — deterministic DNA extraction/rendering, transformation and contour utilities
 
 - **`scripts/`** — New for v0.3.0:
   - `migrate_to_v4.py` — v0.2.x→v0.3.0 token ID remapping (Key→Tonic, Program→Program+Voice, with flat-key mapping)

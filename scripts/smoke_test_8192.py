@@ -61,7 +61,7 @@ if 'fig_mask' in batch and batch['fig_mask'] is not None:
 # ── 3. Model ──
 print("\n[3] 创建模型 (1.21B, seq=8192)...")
 mem_before = torch.cuda.memory_allocated() / 1024**3
-model_config = ModelConfig()
+model_config = ModelConfig(max_seq_len=8192)
 model = MusicTransformer(model_config).bfloat16().to(device)
 mem_after = torch.cuda.memory_allocated() / 1024**3
 params = sum(p.numel() for p in model.parameters()) / 1e9

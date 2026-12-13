@@ -262,11 +262,41 @@ def main():
 
     logger.info("加载 checkpoint: %s", args.checkpoint)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    cfg = ModelConfig()
-    model = MusicTransformer(cfg)
     from chopinote_model.checkpoint import load_checkpoint
     ckpt = load_checkpoint(args.checkpoint, map_location='cpu')
-    model.load_state_dict(ckpt['model_state_dict'], strict=False)
+    saved_config = ckpt.get('config')
+    if isinstance(saved_config, dict):
+        from dataclasses import fields
+        valid_fields = {f.name for f in fields(ModelConfig)}
+        cfg = ModelConfig(**{
+            k: v for k, v in saved_config.items() if k in valid_fields
+        })
+    elif isinstance(saved_config, ModelConfig):
+        cfg = saved_config
+    else:
+        cfg = ModelConfig()
+    saved_dict = (
+        saved_config if isinstance(saved_config, dict)
+        else getattr(saved_config, '__dict__', {})
+    )
+    legacy_behavior = (
+        isinstance(saved_config, dict) and saved_config.get('behavior_version') is None
+    ) or (
+        isinstance(saved_config, ModelConfig)
+        and 'behavior_version' not in saved_dict
+    )
+    if legacy_behavior:
+        cfg.attn_logit_cap = 0.0
+        cfg.use_voice_bias = False
+        logger.warning(
+            'legacy checkpoint: disable new attention/voice-bias inference semantics')
+    model = MusicTransformer(cfg)
+    missing, unexpected = model.load_state_dict(
+        ckpt['model_state_dict'], strict=False)
+    if missing:
+        logger.warning('checkpoint 缺失 %d 个参数: %s', len(missing), missing[:8])
+    if unexpected:
+        logger.warning('checkpoint 多出 %d 个参数: %s', len(unexpected), unexpected[:8])
     model = model.bfloat16().to(device)
     model.eval()
     logger.info("模型: %.2fB params, step=%s loss=%.4f",

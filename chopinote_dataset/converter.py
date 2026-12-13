@@ -179,7 +179,9 @@ class _BaseREMI:
         cur_measure = -1
         cur_pos = -1
         cur_program = -1
-        cur_subtrack = 0
+        # Force the first content event of every measure to declare its voice;
+        # Voice state reset at Bar otherwise leaves default Voice 0 implicit.
+        cur_subtrack = -1
         current_tonic_midi = tonic_midi
         current_key_name = key_name or 'C'
         current_timesig: Optional[str] = None
@@ -192,6 +194,7 @@ class _BaseREMI:
                 cur_measure = m
                 cur_pos = -1
                 cur_program = -1
+                cur_subtrack = -1
 
                 # ── 每小节起始注入继承的上下文 ──────────────
                 # 主音 (v0.3.0: Tonic 替代 Key)

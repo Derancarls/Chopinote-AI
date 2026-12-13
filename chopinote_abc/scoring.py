@@ -222,29 +222,110 @@ def _detect_cadence_from_tokens(tokens: list[int], tokenizer) -> str | None:
 
 def _detect_cadence_from_score(score: Score,
                                target: str | None) -> str | None:
-    """从 MusicXML Score 检测终止式 — 分析最后 2 bar 的和声特征。
-
-    Simplified: checks the last measure's notes for V-I patterns.
-    """
+    """Detect a cadence from the final two harmonic sonorities."""
     if not score or not score.measures:
         return None
-    # Get last 2 measures (excluding trailing empty ones)
     measures = [m for m in score.measures if m.notes]
     if len(measures) < 2:
         return None
+
     last_two = measures[-2:]
-    # Count pitch classes in last measure
-    last_pcs = set()
-    for n in last_two[-1].notes:
-        if not n.is_rest and n.pitch is not None:
-            last_pcs.add(n.pitch % 12)
-    # Check for common cadence PC patterns
-    has_tonic = 0 in last_pcs or True  # tonic presence (simplified — need key context)
-    has_third = 4 in last_pcs
-    has_fifth = 7 in last_pcs
-    # Simplified: if last chord has multiple notes → likely authentic cadence
-    if len(last_pcs) >= 2:
-        return 'IAC'  # Default to IAC (most common in generated output)
+    key_name = str(last_two[-1].key_signature or 'C')
+    tonic_name = key_name.split('_', 1)[0].removesuffix('m')
+    tonic_pc = {
+        'C': 0, 'C#': 1, 'Db': 1, 'D': 2, 'D#': 3, 'Eb': 3,
+        'E': 4, 'F': 5, 'F#': 6, 'Gb': 6, 'G': 7, 'G#': 8,
+        'Ab': 8, 'A': 9, 'A#': 10, 'Bb': 10, 'B': 11,
+    }.get(tonic_name, 0)
+    is_minor = ('_minor' in key_name or key_name.endswith('m')
+                or getattr(last_two[-1], 'mode', '') == 'minor')
+
+    # Build the final chord progression by onset. This preserves two changes
+    # inside one measure instead of treating the whole measure as one chord.
+    sonorities: list[tuple[int, float, list]] = []
+    for measure_idx, measure in enumerate(last_two):
+        by_onset: dict[float, list] = {}
+        for note in measure.notes:
+            if note.is_rest or note.pitch is None:
+                continue
+            by_onset.setdefault(round(float(note.onset), 6), []).append(note)
+        for onset, notes in by_onset.items():
+            sonorities.append((measure_idx, onset, notes))
+    if len(sonorities) < 2:
+        return None
+
+    sonorities.sort(key=lambda item: (item[0], item[1]))
+    previous_notes = sonorities[-2][2]
+    final_notes = sonorities[-1][2]
+
+    def _root(notes: list) -> int | None:
+        pcs = {int(n.pitch) % 12 for n in notes if n.pitch is not None}
+        if not pcs:
+            return None
+        bass_pc = min((int(n.pitch) for n in notes if n.pitch is not None),
+                      default=0) % 12
+        best_root = bass_pc
+        best_score = float('-inf')
+        templates = (
+            (0, 4, 7), (0, 3, 7), (0, 3, 6), (0, 4, 8),
+        )
+        for root in range(12):
+            for intervals in templates:
+                chord_pcs = {(root + i) % 12 for i in intervals}
+                covered = len(chord_pcs & pcs)
+                extras = len(pcs - chord_pcs)
+                score = covered * 3.0 - extras * 0.5
+                if root == bass_pc:
+                    score += 1.5
+                if score > best_score:
+                    best_score = score
+                    best_root = root
+        return best_root
+
+    previous_root = _root(previous_notes)
+    final_root = _root(final_notes)
+    if previous_root is None or final_root is None:
+        return None
+
+    prev_rel = (previous_root - tonic_pc) % 12
+    final_rel = (final_root - tonic_pc) % 12
+    dominant = 7
+    tonic = 0
+    subdominant = 5
+    supertonic = 2
+    relative_minor = 9 if not is_minor else 8
+    relative_major = 3
+
+    if final_rel == tonic:
+        if prev_rel == dominant:
+            bass_pc = min(
+                (int(n.pitch) for n in final_notes if n.pitch is not None),
+                default=0,
+            ) % 12
+            return 'PAC' if bass_pc == tonic_pc else 'IAC'
+        if prev_rel in (subdominant, supertonic):
+            return 'PC'
+        return None
+
+    if final_rel == dominant:
+        return 'HC'
+
+    if prev_rel == dominant and final_rel in (relative_minor, relative_major):
+        return 'DC'
+
+    # Tolerate omitted roots: an anacrusis-like final sonority can contain the
+    # leading tone and dominant scale degree without a spelled V root.
+    final_pcs = {(int(n.pitch) - tonic_pc) % 12
+                 for n in final_notes if n.pitch is not None}
+    if dominant in final_pcs and 11 in final_pcs:
+        return 'HC'
+
+    # `target` is intentionally only a tie-breaker for authentic cadences.
+    if target in ('PAC', 'IAC') and tonic in final_pcs and dominant in {
+        (int(n.pitch) - tonic_pc) % 12 for n in previous_notes
+        if n.pitch is not None
+    }:
+        return target
     return None
 
 
@@ -503,19 +584,55 @@ def review_musicxml(
                         f'声部交错 P{p_low} max={insp.pitch_max[p_low]} '
                         f'vs P{p_high} min={insp.pitch_min[p_high]}')
 
-        # 平行五度/八度快速检测（相邻音符间）
-        for part_idx, notes in sorted(part_notes.items()):
-            non_rest_notes = [n for n in notes if not n.is_rest and n.pitch is not None]
-            for j in range(len(non_rest_notes) - 1):
-                interval1 = abs(non_rest_notes[j].pitch - non_rest_notes[j + 1].pitch) % 12
-                if j + 2 < len(non_rest_notes):
-                    interval2 = abs(non_rest_notes[j + 1].pitch - non_rest_notes[j + 2].pitch) % 12
-                    if interval1 == 7 and interval2 == 7:
+        # 平行五度/八度：比较不同声部/谱表的同时发声，而不是同一旋律
+        # 内部的相邻音程。
+        streams: dict[tuple[int, int], list] = {}
+        for part_idx, notes in part_notes.items():
+            for note in notes:
+                if note.is_rest or note.pitch is None:
+                    continue
+                key = (part_idx, int(note.voice))
+                streams.setdefault(key, []).append(note)
+        stream_items = sorted(streams.items())
+        for left_idx in range(len(stream_items)):
+            left_key, left_notes = stream_items[left_idx]
+            for right_idx in range(left_idx + 1, len(stream_items)):
+                right_key, right_notes = stream_items[right_idx]
+                if left_key == right_key:
+                    continue
+                left_by_onset: dict[float, int] = {}
+                for note in left_notes:
+                    onset = round(float(note.onset), 6)
+                    left_by_onset[onset] = max(
+                        left_by_onset.get(onset, -1), int(note.pitch))
+                right_by_onset: dict[float, int] = {}
+                for note in right_notes:
+                    onset = round(float(note.onset), 6)
+                    right_by_onset[onset] = max(
+                        right_by_onset.get(onset, -1), int(note.pitch))
+                common = sorted(set(left_by_onset) & set(right_by_onset))
+                for point_idx in range(len(common) - 1):
+                    t0, t1 = common[point_idx], common[point_idx + 1]
+                    left_move = left_by_onset[t1] - left_by_onset[t0]
+                    right_move = right_by_onset[t1] - right_by_onset[t0]
+                    if left_move == 0 or right_move == 0:
+                        continue
+                    if (left_move > 0) != (right_move > 0):
+                        continue
+                    interval_before = abs(
+                        left_by_onset[t0] - right_by_onset[t0]) % 12
+                    interval_after = abs(
+                        left_by_onset[t1] - right_by_onset[t1]) % 12
+                    if interval_before != interval_after:
+                        continue
+                    if interval_after == 7:
                         insp.parallel_perfect.append(
-                            f'P{part_idx} bar{bar_num}: 连续纯五度')
-                    elif interval1 == 0 and interval2 == 0:
+                            f'{left_key}->{right_key} bar{bar_num}: 平行五度')
+                        break
+                    if interval_after == 0:
                         insp.parallel_perfect.append(
-                            f'P{part_idx} bar{bar_num}: 连续纯八度')
+                            f'{left_key}->{right_key} bar{bar_num}: 平行八度/同度')
+                        break
 
         # 计分
         score = 1.0
@@ -573,9 +690,11 @@ def compare_tokens_to_xml(
         'ok': True,
     }
 
-    # ── 从 token 统计每个声部的音符数 ──
+    # ── 从 token 统计音符数 ──
     token_part_notes: dict[int, int] = {}
     current_program = 0
+    current_voice = 0
+    programs_seen: set[int] = set()
     bar_id = tokenizer.bar_token_id
     note_on_prefix = tokenizer.NOTE_ON
     bar_count = 0
@@ -592,12 +711,25 @@ def compare_tokens_to_xml(
             # 提取 program 编号: "<Program 0>" → 0, "<Program 0_1>" → 0
             prog_str = ts[len('<Program '):-1]
             try:
-                current_program = int(prog_str.split('_')[0])
+                program_and_voice = prog_str.split('_', 1)
+                current_program = int(program_and_voice[0])
+                if len(program_and_voice) == 2:
+                    current_voice = int(program_and_voice[1])
+                programs_seen.add(current_program)
+            except ValueError:
+                pass
+        elif ts.startswith('<Voice '):
+            try:
+                current_voice = int(ts[len('<Voice '):-1])
             except ValueError:
                 pass
         elif ts.startswith(note_on_prefix):
-            token_part_notes[current_program] = \
-                token_part_notes.get(current_program, 0) + 1
+            if current_program == 0:
+                group = 0 if current_voice in (0, 1) else 1
+                token_part_notes[group] = token_part_notes.get(group, 0) + 1
+            else:
+                group = 2 + current_program
+                token_part_notes[group] = token_part_notes.get(group, 0) + 1
 
     result['token_note_counts'] = dict(token_part_notes)
 
@@ -622,37 +754,39 @@ def compare_tokens_to_xml(
     result['xml_note_counts'] = dict(xml_part_notes)
 
     # ── 对比 ──
-    all_parts = set(token_part_notes.keys()) | set(xml_part_notes.keys())
     total_token_notes = sum(token_part_notes.values())
     total_xml_notes = sum(xml_part_notes.values())
+    if total_token_notes > total_xml_notes:
+        result['missing_notes'] = total_token_notes - total_xml_notes
+        result['part_mismatches'].append(
+            f'总音符: token={total_token_notes} XML={total_xml_notes} '
+            '(渲染器丢失音符)')
+    elif total_xml_notes > total_token_notes:
+        result['extra_notes'] = total_xml_notes - total_token_notes
+        result['part_mismatches'].append(
+            f'总音符: token={total_token_notes} XML={total_xml_notes} '
+            '(渲染器多出音符)')
 
-    for p in sorted(all_parts):
-        tn = token_part_notes.get(p, 0)
-        xn = xml_part_notes.get(p, 0)
-        if tn == 0 and xn == 0:
-            continue
-        if tn == 0 and xn > 0:
-            result['extra_notes'] += xn
-            result['part_mismatches'].append(
-                f'Part {p}: token=0 XML={xn} (渲染器多出音符)')
-        elif xn == 0 and tn > 0:
-            result['missing_notes'] += tn
-            result['part_mismatches'].append(
-                f'Part {p}: token={tn} XML=0 (声部完全丢失)')
-        else:
-            delta = abs(tn - xn)
-            ratio = delta / max(tn, 1)
-            if ratio > 0.3:
+    # 钢琴四声部渲染为两行谱表：V0/V1→staff 0，V2/V3→staff 1。
+    # 只有单钢琴场景才做分部严格对比；多 Program 在 fast renderer 中
+    # 的 program→part 身份不稳定，先以总音符数和丢/多音检测为准。
+    if programs_seen <= {0} and total_token_notes == total_xml_notes:
+        for group in (0, 1):
+            tn = token_part_notes.get(group, 0)
+            xn = xml_part_notes.get(group, 0)
+            if tn != xn:
                 result['part_mismatches'].append(
-                    f'Part {p}: token={tn} XML={xn} (差异 {ratio:.0%})')
+                    f'Piano staff {group}: token={tn} XML={xn}')
                 if tn > xn:
                     result['missing_notes'] += tn - xn
                 else:
                     result['extra_notes'] += xn - tn
 
     # 计算保真度
-    if total_token_notes > 0:
-        fidelity = 1.0 - (result['missing_notes'] + result['extra_notes']) / total_token_notes
+    denominator = max(total_token_notes, total_xml_notes)
+    if denominator > 0:
+        fidelity = 1.0 - (
+            result['missing_notes'] + result['extra_notes']) / denominator
         result['fidelity'] = max(0.0, fidelity)
     else:
         result['fidelity'] = 0.0
@@ -767,6 +901,8 @@ def apply_c_feedback_to_bans(
     feedback: CFeedback,
     hard_bans: object,  # BHardBans
     gen_params: object,  # GenerationParams
+    tokenizer=None,
+    tonic_midi: int = 60,
 ) -> dict:
     """将 CFeedback 应用到 B 的硬约束和生成参数。
 
@@ -782,24 +918,42 @@ def apply_c_feedback_to_bans(
     """
     actions = []
 
+    if tokenizer is None:
+        from chopinote_dataset.tokenizer import REMITokenizer
+        tokenizer = REMITokenizer()
+
+    def _ban_interval(interval: int):
+        interval = max(-60, min(60, int(interval)))
+        if hard_bans is None:
+            return
+        hard_bans.c_feedback_intervals.add(interval)
+        hard_bans.c_feedback_tokens.add(
+            tokenizer.encode_token(f'<Note_ON {interval}>'))
+
     # ── Token 禁令 ──
     if feedback.ban_pitches:
-        from chopinote_dataset.tokenizer import REMITokenizer
-        # 将所有被禁 pitch 对应的 Note_ON token 加入 banned_tokens
         for pid in feedback.ban_pitches:
-            # Note_ON token 格式: '<Note_ON {pitch}>'
-            # 这里暂时无法直接获取 token id，留给调用方处理
-            pass
+            # CFeedback stores absolute MIDI pitches; model tokens store
+            # tonic-relative semitone intervals.
+            _ban_interval(int(pid) - int(tonic_midi))
         actions.append(f'ban_pitches: {len(feedback.ban_pitches)} pitches')
 
     if feedback.ban_intervals:
-        actions.append(f'ban_intervals: {feedback.ban_intervals}')
+        for interval in feedback.ban_intervals:
+            _ban_interval(interval)
+        actions.append(f'ban_intervals: {sorted(feedback.ban_intervals)}')
 
     # ── 八度禁令 → banned_tokens (在 generate loop 中按需动态判定) ──
     if feedback.ban_octave_above is not None:
+        if hard_bans is not None:
+            hard_bans.c_ban_octave_above = feedback.ban_octave_above
         actions.append(f'ban_octave_above: {feedback.ban_octave_above}')
     if feedback.ban_octave_below is not None:
+        if hard_bans is not None:
+            hard_bans.c_ban_octave_below = feedback.ban_octave_below
         actions.append(f'ban_octave_below: {feedback.ban_octave_below}')
+    if feedback.force_part_switch and hard_bans is not None:
+        actions.append('force_part_switch: next voice bias requested')
 
     # ── 参数调节 ──
     if feedback.temperature_delta != 0.0:

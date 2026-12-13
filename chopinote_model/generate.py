@@ -453,7 +453,13 @@ def _build_inference_conditioning(
     note_intervals = _bar_note_intervals(tokens, tokenizer)
 
     def _ssf_for_bar(bar_idx: int) -> list[float]:
-        intervals = note_intervals.get(bar_idx, [])
+        # Seed bars carry observed harmony. Generated bars keep the A1 plan
+        # fixed for the whole bar; switching to a partial-note histogram in
+        # the middle of a bar would make cached tokens inconsistent.
+        intervals = (
+            note_intervals.get(bar_idx, [])
+            if bar_idx < seed_bar_count else []
+        )
         if intervals:
             counts = [0] * model.config.ssf_dim
             for interval in intervals:
@@ -534,6 +540,8 @@ def _build_inference_conditioning(
         ),
         'func_bar_ids': torch.tensor(
             [func_by_bar[b] for b in bar_ids], dtype=torch.long, device=device),
+        # A1 currently exposes bar-level harmony only. Keep the beat field
+        # explicitly synchronized to that source until beat planning exists.
         'func_beat_ids': torch.tensor(
             [func_by_bar[b] for b in bar_ids], dtype=torch.long, device=device),
         'ssf_fields': ssf_fields,
@@ -545,11 +553,13 @@ def _split_token_bars(tokens: list[int], tokenizer) -> list[list[int]]:
     bars: list[list[int]] = []
     current: list[int] = []
     for tid in tokens:
-        if tid == tokenizer.bar_token_id and current:
-            bars.append(current)
+        if tid == tokenizer.bar_token_id:
+            if current:
+                bars.append(current)
             current = []
-        current.append(tid)
-    if current:
+        if current or tid == tokenizer.bar_token_id:
+            current.append(tid)
+    if current and current[0] == tokenizer.bar_token_id:
         bars.append(current)
     return bars
 
@@ -889,6 +899,14 @@ def section_aware_generate(model: MusicTransformer, tokenizer: REMITokenizer,
         完整的 token ID 序列（seed + generated）
     """
     model.eval()
+    if harmony_skeleton is not None:
+        import warnings
+        warnings.warn(
+            'harmony_skeleton is deprecated in v0.3+; use the ABC SSF '
+            'harmony planner instead.',
+            DeprecationWarning,
+            stacklevel=2,
+        )
     device = next(model.parameters()).device
 
     seed = torch.tensor([seed_tokens], dtype=torch.long, device=device)
@@ -1126,12 +1144,6 @@ def stage3_iterative_generate(
             checkpoint_loss=ckpt_loss,
         )
 
-    a3 = A3DB()
-    a3.set_baseline(seed_tokens, tokenizer)
-
-    if abc_logger:
-        abc_logger.a3_baseline(a3.baselines)
-
     a1 = A1DB(sections=plan_structure(
         seed_tokens, tokenizer, seed_bar_count + max_bars,
         form, seed_bar_count))
@@ -1161,12 +1173,20 @@ def stage3_iterative_generate(
         abc_logger.a1_structure(a1.sections)
         abc_logger.a1_harmony(a1.harmony, len(a1.harmony))
 
-    a2 = A2DB()
-    for seed_bar, seed_bar_tokens in enumerate(
-        _split_token_bars(seed_tokens, tokenizer)
-    ):
-        a3.record_bar(seed_bar, seed_bar_tokens, tokenizer)
-    a2.from_seed(seed_tokens, a3, tokenizer)
+    def _fresh_seed_databases():
+        attempt_a3 = A3DB()
+        attempt_a3.set_baseline(seed_tokens, tokenizer)
+        for seed_bar, seed_bar_tokens in enumerate(
+            _split_token_bars(seed_tokens, tokenizer)
+        ):
+            attempt_a3.record_bar(seed_bar, seed_bar_tokens, tokenizer)
+        attempt_a2 = A2DB()
+        attempt_a2.from_seed(seed_tokens, attempt_a3, tokenizer)
+        return attempt_a3, attempt_a2
+
+    a3, a2 = _fresh_seed_databases()
+    if abc_logger:
+        abc_logger.a3_baseline(a3.baselines)
 
     all_tokens, report = _stage3_generate_once(
         model, tokenizer, seed_tokens, a1, a2, a3,
@@ -1174,8 +1194,19 @@ def stage3_iterative_generate(
         phrase_state, abc_logger=abc_logger,
     )
 
+    def _apply_c_fatal_to_retry(attempt_report):
+        fatal = (attempt_report.get('c_feedback') or {}).get('fatal')
+        if fatal == 'reset_section':
+            attempt_report['retry_requested'] = True
+            attempt_report['generation_fatal'] = 'reset_section'
+        elif fatal == 'abort':
+            attempt_report['generation_fatal'] = 'abort'
+
     for retry_idx in range(max_retries):
-        if not report.get('structural_fixes'):
+        _apply_c_fatal_to_retry(report)
+        if report.get('generation_fatal') == 'abort':
+            break
+        if not report.get('structural_fixes') and not report.get('retry_requested'):
             break
         if abc_logger:
             abc_logger.info('SYS', f'重试 {retry_idx+1}/{max_retries}: '
@@ -1183,6 +1214,13 @@ def stage3_iterative_generate(
         for fix in report['structural_fixes']:
             a1.apply_fix(fix)
         a1.reset_overrides()
+        # Structural changes alter section boundaries, so both harmony and
+        # phrase plans must be rebuilt before serializing the new framework.
+        a1.harmony = plan_harmony(a1, seed_tokens, tokenizer)
+        for sec in a1.sections:
+            sec.phrases = plan_phrases_for_section(
+                sec.type, sec.bars, sec.cadence)
+        a3, a2 = _fresh_seed_databases()
         # v0.3.2-gen4: 重置 PhraseState（retry 时 phrase identity 不变，必须显式重建）
         phrase_state = PhraseState()
         all_tokens, report = _stage3_generate_once(
@@ -1190,6 +1228,8 @@ def stage3_iterative_generate(
             bar_id, base_temperature, top_k, voice_plan,
             phrase_state, abc_logger=abc_logger,
         )
+
+    _apply_c_fatal_to_retry(report)
 
     if abc_logger:
         total_bars = all_tokens.count(bar_id) if all_tokens else 0
@@ -1219,7 +1259,6 @@ def _stage3_generate_once(
 
     framework_tokens = a1.build_framework(
         tokenizer, voice_plan=voice_plan, seed_bar_count=seed_bar_count)
-    framework_ids = tokenizer.framework_token_ids
 
     _REST_TOKEN_ID = tokenizer.encode_token('<Rest>')
     _LONG_DUR_IDS: set[int] = set()
@@ -1247,12 +1286,15 @@ def _stage3_generate_once(
         last_logits = None
         while uncached_tokens:
             chunk = uncached_tokens[:model.config.max_seq_len]
-            cache_len = (
-                kv_caches[0][0].size(2)
+            # kv_cache[2] stores the absolute number of processed tokens and
+            # survives rolling-window truncation. Use it instead of the
+            # physical cache length when rebuilding side channels.
+            processed_len = (
+                kv_caches[0][2]
                 if kv_caches and kv_caches[0] and kv_caches[0][0] is not None
                 else 0
             )
-            prefix_len = cache_len + len(chunk)
+            prefix_len = processed_len + len(chunk)
             prefix = all_tokens[:prefix_len]
             conditioning = _build_inference_conditioning(
                 prefix, tokenizer, model, a1, seed_bar_count, voice_plan)
@@ -1277,6 +1319,12 @@ def _stage3_generate_once(
     current_position_value = 0
     temperature = gen_params.temperature
     aborted = False
+    retry_requested = False
+    generation_fatal = None
+    generation_fatal_reason = ''
+    current_tonic_midi = key_name_to_tonic_midi(
+        current_section.key if current_section else _detect_seed_key(
+            seed_tokens, tokenizer))
 
     fw_idx = 0
     total_fw = len(framework_tokens)
@@ -1307,6 +1355,8 @@ def _stage3_generate_once(
                     )
                 fatal = decision.get('fatal')
                 if fatal == 'abort':
+                    generation_fatal = 'abort'
+                    generation_fatal_reason = 'B feedback aborted generation'
                     aborted = True
                     break
                 if fatal == 'reharmonize':
@@ -1324,18 +1374,34 @@ def _stage3_generate_once(
                 section_idx += 1
                 if section_idx < len(a1.sections):
                     try:
-                        _apply_section_c_feedback(
+                        feedback_result = _apply_section_c_feedback(
                             all_tokens, section_token_buffer, section_idx - 1,
-                            a1, tokenizer, gen_params,
+                            a1, tokenizer, gen_params, hard_bans,
                             seed_bar_count, abc_logger=abc_logger)
+                        feedback_fatal = (
+                            feedback_result or {}).get('fatal')
+                        if feedback_fatal == 'abort':
+                            generation_fatal = 'abort'
+                            generation_fatal_reason = 'C feedback aborted generation'
+                            aborted = True
+                        elif feedback_fatal == 'reset_section':
+                            generation_fatal = 'reset_section'
+                            generation_fatal_reason = 'C roundtrip requested section reset'
+                            retry_requested = True
+                            aborted = True
                     except Exception:
                         logger.debug('section feedback failed', exc_info=True)
                     current_section = a1.sections[section_idx]
+                    current_tonic_midi = key_name_to_tonic_midi(
+                        current_section.key)
                     bar_in_section = 0
                     section_token_buffer = []
                     b_feedback.reset_per_section()
                     b_feedback.innovations_used = 0
                     temperature = gen_params.temperature
+
+                if aborted:
+                    break
 
             all_tokens.append(ftok)
             uncached_tokens.append(ftok)
@@ -1420,17 +1486,39 @@ def _stage3_generate_once(
                 current_voice, current_position_value, tokenizer,
                 tokenizer.grid_size, bar_cum_dur)
 
+            remaining = tokenizer.grid_size - max(
+                current_position_value, bar_cum_dur[current_voice])
+            if remaining <= 0:
+                # The fixed framework still contains this Voice marker, but
+                # the voice has no legal Duration left. Leave the slot empty
+                # instead of sampling an all-masked distribution.
+                fw_idx += 1
+                continue
+
             slot_tokens = []
             saw_note = False
             saw_velocity = False
             saw_duration = False
+            saw_rest = False
             logits = None
             for _ in range(_MAX_CONTENT_TOKENS_PER_SLOT):
                 logits = _flush_pending() / max(temperature, 1e-8)
 
-                for fid in framework_ids:
-                    if 0 <= fid < logits.size(-1):
-                        logits[0, fid] = float('-inf')
+                if saw_rest:
+                    state = 'rest_pending'
+                elif saw_velocity:
+                    state = 'velocity_seen'
+                elif saw_note:
+                    state = 'note_pending'
+                else:
+                    state = 'start'
+                allowed_ids = _content_ids_for_state(tokenizer, state)
+                content_mask = torch.full_like(logits, float('-inf'))
+                if allowed_ids:
+                    ids_tensor = torch.tensor(
+                        sorted(allowed_ids), dtype=torch.long, device=device)
+                    content_mask[:, ids_tensor] = 0.0
+                logits = logits + content_mask
 
                 if hard_bans.has_bans():
                     for bid in hard_bans.merge_all():
@@ -1441,6 +1529,9 @@ def _stage3_generate_once(
                     for nid in _all_note_on_ids(tokenizer):
                         if 0 <= nid < logits.size(-1):
                             logits[0, nid] = float('-inf')
+
+                _apply_c_octave_bans(
+                    logits, tokenizer, current_tonic_midi, hard_bans)
 
                 if _rest_bias > 0.0 and 0 <= _REST_TOKEN_ID < logits.size(-1):
                     logits[0, _REST_TOKEN_ID] += _rest_bias
@@ -1465,11 +1556,13 @@ def _stage3_generate_once(
                 ts = tokenizer.decode_token(tid)
                 saw_note = saw_note or ts.startswith(tokenizer.NOTE_ON)
                 saw_velocity = saw_velocity or ts.startswith(tokenizer.VELOCITY)
+                saw_rest = saw_rest or ts.startswith(tokenizer.REST)
 
                 if phrase_state and current_voice == 0 and ts.startswith(tokenizer.NOTE_ON):
                     try:
-                        pitch = int(ts.split(' ')[1].rstrip('>'))
-                        phrase_state.record_pitch(pitch)
+                        interval = int(ts.split(' ')[1].rstrip('>'))
+                        phrase_state.record_pitch(
+                            current_tonic_midi + interval)
                     except (IndexError, ValueError):
                         pass
 
@@ -1497,7 +1590,10 @@ def _stage3_generate_once(
                         dur_val = int(ts.split(' ')[1].rstrip('>'))
                     except (IndexError, ValueError):
                         dur_val = 1
-                    bar_cum_dur[current_voice] += dur_val
+                    bar_cum_dur[current_voice] = max(
+                        bar_cum_dur[current_voice],
+                        current_position_value,
+                    ) + dur_val
                     break
 
                 if tid == eos_id:
@@ -1505,19 +1601,29 @@ def _stage3_generate_once(
                     break
 
             if not aborted and not saw_duration:
+                if not saw_note and not saw_rest:
+                    rest_tid = tokenizer.encode_token(tokenizer.REST)
+                    all_tokens.append(rest_tid)
+                    uncached_tokens.append(rest_tid)
+                    current_bar_tokens.append(rest_tid)
+                    section_token_buffer.append(rest_tid)
                 if saw_note and not saw_velocity:
                     vel_tid = tokenizer.encode_token('<Velocity 4>')
                     all_tokens.append(vel_tid)
                     uncached_tokens.append(vel_tid)
                     current_bar_tokens.append(vel_tid)
                     section_token_buffer.append(vel_tid)
-                dur_tid = tokenizer.encode_token('<Duration 4>')
+                fallback_dur = max(1, min(4, remaining))
+                dur_tid = tokenizer.encode_token(
+                    f'<Duration {fallback_dur}>')
                 all_tokens.append(dur_tid)
                 uncached_tokens.append(dur_tid)
                 current_bar_tokens.append(dur_tid)
                 section_token_buffer.append(dur_tid)
-                bar_cum_dur[current_voice] += min(
-                    4, max(1, tokenizer.grid_size - current_position_value))
+                bar_cum_dur[current_voice] = max(
+                    bar_cum_dur[current_voice],
+                    current_position_value,
+                ) + fallback_dur
 
             fw_idx += 1
             continue
@@ -1539,6 +1645,11 @@ def _stage3_generate_once(
     sbc = a1.seed_context.bar_count if a1.seed_context else 0
     report = _c_evaluate(all_tokens, a1, a2, a3, tokenizer,
                          seed_tokens, sbc, abc_logger=abc_logger)
+    if retry_requested:
+        report['retry_requested'] = True
+    if generation_fatal:
+        report['generation_fatal'] = generation_fatal
+        report['generation_fatal_reason'] = generation_fatal_reason
     return all_tokens, report
 
 
@@ -1550,6 +1661,83 @@ def _all_note_on_ids(tokenizer) -> set[int]:
             ids.add(tokenizer.encode_token(f'<Note_ON {interval}>'))
         _all_note_on_ids._cache = ids
     return _all_note_on_ids._cache
+
+
+def _content_ids_for_state(tokenizer, state: str) -> set[int]:
+    """Return legal content-token IDs for one Stage3 slot state."""
+    caches = getattr(_content_ids_for_state, '_caches', None)
+    if caches is None:
+        caches = {}
+        _content_ids_for_state._caches = caches
+    cache_key = (
+        tokenizer.vocab_size, tokenizer.grid_size,
+        tokenizer.velocity_levels,
+    )
+    cache = caches.get(cache_key)
+    if cache is None:
+        note_ids = {
+            tokenizer.encode_token(f'<Note_ON {i}>')
+            for i in range(-60, 61)
+        }
+        velocity_ids = {
+            tokenizer.encode_token(f'<Velocity {i}>')
+            for i in range(tokenizer.velocity_levels)
+        }
+        duration_ids = {
+            tokenizer.encode_token(f'<Duration {i}>')
+            for i in range(1, tokenizer.grid_size + 1)
+        }
+        rest_ids = {tokenizer.encode_token(tokenizer.REST)}
+        prefix_decoration_ids = set()
+        note_decoration_ids = set()
+        for tid, text in tokenizer._id_to_token.items():
+            if text.startswith((
+                    tokenizer.DYNAMIC, tokenizer.HAIRPIN, tokenizer.PEDAL,
+                    tokenizer.SLUR, tokenizer.OCTAVE, tokenizer.ARPEGGIO,
+                    tokenizer.GRACE_NOTE, tokenizer.TUPLET_START,
+                    tokenizer.TUPLET_END)):
+                prefix_decoration_ids.add(tid)
+            if text.startswith((tokenizer.ARTIC, tokenizer.ORNAMENT)):
+                note_decoration_ids.add(tid)
+        cache = {
+            'note': note_ids,
+            'velocity': velocity_ids,
+            'duration': duration_ids,
+            'rest': rest_ids,
+            'prefix_decoration': prefix_decoration_ids,
+            'note_decoration': note_decoration_ids,
+        }
+        caches[cache_key] = cache
+    if state == 'start':
+        return (cache['note'] | cache['rest'] | cache['prefix_decoration']
+                | cache['note_decoration'])
+    if state == 'note_pending':
+        return cache['note'] | cache['velocity'] | cache['note_decoration']
+    if state == 'velocity_seen':
+        return cache['duration'] | cache['note_decoration']
+    if state == 'rest_pending':
+        return cache['duration']
+    return set()
+
+
+def _apply_c_octave_bans(logits, tokenizer, tonic_midi: int, hard_bans):
+    """Mask Note_ON intervals outside persistent C-layer octave limits."""
+    high = getattr(hard_bans, 'c_ban_octave_above', None)
+    low = getattr(hard_bans, 'c_ban_octave_below', None)
+    if high is None and low is None:
+        return
+    for interval in range(-60, 61):
+        midi = tonic_midi + interval
+        octave = midi // 12 - 1
+        banned = (
+            (high is not None and octave >= high)
+            or (low is not None and octave <= low)
+        )
+        if not banned:
+            continue
+        tid = tokenizer.encode_token(f'<Note_ON {interval}>')
+        if 0 <= tid < logits.size(-1):
+            logits[0, tid] = float('-inf')
 
 
 def _extract_current_contour(tokens: list[int], tokenizer) -> list[int] | None:
@@ -1781,9 +1969,16 @@ def _c_evaluate(all_tokens, a1, a2, a3, tokenizer,
             # → CFeedback
             c_fb = c_review_to_feedback(
                 xml_review_raw, xml_comparison,
-                num_parts=len(a1.seed_context.programs) if a1.seed_context and a1.seed_context.programs else 2)
+                num_parts=(
+                    2 if a1.seed_context
+                    and a1.seed_context.programs == [0]
+                    else max(2, len(a1.seed_context.programs or []))
+                ))
             c_feedback_dict = {
                 'ban_pitches': list(c_fb.ban_pitches),
+                'ban_intervals': list(c_fb.ban_intervals),
+                'ban_octave_above': c_fb.ban_octave_above,
+                'ban_octave_below': c_fb.ban_octave_below,
                 'silence_alert': list(c_fb.silence_alert),
                 'part_bias': dict(c_fb.part_bias),
                 'temperature_delta': c_fb.temperature_delta,
@@ -1962,9 +2157,10 @@ def _apply_section_c_feedback(
     a1,  # A1DB
     tokenizer,
     gen_params,  # GenerationParams
+    hard_bans=None,  # BHardBans
     seed_bar_count: int = 0,
     abc_logger=None,
-):
+) -> dict:
     """段间 C→B 反馈：将刚完成的段落渲染为 MusicXML，审查后调整下一段参数。
 
     轻量级 — 只做快速审查，不影响生成主循环性能。
@@ -1980,6 +2176,7 @@ def _apply_section_c_feedback(
     total_bars = all_tokens.count(tokenizer.bar_token_id)
 
     tmp_xml = None
+    result = {'actions': [], 'fatal': None}
     try:
         fd, tmp_xml = tempfile.mkstemp(suffix='.musicxml')
         os.close(fd)
@@ -1987,19 +2184,19 @@ def _apply_section_c_feedback(
                          save_tokens=False, export_midi=False, fast_path=True)
 
         if not os.path.exists(tmp_xml) or os.path.getsize(tmp_xml) < 100:
-            return
+            return result
 
         # 快速审查
         inspections = review_musicxml(tmp_xml, seed_bar_count=seed_bar_count)
         if not inspections:
-            return
+            return result
 
         # 只关注最新的段落（最近 section_tokens 对应的 bar）
         comparison = compare_tokens_to_xml(
             all_tokens, tokenizer, tmp_xml, seed_bar_count=seed_bar_count)
 
-        num_parts = (len(a1.seed_context.programs)
-                     if a1.seed_context and a1.seed_context.programs else 2)
+        programs = a1.seed_context.programs if a1.seed_context else []
+        num_parts = 2 if programs == [0] else max(2, len(programs or []))
         fb = c_review_to_feedback(inspections, comparison, num_parts=num_parts)
 
         if abc_logger:
@@ -2008,20 +2205,25 @@ def _apply_section_c_feedback(
                 fb.temperature_delta, fb.complexity_delta,
                 fb.fatal)
 
-        # 应用反馈到 gen_params（修改会被下一段继承）
-        result = apply_c_feedback_to_bans(fb, None, gen_params)
+        # 应用反馈到下一段的持续硬约束和 gen_params。
+        next_idx = min(section_idx + 1, len(a1.sections) - 1)
+        next_tonic = key_name_to_tonic_midi(a1.sections[next_idx].key)
+        result = apply_c_feedback_to_bans(
+            fb, hard_bans, gen_params,
+            tokenizer=tokenizer, tonic_midi=next_tonic)
         if abc_logger and result.get('actions'):
             abc_logger.b2_parameter_adjustment(
                 {'actions': result['actions']})
 
     except Exception:
-        pass  # 段间反馈失败不阻塞生成
+        logger.debug('section C feedback failed', exc_info=True)
     finally:
         if tmp_xml and os.path.exists(tmp_xml):
             try:
                 os.unlink(tmp_xml)
             except OSError:
                 pass
+    return result
 
 
 def _prev_section_tail(all_tokens, tokenizer, last_n_bars=1) -> list[int]:

@@ -2,7 +2,7 @@
 
 > 已实现功能按版本号记录。Y 增量为大版本（架构/能力升级），Z 增量为小版本（优化/修复）。
 >
-> **当前状态 (2026-12-13)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X` 为活动开发分支。v0.4.0-fix1 已修复推理输出契约、KV cache 因果性、Tonic 渲染、生成侧信道、ABC bar 统计与闭环、框架元数据及 checkpoint 安全加载；v0.4.0-fix2 工作区完成 voice-bias attention 语义恢复与 Roadmap/AGENTS/包版本同步。v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
+> **当前状态 (2026-12-14)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X` 为活动开发分支。v0.4.0-fix1 已修复推理输出契约、KV cache 因果性、Tonic 渲染、生成侧信道、ABC bar 统计与闭环、框架元数据及 checkpoint 安全加载；v0.4.0-fix2 (`3adcf5ae`) 已提交 voice-bias attention 语义恢复与文档同步；当前工作区完成第二轮全链路审查修复（KV 滚动、DurSat 声部归属、Stage3 重试隔离、内容语法、C 反馈与 MusicXML 审查）。v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
 >
 > 当前已知问题见 [`known_issues_v0.4.0.md`](known_issues_v0.4.0.md)。
 
@@ -923,7 +923,7 @@ SSF + Voice + Fig   Voice Splitting ──→ Framework-C.S. ──→ 标注管
 | 11 | **MusicXML**: 快速路径补齐 forward/backup；双谱表 clef 保底 | ✅ |
 | 12 | **Checkpoint**: 默认 weights_only 安全加载与旧 ModelConfig 白名单 | ✅ |
 
-### v0.4.0-fix2 — Voice bias 语义与文档同步（当前工作区）
+### v0.4.0-fix2 — Voice bias 语义与文档同步（提交 3adcf5ae）
 
 | # | 内容 | 状态 |
 |---|------|------|
@@ -933,6 +933,19 @@ SSF + Voice + Fig   Voice Splitting ──→ Framework-C.S. ──→ 标注管
 | 4 | **AGENTS 同步**: v0.4.X、vocab=574、Stage3 维护状态、运行时缺口 | ✅ |
 | 5 | **包版本**: `pyproject.toml` → 0.4.0 | ✅ |
 | 6 | **已知问题**: 新增 v0.4.0 known-issues 文档 | ✅ |
+
+### v0.4.0-fix3 — 第二轮全链路一致性修复（当前工作区）
+
+| # | 内容 | 状态 |
+|---|------|------|
+| 1 | **KV cache**: 多 token chunk 因果掩码、滚动窗口绝对 RoPE 位置、2D padding mask 对齐 | ✅ |
+| 2 | **DurSat/Voice**: Position→后随 Voice 查找，Position/Voice 双位置注入，packed sequence 边界重置 | ✅ |
+| 3 | **Stage3**: 每次重试重建 A2/A3，结构修复后重建 harmony/phrases，C fatal 进入重试/中止处理 | ✅ |
+| 4 | **内容槽语法**: start/note_pending/velocity_seen/rest_pending 状态机，屏蔽 BOS/PAD/MASK/EOS 与孤立事件 token | ✅ |
+| 5 | **ABC 审查**: 钢琴双谱表 Token↔XML 映射、跨声部平行五/八度、真实终止式检测 | ✅ |
+| 6 | **C→B 禁令**: 绝对 MIDI 转主音相对 Note_ON，持久 pitch/interval/octave bans | ✅ |
+| 7 | **框架兼容**: 多 Program Voice→Program 映射、Motif 首音、Fig per-bar reset、旧 checkpoint behavior_version | ✅ |
+| 8 | **回归覆盖**: 228 passed / 45 skipped（CUDA/FP8 项本地跳过） | ✅ |
 
 ## 第五阶段：训练 (v0.3.5+)
 
@@ -947,7 +960,7 @@ SSF + Voice + Fig   Voice Splitting ──→ Framework-C.S. ──→ 标注管
 
 优化方案见: `docs/optimization_mathematics_v0.3.x.md`
 
-### 当前状态 (2026-12-13)
+### 当前状态 (2026-12-14)
 
 - **稳定代码基线**: `v0.3.4` / `6cfa7c2a`
 - **活动分支**: `v0.4.X`

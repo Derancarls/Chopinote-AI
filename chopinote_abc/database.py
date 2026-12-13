@@ -298,12 +298,19 @@ class A1DB:
     def insert_cadence(self, bar: int, cadence_type: str):
         """C 补终止式标记。"""
         self.cadence_markers[bar] = cadence_type
+        seed_bars = self.seed_context.bar_count if self.seed_context else 0
+        local_bar = bar - seed_bars if seed_bars and bar >= seed_bars else bar
+        section = self.get_section(local_bar)
+        if section is not None:
+            section.cadence = cadence_type
 
     def apply_fix(self, fix: StructuralFix):
         """C 复盘后写回（统一入口）。"""
         if fix.type == 'extend_section' and fix.section is not None:
-            delta = (fix.target_bars or 0) - self.sections[fix.section].bars
-            self.adjust_section_bars(fix.section, delta)
+            target = int(fix.target_bars or self.sections[fix.section].bars)
+            delta = max(0, target - self.sections[fix.section].bars)
+            if delta:
+                self.adjust_section_bars(fix.section, delta)
         elif fix.type == 'add_cadence' and fix.bar is not None:
             self.insert_cadence(fix.bar, fix.cadence or 'PAC')
         elif fix.type == 'tighten_recap' and fix.section is not None:
@@ -362,9 +369,16 @@ class A1DB:
 
                 # ── Program（内容槽不采样乐器）──
                 programs = sec.programs or [0]
-                for prog in programs:
-                    tokens.append(tokenizer.encode_token(
-                        f'{tokenizer.PROGRAM} {int(prog)}>'))
+                programs = [int(p) for p in programs]
+                voice_program = {
+                    voice: programs[min(idx, len(programs) - 1)]
+                    for idx, voice in enumerate(voice_plan)
+                }
+                current_program = (
+                    voice_program[voice_plan[0]] if voice_plan else programs[0]
+                )
+                tokens.append(tokenizer.encode_token(
+                    f'{tokenizer.PROGRAM} {current_program}>'))
 
                 # ── Clefs (每 bar 活跃声部对应谱号) ──
                 for v in voice_plan:
@@ -386,17 +400,20 @@ class A1DB:
                                 tokens.append(figv_tid)
 
                 # ── Cadence (终止区注入) ──
-                cadence_bars = 2 if sec.cadence in ('PAC', 'IAC', 'PC') else 1
+                effective_cadence = self.cadence_markers.get(
+                    global_bar, sec.cadence)
+                cadence_bars = (
+                    2 if effective_cadence in ('PAC', 'IAC', 'PC') else 1)
                 in_cadence_zone = (
                     bar_offset >= sec.bars - cadence_bars
-                    and sec.cadence != 'none'
+                    and effective_cadence != 'none'
                 )
-                if in_cadence_zone and sec.cadence:
+                if in_cadence_zone and effective_cadence:
                     cad_tid = tokenizer.encode_token(
-                        f'{tokenizer.CADENCE} {sec.cadence}>')
+                        f'{tokenizer.CADENCE} {effective_cadence}>')
                     tokens.append(cad_tid)
                     if bar_offset == sec.bars - 1:
-                        self.cadence_markers[global_bar] = sec.cadence
+                        self.cadence_markers[global_bar] = effective_cadence
 
                 # ── Position → 内容槽 ──
                 num, den = (int(v) for v in timesig.split('/', 1))
@@ -411,6 +428,11 @@ class A1DB:
 
                     # ── Voice tokens (每个活跃声部) ──
                     for v in voice_plan:
+                        program = voice_program[v]
+                        if program != current_program:
+                            tokens.append(tokenizer.encode_token(
+                                f'{tokenizer.PROGRAM} {program}>'))
+                            current_program = program
                         voice_tid = tokenizer.encode_token(
                             f'{tokenizer.VOICE} {v}>')
                         tokens.append(voice_tid)
@@ -712,7 +734,7 @@ class A3DB:
             if ts.startswith(_PREFIX_NOTE):
                 note_count += 1
                 try:
-                    pitch = int(ts.split(' ')[1])
+                    pitch = int(ts.split(' ')[1].rstrip('>'))
                 except (IndexError, ValueError):
                     pitch = 0
                 note_pitches.append(pitch)
@@ -721,7 +743,7 @@ class A3DB:
                 rest_count += 1
             elif ts.startswith(_PREFIX_VEL):
                 try:
-                    velocity_sum += int(ts.split(' ')[1])
+                    velocity_sum += int(ts.split(' ')[1].rstrip('>'))
                     velocity_count += 1
                 except (IndexError, ValueError):
                     pass
@@ -746,22 +768,31 @@ class A3DB:
         grid_size = tokenizer.grid_size
         cum_dur = [0, 0, 0, 0]
         current_voice = 0
+        current_position = 0
         overflows = 0
         for tid in tokens:
             ts = tokenizer.decode_token(tid)
             if ts == _BAR_STR:
                 cum_dur = [0, 0, 0, 0]
+                current_position = 0
             elif ts.startswith(_VOICE_PREFIX):
                 try:
                     current_voice = int(ts.split(' ')[1].rstrip('>'))
                 except (IndexError, ValueError):
                     pass
+            elif ts.startswith('<Position'):
+                try:
+                    current_position = int(
+                        ts.split(' ')[1].rstrip('>'))
+                except (IndexError, ValueError):
+                    current_position = 0
             elif ts.startswith(_DUR_PREFIX):
                 try:
                     dur_val = int(ts.split(' ')[1].rstrip('>'))
                 except (IndexError, ValueError):
                     dur_val = 0
-                cum_dur[current_voice] += dur_val
+                cum_dur[current_voice] = max(
+                    cum_dur[current_voice], current_position) + dur_val
                 if cum_dur[current_voice] > grid_size + 2:
                     overflows += 1
         stats.total_duration = float(max(cum_dur))
@@ -1078,8 +1109,13 @@ def compute_diversity_bonus(current_tokens: list[int],
             ts = tokenizer.decode_token(t)
             if not ts:
                 continue
-            # 取 token type 前两个字符做 bin
-            bin_idx = min(19, abs(hash(ts.split(' ')[0])) % 20)
+            # 使用稳定 hash；Python 内置 hash 会随进程随机化，导致
+            # diversity reward 无法复现。
+            type_name = ts.split(' ')[0]
+            stable_hash = 0
+            for ch in type_name:
+                stable_hash = (stable_hash * 131 + ord(ch)) & 0xFFFFFFFF
+            bin_idx = min(19, stable_hash % 20)
             counts[bin_idx] += 1
         total = sum(counts) or 1
         return [c / total for c in counts]

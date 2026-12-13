@@ -472,7 +472,9 @@ class FastMIDIToREMI:
                                        [b[0] for b in beats_in_m]))
 
             cur_prog = -1
-            cur_sub = 0
+            # Force explicit Voice declaration on the first note/rest event
+            # of each measure; default Voice 0 must not be implicit.
+            cur_sub = -1
 
             for pos in all_positions:
                 events.append((self.POSITION, pos))
@@ -485,6 +487,12 @@ class FastMIDIToREMI:
 
                 # Rest token: beat position with no notes from any channel
                 if not pos_notes.get(pos):
+                    if cur_prog != 0:
+                        events.append((self.PROGRAM, '0'))
+                        cur_prog = 0
+                    if cur_sub != 0:
+                        events.append((self.VOICE, '0'))
+                        cur_sub = 0
                     events.append((self.REST, None))
                     events.append((self.DURATION, 1))
 

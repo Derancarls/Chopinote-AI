@@ -104,6 +104,28 @@ class CausalSelfAttention(nn.Module):
         r_odd = x_even * s + x_odd * c
         return torch.stack([r_even, r_odd], dim=-1).flatten(-2)
 
+    def _manual_attention(self, q: torch.Tensor, k: torch.Tensor,
+                          v: torch.Tensor,
+                          attn_mask: Optional[torch.Tensor],
+                          use_causal: bool) -> torch.Tensor:
+        scale = self.head_dim ** -0.5
+        attn = (q @ k.transpose(-2, -1)) * scale
+        if self.attn_logit_cap > 0:
+            attn = self.attn_logit_cap * torch.tanh(
+                attn / self.attn_logit_cap)
+        if attn_mask is not None:
+            attn = attn + attn_mask
+        if use_causal:
+            T, T_kv = q.size(2), k.size(2)
+            causal = torch.triu(
+                torch.full((T, T_kv), _NEG_INF,
+                           device=q.device, dtype=q.dtype),
+                diagonal=T_kv - T + 1,
+            )
+            attn = attn + causal[None, None, :, :]
+        attn = F.softmax(attn, dim=-1, dtype=torch.float32).to(q.dtype)
+        return attn @ v
+
     def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None,
                 kv_cache: Optional[list] = None,
                 sec_bias: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -122,114 +144,109 @@ class CausalSelfAttention(nn.Module):
 
         had_cached_kv = kv_cache is not None and kv_cache[0] is not None
         if had_cached_kv:
-            cache_len = kv_cache[0].size(2)
+            stored_len = kv_cache[0].size(2)
+            position_base = (
+                kv_cache[2]
+                if len(kv_cache) >= 3 and isinstance(kv_cache[2], int)
+                else stored_len
+            )
         else:
-            cache_len = 0
+            stored_len = 0
+            position_base = 0
 
-        self._ensure_rope_cache(x.device, q.dtype, min_len=cache_len + T)
+        self._ensure_rope_cache(
+            x.device, q.dtype, min_len=position_base + T)
 
         if had_cached_kv:
-            k_new = self._apply_rope(k, self._rope_cos[cache_len:cache_len + T],
-                                      self._rope_sin[cache_len:cache_len + T])
+            k_new = self._apply_rope(
+                k,
+                self._rope_cos[position_base:position_base + T],
+                self._rope_sin[position_base:position_base + T],
+            )
             k = torch.cat([kv_cache[0], k_new], dim=2)
             v = torch.cat([kv_cache[1], v], dim=2)
+            if k.size(2) > self.max_len:
+                k = k[:, :, -self.max_len:, :]
+                v = v[:, :, -self.max_len:, :]
         else:
-            cache_len = 0
             k = self._apply_rope(k, self._rope_cos[:T], self._rope_sin[:T])
 
         T_kv = k.size(2)
 
-        q = self._apply_rope(q, self._rope_cos[cache_len:cache_len + T],
-                             self._rope_sin[cache_len:cache_len + T])
+        q = self._apply_rope(
+            q,
+            self._rope_cos[position_base:position_base + T],
+            self._rope_sin[position_base:position_base + T],
+        )
 
         if kv_cache is not None:
-            kv_cache[0] = k
-            kv_cache[1] = v
+            kv_cache[:] = [k, v, position_base + T]
 
-        # Initial prefill is causal; subsequent KV-cache decode steps attend to
-        # the full prefix and only produce logits for the new token(s).
-        use_causal = not had_cached_kv
+        # Every multi-token chunk needs causal masking, including chunks fed
+        # after a KV-cache prefill. A cached single-token decode has no future
+        # token inside the query chunk, so no causal mask is needed there.
+        use_causal = T > 1
         # v0.3.4: 检测 packed 4D mask → 禁自动 causal
         is_packed = mask is not None and mask.dim() >= 3
         if is_packed:
             use_causal = False
 
-        # ── 段落偏置（段落感知注意力）───────────────────────────
+        attn_mask = None
         if sec_bias is not None:
-            # 编码为 4D attn_mask → SDPA flash/mem-efficient 分块计算
-            # sec_bias (B,1,T,T_kv) 广播到所有头，不展开即无 (B,nH,T,T) 完整矩阵
-            attn_mask = sec_bias.to(dtype=q.dtype)
-            if use_causal:
-                causal = torch.triu(
-                    torch.full((T, T_kv), _NEG_INF, device=x.device, dtype=q.dtype),
-                    diagonal=T_kv - T + 1)
-                attn_mask = attn_mask + causal[None, None, :, :]
-            # v0.3.4: 4D packed mask → 直接加到 attn_mask
-            if is_packed:
-                attn_mask = attn_mask + mask.to(dtype=q.dtype)
-            elif mask is not None:
-                m = mask[0] if mask.dim() == 2 else mask
-                pad = torch.where(m.bool(), 0.0, _NEG_INF).to(dtype=q.dtype)
-                if pad.size(-1) < T_kv:
-                    pad = F.pad(pad, (0, T_kv - pad.size(-1)), value=_NEG_INF)
-                attn_mask = attn_mask + pad.view(1, 1, 1, -1)
-            sdpa_backends_4d = _SDPA_BACKENDS_INFER if not self.training else _SDPA_BACKENDS_4D
+            bias = sec_bias.to(dtype=q.dtype)
+            if bias.size(-1) > T_kv:
+                bias = bias[..., -T_kv:]
+            attn_mask = bias
+
+        if is_packed:
+            packed_mask = mask.to(dtype=q.dtype)
+            if packed_mask.size(-1) > T_kv:
+                packed_mask = packed_mask[..., -T_kv:]
+            attn_mask = (
+                packed_mask if attn_mask is None
+                else attn_mask + packed_mask
+            )
+        elif mask is not None:
+            m = mask[0] if mask.dim() == 2 else mask
+            pad = torch.where(m.bool(), 0.0, _NEG_INF).to(dtype=q.dtype)
+            if pad.size(-1) < T_kv:
+                pad = F.pad(pad, (T_kv - pad.size(-1), 0), value=0.0)
+            elif pad.size(-1) > T_kv:
+                pad = pad[..., -T_kv:]
+            pad_4d = pad.view(1, 1, 1, -1)
+            attn_mask = pad_4d if attn_mask is None else attn_mask + pad_4d
+
+        explicit_causal = use_causal
+        if use_causal:
+            causal = torch.triu(
+                torch.full((T, T_kv), _NEG_INF,
+                           device=x.device, dtype=q.dtype),
+                diagonal=T_kv - T + 1,
+            )[None, None, :, :]
+            attn_mask = causal if attn_mask is None else attn_mask + causal
+            explicit_causal = False
+
+        if self.attn_logit_cap > 0:
+            y = self._manual_attention(q, k, v, attn_mask, False)
+        else:
+            sdpa_backends = (
+                _SDPA_BACKENDS_4D if attn_mask is not None
+                else (_SDPA_BACKENDS_INFER if not self.training else _SDPA_BACKENDS)
+            )
             try:
                 if q.device.type == 'cuda':
-                    attention_ctx = sdpa_kernel(sdpa_backends_4d)
+                    attention_ctx = sdpa_kernel(sdpa_backends)
                 else:
                     attention_ctx = contextlib.nullcontext()
                 with attention_ctx:
                     y = F.scaled_dot_product_attention(
                         q, k, v, attn_mask=attn_mask,
                         dropout_p=self.dropout.p if self.training else 0.0,
-                        is_causal=False)
-            except RuntimeError:
-                scale = self.head_dim ** -0.5
-                attn = (q @ k.transpose(-2, -1)) * scale
-                if self.attn_logit_cap > 0:
-                    attn = self.attn_logit_cap * torch.tanh(attn / self.attn_logit_cap)
-                attn = attn + attn_mask
-                attn = F.softmax(attn, dim=-1, dtype=torch.float32).to(q.dtype)
-                y = attn @ v
-        else:
-            # ── v0.3.4: 4D packed mask → 直接用作 attn_mask ──
-            if is_packed:
-                attn_mask = mask.to(dtype=q.dtype)
-            elif mask is not None and use_causal:
-                # 标准 SDPA 快速路径
-                m = mask[0] if mask.dim() == 2 else mask
-                pad = torch.where(m.bool(), 0.0, _NEG_INF).to(dtype=q.dtype)
-                if pad.size(-1) < T_kv:
-                    pad = F.pad(pad, (0, T_kv - pad.size(-1)), value=_NEG_INF)
-                attn_mask = pad.view(1, 1, 1, -1)
-            else:
-                attn_mask = None
-
-            sdpa_backends = _SDPA_BACKENDS_INFER if not self.training else _SDPA_BACKENDS
-            try:
-                with sdpa_kernel(sdpa_backends):
-                    y = F.scaled_dot_product_attention(
-                        q, k, v, attn_mask=attn_mask,
-                        dropout_p=self.dropout.p if self.training else 0.0,
-                        is_causal=use_causal,
+                        is_causal=explicit_causal,
                     )
             except RuntimeError:
-                # Fallback: 手动 attention（Blackwell 某些长度下 SDPA 无可用内核）
-                scale = self.head_dim ** -0.5
-                attn = (q @ k.transpose(-2, -1)) * scale
-                # ── Attention logit soft-capping（Gemma 风格）─
-                if self.attn_logit_cap > 0:
-                    attn = self.attn_logit_cap * torch.tanh(attn / self.attn_logit_cap)
-                if attn_mask is not None:
-                    attn = attn + attn_mask
-                if use_causal:
-                    causal = torch.triu(
-                        torch.full((T, T_kv), _NEG_INF, device=x.device, dtype=q.dtype),
-                        diagonal=T_kv - T + 1)
-                    attn = attn + causal[None, None, :, :]
-                attn = F.softmax(attn, dim=-1, dtype=torch.float32).to(q.dtype)
-                y = attn @ v  # attn: (B,H,T,S) @ v: (B,H,S,D) → (B,H,T,D)
+                y = self._manual_attention(
+                    q, k, v, attn_mask, explicit_causal)
 
         y = y.transpose(1, 2).contiguous().view(B, T, C)
         return self.out_proj(y)
@@ -276,16 +293,20 @@ class TransformerBlock(nn.Module):
         # ── 训练路径: 从 raw 数据重建 bias ──────────────
         if isinstance(sec_bias, tuple):
             m = self._model_ref()
-            if len(sec_bias) == 6:
+            if len(sec_bias) == 7:
+                (sec_ids, sec_types, bar_pos, voice_ids,
+                 position_ids, measure_ids, qslice) = sec_bias
+            elif len(sec_bias) == 6:
                 (sec_ids, sec_types, bar_pos, voice_ids,
                  position_ids, qslice) = sec_bias
+                measure_ids = None
             else:
                 sec_ids, sec_types, bar_pos, qslice = sec_bias
-                voice_ids = position_ids = None
+                voice_ids = position_ids = measure_ids = None
             sec_bias = m._compute_sec_bias(
                 sec_ids, sec_types, bar_pos, qslice)
             voice_bias = m._compute_voice_bias(
-                voice_ids, position_ids, qslice)
+                voice_ids, position_ids, measure_ids, qslice)
             if sec_bias is None:
                 sec_bias = voice_bias
             elif voice_bias is not None:
@@ -474,22 +495,31 @@ class MusicTransformer(nn.Module):
             return None
         if section_ids is None:
             return None
+        if not section_ids.ne(NO_SECTION_ID).any():
+            return None
 
         B, T_full = section_ids.shape
         device = section_ids.device
         dtype = torch.bfloat16
+        q_len = (
+            min(query_slice, T_full)
+            if query_slice > 0 else T_full
+        )
+        query_sid = section_ids[:, -q_len:]
+        query_st = section_types[:, -q_len:]
+        query_bar = bar_positions[:, -q_len:]
 
-        # 对齐维度: (B, T, 1) vs (B, 1, T) → (B, T, T)
-        sid = section_ids.unsqueeze(-1)    # (B, T_full, 1)
-        st = section_types.unsqueeze(-1)   # (B, T_full, 1)
-        bar = bar_positions.unsqueeze(-1)  # (B, T_full, 1)
-
-        same_inst = (sid == sid.transpose(-2, -1)).to(dtype)      # (B, T_full, T_full)
-        same_type = (st == st.transpose(-2, -1)).to(dtype)        # (B, T_full, T_full)
-        bar_dist = (bar - bar.transpose(-2, -1)).abs().to(dtype)  # (B, T_full, T_full)
-
-        # 边界区域: 检测 section_id 变化的 bar 前后 4 小节
-        boundary_mask = self._compute_boundary_mask(section_ids, bar_positions)  # (B, T_full, T_full)
+        same_inst = (
+            query_sid.unsqueeze(-1) == section_ids.unsqueeze(1)
+        ).to(dtype)
+        same_type = (
+            query_st.unsqueeze(-1) == section_types.unsqueeze(1)
+        ).to(dtype)
+        bar_dist = (
+            query_bar.unsqueeze(-1) - bar_positions.unsqueeze(1)
+        ).abs().to(dtype)
+        boundary_mask = self._compute_boundary_mask_pairs(
+            query_sid, section_ids, query_bar, bar_positions)
 
         # clamp 标量偏置参数，防止训练过程中梯度爆炸
         _a = self.sec_bias_alpha.clamp(0.0, self.config.sec_bias_param_max)
@@ -497,24 +527,23 @@ class MusicTransformer(nn.Module):
         _g = self.sec_bias_gamma.clamp(0.0, self.config.sec_bias_param_max)
         _d = self.sec_bias_delta.clamp(0.0, self.config.sec_bias_param_max)
 
-        sec_bias = torch.zeros(B, 1, T_full, T_full, device=device, dtype=dtype)
-        sec_bias += _a * same_inst.unsqueeze(1)
-        sec_bias += _b * (~same_inst.bool() & same_type.bool()).to(dtype).unsqueeze(1)
-        sec_bias -= _g * (~same_type.bool()).to(dtype).unsqueeze(1)
-        sec_bias += _d * boundary_mask.unsqueeze(1)
+        same_inst_bool = same_inst.bool()
+        same_type_bool = same_type.bool()
+        cross_instance_same_type = (~same_inst_bool) & same_type_bool
+        cross_type = ~same_type_bool
+        decay = torch.exp(-bar_dist / self.sec_bias_decay_len)
 
-        # 距离衰减（适用于同类型跨实例和边界区域）
-        decay = torch.exp(-bar_dist.unsqueeze(1) / self.sec_bias_decay_len)
-        sec_bias = sec_bias * decay
-
-        # KV cache 模式: 只返回最后 query_slice 个 query 行
-        if query_slice > 0 and query_slice < T_full:
-            sec_bias = sec_bias[:, :, -query_slice:, :]  # (B, 1, query_slice, T_full)
-
-        return sec_bias
+        sec_bias = _a * same_inst
+        sec_bias -= _g * cross_type.to(dtype)
+        sec_bias += decay * (
+            _b * cross_instance_same_type.to(dtype)
+            + _d * boundary_mask.to(dtype)
+        )
+        return sec_bias.unsqueeze(1)
 
     def _compute_voice_bias(self, voice_ids: Optional[torch.Tensor],
                             position_ids: Optional[torch.Tensor],
+                            measure_ids: Optional[torch.Tensor] = None,
                             query_slice: int = 0) -> Optional[torch.Tensor]:
         """Same-voice history and same-position cross-voice attention bias."""
         if not self.config.use_voice_bias:
@@ -527,17 +556,32 @@ class MusicTransformer(nn.Module):
             position_ids = position_ids.unsqueeze(0)
 
         B, T_full = voice_ids.shape
-        voiced = voice_ids > 0
-        same_voice = (
-            (voice_ids.unsqueeze(-1) == voice_ids.unsqueeze(-2))
-            & voiced.unsqueeze(-1)
-            & voiced.unsqueeze(-2)
+        q_len = (
+            min(query_slice, T_full)
+            if query_slice > 0 else T_full
         )
+        query_voices = voice_ids[:, -q_len:]
+        query_positions = position_ids[:, -q_len:]
+        voiced_query = query_voices > 0
+        voiced_key = voice_ids > 0
+        same_voice = (
+            (query_voices.unsqueeze(-1) == voice_ids.unsqueeze(1))
+            & voiced_query.unsqueeze(-1)
+            & voiced_key.unsqueeze(1)
+        )
+        same_measure = torch.ones(
+            B, q_len, T_full, dtype=torch.bool, device=voice_ids.device)
+        if measure_ids is not None:
+            same_measure = (
+                measure_ids[:, -q_len:].unsqueeze(-1)
+                == measure_ids.unsqueeze(1)
+            )
         same_pos_cross_voice = (
-            (position_ids.unsqueeze(-1) == position_ids.unsqueeze(-2))
-            & voiced.unsqueeze(-1)
-            & voiced.unsqueeze(-2)
-            & (voice_ids.unsqueeze(-1) != voice_ids.unsqueeze(-2))
+            (query_positions.unsqueeze(-1) == position_ids.unsqueeze(1))
+            & same_measure
+            & voiced_query.unsqueeze(-1)
+            & voiced_key.unsqueeze(1)
+            & (query_voices.unsqueeze(-1) != voice_ids.unsqueeze(1))
         )
         same_voice_f = same_voice.to(torch.bfloat16)
         same_pos_f = same_pos_cross_voice.to(torch.bfloat16)
@@ -550,36 +594,30 @@ class MusicTransformer(nn.Module):
             same_weight * same_voice_f
             + samepos_weight * same_pos_f
         ).unsqueeze(1)
-
-        if query_slice > 0 and query_slice < T_full:
-            bias = bias[:, :, -query_slice:, :]
         return bias
 
     def _compute_boundary_mask(self, section_ids: torch.Tensor,
                                 bar_positions: torch.Tensor) -> torch.Tensor:
         """计算边界桥接区域 mask：(B, T, T)，边界前后 4 小节的 token 间为 1。"""
-        B, T = section_ids.shape
-        device = section_ids.device
+        return self._compute_boundary_mask_pairs(
+            section_ids, section_ids, bar_positions, bar_positions)
 
-        # 检测 bar 层级上的边界（section_id 改变的位置）
-        sid_prev = torch.cat([section_ids[:, :1], section_ids[:, :-1]], dim=1)
-        boundaries = (section_ids != sid_prev).float()  # (B, T)
-
-        # 计算每个 token 到最近边界的 bar 距离
-        bar = bar_positions.float()
-        boundary_bar_pos = bar * boundaries  # 边界位置的 bar number
-        # 计算每对 (i, j) 到边界的距离，简化版：检查是否存在边界在 i 和 j 之间
-        # 更简单的实现：i 和 j 属于不同 section 且相邻 → 边界区域
-        sid = section_ids  # (B, T)
-        # j 属于前一段（i 的左边第一个不同 section）
-        left_boundary = (sid[:, None, :] != sid[:, :, None]).float()  # (B, T, T)
-
-        # bar 距离 < 4 且属于不同 section → 边界区域
-        bar_diff = (bar[:, None, :] - bar[:, :, None]).abs()
-        near_boundary = (bar_diff <= 4.0).float()
-        boundary_mask = left_boundary * near_boundary
-
-        return boundary_mask  # (B, T, T)
+    def _compute_boundary_mask_pairs(
+        self,
+        query_section_ids: torch.Tensor,
+        key_section_ids: torch.Tensor,
+        query_bar_positions: torch.Tensor,
+        key_bar_positions: torch.Tensor,
+    ) -> torch.Tensor:
+        different_section = (
+            query_section_ids.unsqueeze(-1)
+            != key_section_ids.unsqueeze(1)
+        )
+        bar_diff = (
+            query_bar_positions.float().unsqueeze(-1)
+            - key_bar_positions.float().unsqueeze(1)
+        ).abs()
+        return (different_section & (bar_diff <= 4.0)).float()
 
     # ── v0.3.2: VoiceFig / Cadence ID builders ──────────────
     # _build_voice_ids (dead copy) removed in v0.3.2 audit — live version below
@@ -596,6 +634,10 @@ class MusicTransformer(nn.Module):
             vf = [0, 0, 0, 0]  # current fig type per voice
             for t in range(T):
                 tid = input_ids[b, t].item()
+                if tid == self.config.bar_token_id:
+                    # Figuration is a per-bar annotation; an omitted FigV
+                    # token means "none" for the new bar.
+                    vf = [0, 0, 0, 0]
                 # Check for per-voice fig tokens
                 for vi in range(4):
                     for fi, ftid in enumerate(self.figv_tids_by_voice[vi]):
@@ -620,6 +662,8 @@ class MusicTransformer(nn.Module):
         # 用临时的 tokenizer 实例来获取 token ID
         from chopinote_dataset.tokenizer import REMITokenizer
         tk = REMITokenizer()
+        self.bos_token_id = tk.bos_token_id
+        self.pad_token_id = tk.pad_token_id
         if (self.config.use_voice_identity or self.config.use_voice_bias
                 or self.config.use_dur_sat or self.config.use_figuration):
             self.voice_tids: list[int] = [-1] * 4
@@ -642,27 +686,39 @@ class MusicTransformer(nn.Module):
             for cname in range(len(tk.CADENCE_NAMES)):
                 self.cadence_tids.append(tk.encode_token(f'<Cad {tk.CADENCE_NAMES[cname]}>'))
         # DurSat: Position token ID 集合 + Duration token ID→value 映射
-        if self.config.use_dur_sat:
+        if self.config.use_dur_sat or self.config.use_voice_bias:
             self.position_tids: set[int] = set()
             self.position_tid_to_value: dict[int, int] = {}
             for i in range(tk.grid_size):
                 pos_tid = tk.encode_token(f'<Position {i}>')
                 self.position_tids.add(pos_tid)
                 self.position_tid_to_value[pos_tid] = i
+        if self.config.use_dur_sat:
             self.dur_tid_to_value: dict[int, int] = {}
             for d in range(1, tk.grid_size + 1):
                 self.dur_tid_to_value[tk.encode_token(f'<Duration {d}>')] = d
 
     # ── v0.3.0: Voice / Fig / Cadence per-token ID builders ──
 
-    def _build_voice_ids(self, input_ids):
+    def _build_voice_ids(self, input_ids,
+                         seq_ids: Optional[torch.Tensor] = None):
         """扫描 token 序列, 返回每个位置的 voice_id (0=structural, 1-4=Voice 0-3)。"""
         B, T = input_ids.shape
         voice_ids = torch.zeros(B, T, dtype=torch.long, device=input_ids.device)
         for b in range(B):
             current = 0
+            prev_seq = None
             for t in range(T):
                 tid = input_ids[b, t].item()
+                seq_id = seq_ids[b, t].item() if seq_ids is not None else None
+                if seq_ids is not None and prev_seq is not None and seq_id != prev_seq:
+                    current = 0
+                prev_seq = seq_id
+                if tid in (self.bos_token_id, self.pad_token_id,
+                           self.config.bar_token_id):
+                    current = 0
+                    voice_ids[b, t] = 0
+                    continue
                 for v in range(4):
                     if tid == self.voice_tids[v]:
                         current = v + 1
@@ -670,7 +726,8 @@ class MusicTransformer(nn.Module):
                 voice_ids[b, t] = current
         return voice_ids
 
-    def _build_position_ids(self, input_ids):
+    def _build_position_ids(self, input_ids,
+                            seq_ids: Optional[torch.Tensor] = None):
         """Return the current 0-15 grid position at every token."""
         B, T = input_ids.shape
         position_ids = torch.zeros(
@@ -678,8 +735,18 @@ class MusicTransformer(nn.Module):
         mapping = getattr(self, 'position_tid_to_value', {})
         for b in range(B):
             current = 0
+            prev_seq = None
             for t in range(T):
                 tid = input_ids[b, t].item()
+                seq_id = seq_ids[b, t].item() if seq_ids is not None else None
+                if seq_ids is not None and prev_seq is not None and seq_id != prev_seq:
+                    current = 0
+                prev_seq = seq_id
+                if tid in (self.bos_token_id, self.pad_token_id,
+                           self.config.bar_token_id):
+                    current = 0
+                    position_ids[b, t] = 0
+                    continue
                 current = mapping.get(tid, current)
                 position_ids[b, t] = current
         return position_ids
@@ -707,29 +774,65 @@ class MusicTransformer(nn.Module):
                 cad_ids[b, t] = current
         return cad_ids
 
-    def _build_dur_sat_ids(self, input_ids):
-        """扫描 token 序列, 返回每个位置的 dur_sat bucket (0-16)。
+    def _build_dur_sat_ids(self, input_ids,
+                           seq_ids: Optional[torch.Tensor] = None):
+        """扫描 token 序列, 返回 Position/Voice 位置的 DurSat bucket。
 
-        只在 Position token 位置填实际 bucket 值, 非 Position 填 0。
-        cum_dur 按四个声部独立追踪, Bar token 重置全部声部。
+        Position 位于 Voice 之前，因此 Position 槽必须向前查看本位置
+        第一个 Voice，不能沿用上一位置/上一声部的累计时值。Voice token
+        同时记录该声部自己的 bucket，保证多声部同 Position 不混淆。
         """
         B, T = input_ids.shape
         dur_sat_ids = torch.zeros(B, T, dtype=torch.long, device=input_ids.device)
         for b in range(B):
             cum_dur = [0, 0, 0, 0]
             current_voice = 0
+            prev_seq = None
+            ids = input_ids[b].tolist()
             for t in range(T):
-                tid = input_ids[b, t].item()
-                if tid == self.config.bar_token_id:
+                tid = ids[t]
+                seq_id = seq_ids[b, t].item() if seq_ids is not None else None
+                if (seq_ids is not None and prev_seq is not None
+                        and seq_id != prev_seq):
                     cum_dur = [0, 0, 0, 0]
+                    current_voice = 0
+                prev_seq = seq_id
+
+                if tid in (self.bos_token_id, self.pad_token_id):
+                    cum_dur = [0, 0, 0, 0]
+                    current_voice = 0
+                elif tid == self.config.bar_token_id:
+                    cum_dur = [0, 0, 0, 0]
+                    current_voice = 0
                 elif tid in self.position_tids:
-                    bucket = min(cum_dur[current_voice], 16)
-                    dur_sat_ids[b, t] = bucket
-                # Voice token: 切换当前声部
-                for v in range(4):
-                    if tid == self.voice_tids[v]:
-                        current_voice = v
-                        break
+                    # Look ahead to the first Voice in this Position slot.
+                    position_voice = current_voice
+                    for lookahead in range(t + 1, T):
+                        next_tid = ids[lookahead]
+                        if seq_ids is not None:
+                            next_seq = seq_ids[b, lookahead].item()
+                            if next_seq != seq_id:
+                                break
+                        if (next_tid == self.config.bar_token_id
+                                or next_tid in self.position_tids
+                                or next_tid in (self.bos_token_id,
+                                                self.pad_token_id)):
+                            break
+                        found_voice = False
+                        for v, voice_tid in enumerate(self.voice_tids):
+                            if next_tid == voice_tid:
+                                position_voice = v
+                                found_voice = True
+                                break
+                        if found_voice:
+                            break
+                    dur_sat_ids[b, t] = min(cum_dur[position_voice], 16)
+                else:
+                    for v, voice_tid in enumerate(self.voice_tids):
+                        if tid == voice_tid:
+                            current_voice = v
+                            dur_sat_ids[b, t] = min(cum_dur[v], 16)
+                            break
                 # Duration token: 累计时值
                 dur_val = self.dur_tid_to_value.get(tid, 0)
                 if dur_val > 0:
@@ -775,6 +878,7 @@ class MusicTransformer(nn.Module):
                 func_beat_ids: Optional[torch.Tensor] = None,
                 voice_ids: Optional[torch.Tensor] = None,
                 position_ids: Optional[torch.Tensor] = None,
+                seq_ids: Optional[torch.Tensor] = None,
                 return_aux: bool = False,
                 return_sec_head: bool = False) -> torch.Tensor | tuple:
         B, T = input_ids.shape
@@ -849,13 +953,13 @@ class MusicTransformer(nn.Module):
         use_voice_attn = False
         if self.config.use_voice_identity or self.config.use_voice_bias:
             if voice_ids is None:
-                voice_ids_full = self._build_voice_ids(input_ids)
+                voice_ids_full = self._build_voice_ids(input_ids, seq_ids)
             else:
                 voice_ids_full = voice_ids.unsqueeze(0) if voice_ids.ndim == 1 else voice_ids
             voice_ids_full = voice_ids_full.clamp(0, self.config.n_voice_ids - 1)
 
             if position_ids is None:
-                position_ids_full = self._build_position_ids(input_ids)
+                position_ids_full = self._build_position_ids(input_ids, seq_ids)
             else:
                 position_ids_full = (
                     position_ids.unsqueeze(0)
@@ -880,6 +984,7 @@ class MusicTransformer(nn.Module):
                 voice_bias = self._compute_voice_bias(
                     voice_ids_full,
                     position_ids_full,
+                    measure_ids_full,
                     query_slice=T if in_kv_decode_now else 0,
                 )
                 if sec_bias is None:
@@ -912,7 +1017,10 @@ class MusicTransformer(nn.Module):
         # ── DurSat (Duration Saturation) embedding ────────────────
         if self.config.use_dur_sat:
             if dur_sat_ids is None:
-                dur_sat_ids = self._build_dur_sat_ids(input_ids[:, -T:])
+                dur_sat_ids = self._build_dur_sat_ids(
+                    input_ids[:, -T:],
+                    seq_ids[:, -T:] if seq_ids is not None else None,
+                )
             elif dur_sat_ids.ndim == 1:
                 dur_sat_ids = dur_sat_ids.unsqueeze(0)
             dur_sat_ids = dur_sat_ids[:, -T:]
@@ -940,8 +1048,13 @@ class MusicTransformer(nn.Module):
         # ── bias_data for checkpoint recompute ──────────────────
         in_kv_decode = (kv_caches is not None and len(kv_caches) > 0
                        and kv_caches[0] is not None and kv_caches[0][0] is not None)
-        bias_data = None
-        if use_sec or use_voice_attn:
+        bias_data = sec_bias
+        use_checkpoint_bias = (
+            self.training
+            and not in_kv_decode
+            and any(block.use_checkpointing for block in self.blocks)
+        )
+        if use_checkpoint_bias and (use_sec or use_voice_attn):
             full_len = measure_ids_full.size(1)
             zeros2d = torch.zeros(
                 B, full_len, dtype=torch.long, device=input_ids.device)
@@ -949,24 +1062,15 @@ class MusicTransformer(nn.Module):
             sec_types_bias = section_types_full if use_sec else zeros2d
             voice_ids_bias = voice_ids_full if use_voice_attn else zeros2d
             position_ids_bias = position_ids_full if use_voice_attn else zeros2d
-            if in_kv_decode:
-                bias_data = (
-                    sec_ids_bias,
-                    sec_types_bias,
-                    measure_ids_full,
-                    voice_ids_bias,
-                    position_ids_bias,
-                    T,
-                )
-            else:
-                bias_data = (
-                    sec_ids_bias[:, -T:],
-                    sec_types_bias[:, -T:],
-                    measure_ids_full[:, -T:],
-                    voice_ids_bias[:, -T:],
-                    position_ids_bias[:, -T:],
-                    0,   # query_slice: 取全部 query 行
-                )
+            bias_data = (
+                sec_ids_bias[:, -T:],
+                sec_types_bias[:, -T:],
+                measure_ids_full[:, -T:],
+                voice_ids_bias[:, -T:],
+                position_ids_bias[:, -T:],
+                measure_ids_full[:, -T:],
+                0,   # query_slice: 取全部 query 行
+            )
 
         # ── Transformer blocks ───────────────────────────────────
         for i, block in enumerate(self.blocks):

@@ -48,11 +48,15 @@ def _build_packed_mask(seq_ids: torch.Tensor) -> torch.Tensor:
     return torch.where(allow, 0.0, float('-inf')).unsqueeze(1)  # (B, 1, T, T)
 
 
-def _get_collate_fn(train_config):
+def _get_collate_fn(train_config, max_seq_len: int = 4096):
     """根据配置选择 collate function。"""
     if train_config.use_sequence_packing:
         from functools import partial
-        return partial(collate_fn_packed, max_seq_len=4096, pad_token_id=0)
+        return partial(
+            collate_fn_packed,
+            max_seq_len=max_seq_len,
+            pad_token_id=0,
+        )
     return collate_fn
 
 
@@ -216,9 +220,23 @@ class Trainer:
         checkpoint = load_checkpoint(checkpoint_path, map_location=self.device)
         state_dict = checkpoint['model_state_dict']
         model_state = self.model.state_dict()
+        saved_config = checkpoint.get('config')
+        legacy_config = (
+            isinstance(saved_config, dict)
+            and saved_config.get('behavior_version') is None
+        ) or (
+            saved_config is not None
+            and not isinstance(saved_config, dict)
+            and 'behavior_version' not in vars(saved_config)
+        )
+        if legacy_config:
+            logger.warning(
+                'Legacy checkpoint has no behavior_version; resuming will use '
+                'the new attention/voice-bias semantics for training.')
 
         loaded = 0
         skipped = []
+        missing = sorted(set(model_state) - set(state_dict))
         for k, v in state_dict.items():
             if k in model_state and v.shape == model_state[k].shape:
                 model_state[k] = v
@@ -243,6 +261,10 @@ class Trainer:
         if skipped:
             logger.warning(f'Checkpoint 加载: {loaded} 个参数加载成功, '
                            f'{len(skipped)} 个 shape 不匹配已跳过')
+        if missing:
+            logger.warning(
+                'Checkpoint 缺失 %d 个模型参数，将保留当前初始化；示例: %s',
+                len(missing), ', '.join(missing[:8]))
 
         # 保存优化器/调度器状态，等 _run_training_loop 创建 optimizer 后恢复
         self._resume_opt_state = checkpoint.get('optimizer_state_dict')
@@ -313,7 +335,8 @@ class Trainer:
                 shuffle=True,
                 num_workers=0,          # 0: 禁用 multiprocessing，避免 worker 连接丢失崩溃
                 pin_memory=False,       # False: 避免 worker 异常退出导致 pin_memory 线程崩溃
-                collate_fn=_get_collate_fn(config),
+                collate_fn=_get_collate_fn(
+                    config, self.model_config.max_seq_len),
                 drop_last=True,
             )
 
@@ -464,6 +487,8 @@ class Trainer:
                         model_kwargs['section_ids'] = batch['section_ids'].to(self.device)
                         model_kwargs['section_types'] = batch['section_types'].to(self.device)
                         model_kwargs['return_sec_head'] = True
+                    if seq_ids_tensor is not None:
+                        model_kwargs['seq_ids'] = seq_ids_tensor
                     model_kwargs['return_aux'] = True
                     output = model(input_ids, attention_mask, **model_kwargs)
 
@@ -503,7 +528,8 @@ class Trainer:
                         continue
                     # CE 转为 fp32 防止 bf16 log_softmax 下溢 NaN
                     loss = self._compute_weighted_loss(
-                        logits, labels, input_ids, prefix)
+                        logits, labels, input_ids, prefix,
+                        seq_ids=seq_ids_tensor)
                     # ── Z-loss（压制 logit 漂移）─────────
                     if config.z_loss_weight > 0:
                         loss = loss + config.z_loss_weight * logits.float().pow(2).mean()
@@ -541,16 +567,38 @@ class Trainer:
                     if ssf_pred is not None and model.config.use_ssf_reconstruction:
                         ssf_target = batch['ssf_fields'].to(self.device)
                         valid_mask = (labels != -100).unsqueeze(-1).float()
+                        dim_weights = torch.full(
+                            (model.config.ssf_dim,),
+                            model.config.ssf_local_weight,
+                            dtype=torch.float,
+                            device=self.device,
+                        )
+                        dim_weights[0] = model.config.ssf_tonic_weight
                         if model.config.use_circular_ssf_loss:
-                            diff = (ssf_pred.float() - ssf_target.float()).abs()
-                            cyclic_diff = torch.min(diff, 12.0 - diff)
-                            ssf_loss = (cyclic_diff * valid_mask).square().sum() / max(1, valid_mask.sum())
+                            # Tonal field is circular over 12 chroma slots:
+                            # take the minimum error over all rotations instead
+                            # of applying modulo arithmetic to normalized values.
+                            rotated_targets = torch.stack([
+                                torch.roll(ssf_target.float(), shifts=shift, dims=-1)
+                                for shift in range(model.config.ssf_dim)
+                            ], dim=2)
+                            pred_rot = ssf_pred.float().unsqueeze(2)
+                            weighted_sq = (
+                                (pred_rot - rotated_targets).square()
+                                * dim_weights.view(1, 1, 1, -1)
+                            ).mean(dim=-1)
+                            circular_sq = weighted_sq.min(dim=-1).values
+                            ssf_loss = (
+                                circular_sq * valid_mask.squeeze(-1)
+                            ).sum() / max(1, valid_mask.sum())
                         else:
-                            ssf_loss = nn.functional.mse_loss(
-                                ssf_pred.float() * valid_mask,
-                                ssf_target.float() * valid_mask,
-                                reduction='sum',
-                            ) / max(1, valid_mask.sum())
+                            weighted_sq = (
+                                (ssf_pred.float() - ssf_target.float()).square()
+                                * dim_weights.view(1, 1, -1)
+                            )
+                            ssf_loss = (
+                                weighted_sq * valid_mask
+                            ).sum() / max(1, valid_mask.sum() * model.config.ssf_dim)
                         ssf_loss_val = ssf_loss.item()
                         loss = loss + model.config.ssf_loss_weight * ssf_loss
 
@@ -832,7 +880,8 @@ class Trainer:
         return labels
 
     def _compute_weighted_loss(self, logits: torch.Tensor, labels: torch.Tensor,
-                                input_ids: torch.Tensor, prefix: str) -> torch.Tensor:
+                                input_ids: torch.Tensor, prefix: str,
+                                seq_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
         """带 token 类型加权 + 和弦上限过滤 + 重复惩罚的 CE loss。"""
         cfg = self.train_config
         B, T, V = logits.shape
@@ -849,6 +898,7 @@ class Trainer:
         type_idx_map = self._token_id_to_type.to(labels.device)
         label_types = type_idx_map[labels.view(-1).clamp(0, type_idx_map.size(0) - 1)]
         valid_mask = (labels.view(-1) != -100)
+        type_seq = label_types.view(B, T)
 
         # ── Token type loss weighting ──────────────────────
         pos_type_idx = self._type_names.index('position') if 'position' in self._type_names else -1
@@ -871,7 +921,6 @@ class Trainer:
 
         # ── 重复惩罚：连续 ≥4 同类型 token → loss × penalty ─
         if cfg.repetition_penalty > 1.0:
-            type_seq = label_types.view(B, T)
             for b in range(B):
                 run_len = 1
                 for t in range(1, T):
@@ -892,22 +941,75 @@ class Trainer:
                 voice_tids = self.model.voice_tids  # always populated by _init_token_maps()
                 assert len(voice_tids) == 4 and all(v >= 0 for v in voice_tids), \
                     f"voice_tids invalid: {voice_tids}"
-                ids_flat = input_ids.view(-1)
-                # Vectorized voice tracking via position-weighted cummax
-                voice_appear = torch.zeros(B * T, 4, dtype=torch.long,
-                                           device=input_ids.device)
+                # Track voice independently per packed sequence and never
+                # carry state across batch samples.
+                voice_appear = torch.zeros(
+                    B, T, 4, dtype=torch.long, device=input_ids.device)
                 for v, vtid in enumerate(voice_tids):
                     if vtid >= 0:
-                        voice_appear[:, v] = (ids_flat == vtid).long()
-                pos_idx = torch.arange(B * T, device=input_ids.device).unsqueeze(1)
-                voice_last_pos = torch.cummax(voice_appear * pos_idx, dim=0).values
-                any_voice = voice_last_pos.sum(dim=-1) > 0
-                cur_voice_vec = torch.where(
-                    any_voice, voice_last_pos.argmax(dim=-1),
-                    torch.zeros(B * T, dtype=torch.long, device=input_ids.device))
-                is_outer = (cur_voice_vec == 0) | (cur_voice_vec == 3)  # V0, V3
-                weights[is_outer & valid_mask] *= outer_w
-                weights[~is_outer & valid_mask & any_voice] *= inner_w
+                        voice_appear[:, :, v] = (input_ids == vtid).long()
+                seq_ref = (
+                    seq_ids
+                    if seq_ids is not None
+                    else torch.zeros(B, T, dtype=torch.long, device=input_ids.device)
+                )
+                pos_idx = torch.arange(T, device=input_ids.device).view(1, T, 1)
+                cur_voice_vec = torch.zeros(
+                    B, T, dtype=torch.long, device=input_ids.device)
+                any_voice = torch.zeros(
+                    B, T, dtype=torch.bool, device=input_ids.device)
+                for seq_id in seq_ref.unique().tolist():
+                    if seq_id < 0:
+                        continue
+                    seq_mask = (seq_ref == seq_id)
+                    pos_1d = torch.arange(
+                        T, device=input_ids.device).view(1, T)
+                    seq_start = torch.where(
+                        seq_mask,
+                        pos_1d,
+                        torch.full_like(pos_1d, T),
+                    ).min(dim=1).values
+                    last_pos = torch.cummax(
+                        voice_appear * pos_idx * seq_mask.unsqueeze(-1),
+                        dim=1,
+                    ).values
+                    voice_positions = torch.where(
+                        voice_appear.any(dim=-1),
+                        pos_idx.squeeze(-1),
+                        torch.full_like(seq_ref, -1),
+                    )
+                    last_seen_pos = torch.cummax(
+                        torch.where(seq_mask, voice_positions, -1),
+                        dim=1,
+                    ).values
+                    # A previous packed sequence may have populated the
+                    # cumulative max. It is valid only once the last seen
+                    # Voice position falls inside this sequence.
+                    has_voice = last_seen_pos >= seq_start
+                    selected = torch.where(
+                        has_voice,
+                        last_pos.argmax(dim=-1),
+                        torch.zeros_like(cur_voice_vec),
+                    )
+                    cur_voice_vec = torch.where(seq_mask, selected, cur_voice_vec)
+                    any_voice |= seq_mask & has_voice
+                is_outer = (cur_voice_vec == 0) | (cur_voice_vec == 3)
+                voice_scoped_names = {
+                    'note', 'velocity', 'duration', 'rest', 'artic',
+                    'ornament', 'dynamic', 'hairpin', 'pedal', 'slur',
+                    'grace_note', 'tuplet', 'octave', 'arpeggio',
+                }
+                voice_scoped_type = torch.zeros(
+                    B, T, dtype=torch.bool, device=input_ids.device)
+                for type_name in voice_scoped_names:
+                    if type_name in self._type_names:
+                        voice_scoped_type |= (
+                            type_seq == self._type_names.index(type_name))
+                weights_2d = weights.view(B, T)
+                valid_2d = valid_mask.view(B, T)
+                weighted_voice_mask = valid_2d & any_voice & voice_scoped_type
+                weights_2d[is_outer & weighted_voice_mask] *= outer_w
+                weights_2d[~is_outer & weighted_voice_mask] *= inner_w
 
         # ── 音符密度过滤：同 Position > max 个 note → mask 整 bar ─
         if note_type_idx >= 0 and cfg.max_notes_per_position > 0:
@@ -1273,6 +1375,10 @@ class Trainer:
                 input_ids = batch['input_ids'].to(self.device)
                 labels = batch['labels'].to(self.device)
                 attention_mask = batch['attention_mask'].to(self.device)
+                seq_ids_tensor = None
+                if self.train_config.use_sequence_packing and 'seq_ids' in batch:
+                    seq_ids_tensor = batch['seq_ids'].to(self.device)
+                    attention_mask = _build_packed_mask(seq_ids_tensor)
 
                 # 传递 section / voice / measure_in_section 数据
                 model_kwargs = {}
@@ -1299,6 +1405,8 @@ class Trainer:
                     model_kwargs['section_types'] = batch['section_types'].to(self.device)
                     model_kwargs['return_sec_head'] = True
 
+                if seq_ids_tensor is not None:
+                    model_kwargs['seq_ids'] = seq_ids_tensor
                 model_kwargs['return_aux'] = True
                 with autocast('cuda', dtype=torch.bfloat16):
                     output = self.model(input_ids, attention_mask, **model_kwargs)

@@ -55,12 +55,36 @@ def load_model(checkpoint_path: str, device: torch.device, infer_cfg=None):
     # 重建配置（优先用 checkpoint 中的值）
     saved_config = ckpt.get('config')
     if isinstance(saved_config, dict):
+        legacy_behavior = saved_config.get('behavior_version') is None
         valid_fields = {f.name for f in fields(ModelConfig)}
-        config = ModelConfig(**{
+        config_kwargs = {
             k: v for k, v in saved_config.items() if k in valid_fields
-        })
+        }
+        if legacy_behavior:
+            # v0.3.4 ran with SDPA ignoring attn_logit_cap and with the voice
+            # bias scalars never entering forward. Keep old inference logits
+            # stable; newly trained checkpoints carry behavior_version=1.
+            config_kwargs['attn_logit_cap'] = 0.0
+            config_kwargs['use_voice_bias'] = False
+        config = ModelConfig(**config_kwargs)
+        if legacy_behavior:
+            print('      [!] legacy checkpoint: 保持旧 attention/voice-bias '
+                  '推理语义；新训练 checkpoint 将使用 behavior_version=1')
     elif saved_config is not None:
-        config = saved_config
+        legacy_behavior = 'behavior_version' not in vars(saved_config)
+        if legacy_behavior:
+            config_kwargs = {
+                f.name: getattr(saved_config, f.name)
+                for f in fields(ModelConfig)
+                if hasattr(saved_config, f.name)
+            }
+            config_kwargs['attn_logit_cap'] = 0.0
+            config_kwargs['use_voice_bias'] = False
+            config = ModelConfig(**config_kwargs)
+            print('      [!] legacy checkpoint: 保持旧 attention/voice-bias '
+                  '推理语义；新训练 checkpoint 将使用 behavior_version=1')
+        else:
+            config = saved_config
     else:
         config = ModelConfig()
 
@@ -71,6 +95,7 @@ def load_model(checkpoint_path: str, device: torch.device, infer_cfg=None):
     # 只加载 shape 完全匹配的参数
     loaded = 0
     skipped = []
+    missing = sorted(set(model_state) - set(state_dict))
     for k, v in state_dict.items():
         if k in model_state and v.shape == model_state[k].shape:
             model_state[k] = v
@@ -89,6 +114,13 @@ def load_model(checkpoint_path: str, device: torch.device, infer_cfg=None):
             print(f'         - {s}')
         if len(skipped) > 5:
             print(f'         - ... 还有 {len(skipped) - 5} 个')
+    if missing:
+        print(f'      [!] checkpoint 缺失 {len(missing)} 个模型参数，'
+              '这些参数保留随机初始化:')
+        for key in missing[:5]:
+            print(f'         - {key}')
+        if len(missing) > 5:
+            print(f'         - ... 还有 {len(missing) - 5} 个')
 
     model.to(device)
 

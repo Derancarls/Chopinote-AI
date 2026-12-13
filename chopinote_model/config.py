@@ -13,6 +13,10 @@ NO_SECTION_TYPE_ID: int = 0
 @dataclass
 class ModelConfig:
     """Decoder-only Transformer 超参数（适配 RTX 5090 32GB）。"""
+    # Bump when checkpoint weights acquire new forward-time semantics. Missing
+    # values in legacy checkpoints preserve the old SDPA/inactive-bias behavior
+    # during inference.
+    behavior_version: int = 1
     vocab_size: int = 574                     # v0.3.2-gen5: 542 → 574 (per-voice Fig)
     d_model: int = 2048
     n_layers: int = 24
@@ -94,10 +98,10 @@ class ModelConfig:
     max_measures_in_section: int = 32
 
     # --- Attention 软上限 ---
-    attn_logit_cap: float = 50.0
+    attn_logit_cap: float = 0.0            # >0 enables exact manual soft-cap path
 
     # --- MTP (Multi-Token Prediction) ---
-    num_mtp_heads: int = 0                  # 0=disabled, 1=predict t+1 only, 2=t+1,t+2
+    num_mtp_heads: int = 0                  # 0=disabled, 1=extra t+2 head, 2=t+2,t+3
     mtp_decay: float = 0.3                  # λ: loss weight decay per future step
 
     @property

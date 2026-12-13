@@ -56,6 +56,16 @@ class BHardBans:
     inactive_voice_tokens: set[int] = field(default_factory=set)
         # VoicePlan 关闭的声部 token，模型永远不能采样
 
+    # ── C 层持久反馈禁令 ──
+    c_feedback_tokens: set[int] = field(default_factory=set)
+        # 跨小节/跨段保留的 token 禁令；clear() 不清除
+    c_feedback_intervals: set[int] = field(default_factory=set)
+        # 跨小节/跨段保留的 Note_ON 半音程禁令
+    c_ban_octave_above: int | None = None
+        # 禁掉此 MIDI 八度及以上（0-based MIDI octave = pitch // 12 - 1）
+    c_ban_octave_below: int | None = None
+        # 禁掉此 MIDI 八度及以下
+
     def ban_inactive_voices(self, active_voices: list[int], tokenizer):
         """v0.3.2: 禁止模型采样 VoicePlan 已关闭的声部 token。
 
@@ -84,7 +94,8 @@ class BHardBans:
         for attr in ('parallel_fifths', 'parallel_octaves', 'voice_crossing',
                      'out_of_range', 'extreme_leap',
                      'unresolved_leading_tone', 'contour_violation',
-                     'duration_overflow', 'inactive_voice_tokens'):
+                     'duration_overflow', 'inactive_voice_tokens',
+                     'c_feedback_tokens'):
             all_banned.update(getattr(self, attr, set()))
         return all_banned
 
@@ -118,9 +129,10 @@ class BHardBans:
             cum_dur: 四声部累计时长列表，voice_id 为 None 时忽略（向后兼容）
         """
         self.duration_overflow.clear()
-        remaining = grid_size - (cum_dur[voice_id] if cum_dur else 0)
+        consumed = cum_dur[voice_id] if cum_dur else 0
+        remaining = grid_size - max(cur_pos, consumed)
         for dur_val in range(1, grid_size + 1):
-            if cur_pos + dur_val > grid_size:
+            if dur_val > remaining:
                 dur_tid = tokenizer.encode_token(f'<Duration {dur_val}>')
                 self.duration_overflow.add(dur_tid)
 
@@ -132,7 +144,8 @@ class BHardBans:
         Returns:
             True 如果 Note_ON 应被全面禁止
         """
-        remaining = grid_size - (cum_dur[voice_id] if cum_dur else 0)
+        consumed = cum_dur[voice_id] if cum_dur else 0
+        remaining = grid_size - max(cur_pos, consumed)
         if cur_pos + 1 > grid_size or remaining <= 0:
             self.note_on_banned = True
             return True

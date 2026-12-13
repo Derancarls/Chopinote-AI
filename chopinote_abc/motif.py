@@ -124,7 +124,7 @@ def extract_dna(tokens: list[int], tokenizer,
 
         if ts.startswith(_PREFIX_NOTE):
             try:
-                pitch = int(ts.split(' ')[1])
+                pitch = int(ts.split(' ')[1].rstrip('>'))
             except (IndexError, ValueError):
                 pitch = 0
             note_pitches.append(pitch)
@@ -138,14 +138,14 @@ def extract_dna(tokens: list[int], tokenizer,
 
         elif ts.startswith(_PREFIX_DUR):
             try:
-                dur = float(ts.split(' ')[1])
+                dur = float(ts.split(' ')[1].rstrip('>'))
             except (IndexError, ValueError):
                 dur = 1.0
             durations.append(dur)
 
         elif ts.startswith(_PREFIX_POS):
             try:
-                pos = int(ts.split(' ')[1].split('_')[0])
+                pos = int(ts.split(' ')[1].rstrip('>').split('_')[0])
             except (IndexError, ValueError):
                 pos = 0
             # Position 0 = 强拍
@@ -357,6 +357,18 @@ class MotifTransform:
 _SCALE_DEGREE_TO_SEMITONE = {1: 0, 2: 2, 3: 4, 4: 5, 5: 7, 6: 9, 7: 11}
 
 
+def _motif_start_midi(dna: MotifDNA, tonic_midi: int) -> int:
+    """Return the first sounding MIDI pitch for a motif DNA."""
+    first_degree = max(1, min(7, dna.scale_degrees[0]))
+    base_midi = tonic_midi + _SCALE_DEGREE_TO_SEMITONE.get(first_degree, 0)
+    reg = float(dna.register_centroid or 0.0)
+    if reg > 0:
+        # Keep the first degree but place it in the octave nearest to the
+        # observed register centroid. A zero centroid means "not observed".
+        base_midi += int(round((reg - base_midi) / 12.0)) * 12
+    return max(21, min(108, base_midi))
+
+
 def render_dna_to_tokens(
     dna: MotifDNA,
     tokenizer,
@@ -384,17 +396,14 @@ def render_dna_to_tokens(
 
     tokens = [tokenizer.encode_token(f'<Voice {voice}>')]
 
-    # 起始音: 从 scale_degrees[0] 推算 interval
-    first_degree = max(1, min(7, dna.scale_degrees[0]))
-    semitone_offset = _SCALE_DEGREE_TO_SEMITONE.get(first_degree, 0)
-    reg = int(dna.register_centroid)
-    start_midi = tonic_midi + semitone_offset + (reg - tonic_midi) // 12 * 12
-    start_midi = max(21, min(108, start_midi))
-
+    start_midi = _motif_start_midi(dna, tonic_midi)
     current_midi = start_midi
-    for i, contour_step in enumerate(dna.contour):
-        current_midi += contour_step
-        current_midi = max(21, min(108, current_midi))
+    pitches = [start_midi]
+    for contour_step in dna.contour:
+        current_midi = max(21, min(108, current_midi + contour_step))
+        pitches.append(current_midi)
+
+    for i, current_midi in enumerate(pitches):
         interval = int(current_midi - tonic_midi)
         interval = max(-60, min(60, interval))
 
@@ -431,17 +440,13 @@ def render_dna_to_guidance(
     if not dna.contour or not dna.scale_degrees:
         return []
 
-    first_degree = max(1, min(7, dna.scale_degrees[0]))
-    semitone_offset = _SCALE_DEGREE_TO_SEMITONE.get(first_degree, 0)
-    reg = int(dna.register_centroid)
-    start_midi = tonic_midi + semitone_offset + (reg - tonic_midi) // 12 * 12
-    start_midi = max(21, min(108, start_midi))
-
     tokens = []
-    current_midi = start_midi
+    current_midi = _motif_start_midi(dna, tonic_midi)
+    pitches = [current_midi]
     for contour_step in dna.contour:
-        current_midi += contour_step
-        current_midi = max(21, min(108, current_midi))
+        current_midi = max(21, min(108, current_midi + contour_step))
+        pitches.append(current_midi)
+    for current_midi in pitches:
         interval = int(current_midi - tonic_midi)
         interval = max(-60, min(60, interval))
         tokens.append(tokenizer.encode_token(f'<Note_ON {interval}>'))

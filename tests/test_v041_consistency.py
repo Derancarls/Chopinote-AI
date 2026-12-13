@@ -1,0 +1,311 @@
+"""Regression tests for v0.4.1 model/ABC consistency fixes."""
+
+import torch
+
+from chopinote_abc.database import A1DB, A3DB, SectionPlan, SeedContext
+from chopinote_abc.decision import BHardBans
+from chopinote_abc.motif import MotifDNA, render_dna_to_guidance, render_dna_to_tokens
+from chopinote_abc.parser import Measure, Note, Score
+from chopinote_abc.planner import (
+    detect_active_voices,
+    plan_harmony,
+    plan_structure,
+)
+from chopinote_abc.scoring import (
+    CFeedback,
+    _detect_cadence_from_score,
+    apply_c_feedback_to_bans,
+    compare_tokens_to_xml,
+    review_musicxml,
+)
+from chopinote_dataset.renderer import REMIToMusicXML
+from chopinote_dataset.tokenizer import REMITokenizer
+from chopinote_model.config import ModelConfig
+from chopinote_model.dataset import _compute_dur_sat_ids
+from chopinote_model.generate import (
+    _content_ids_for_state,
+    _split_token_bars,
+)
+from chopinote_model.model import MusicTransformer
+
+
+def _tiny_model(tokenizer, max_seq_len=32):
+    config = ModelConfig(
+        vocab_size=tokenizer.vocab_size,
+        d_model=32,
+        n_layers=1,
+        n_heads=2,
+        d_ff=64,
+        max_seq_len=max_seq_len,
+        dropout=0.0,
+        use_section_attention=False,
+        use_voice_bias=True,
+    )
+    return MusicTransformer(config).eval()
+
+
+def test_dursat_uses_the_voice_following_position(tokenizer):
+    tokens = tokenizer.tokenize([
+        (tokenizer.BAR, None),
+        (tokenizer.POSITION, 0), (tokenizer.VOICE, 0),
+        (tokenizer.NOTE_ON, 0), (tokenizer.VELOCITY, 4),
+        (tokenizer.DURATION, 3),
+        (tokenizer.VOICE, 1), (tokenizer.NOTE_ON, 4),
+        (tokenizer.VELOCITY, 4), (tokenizer.DURATION, 5),
+        (tokenizer.POSITION, 3), (tokenizer.VOICE, 0),
+        (tokenizer.NOTE_ON, 0), (tokenizer.VELOCITY, 4),
+        (tokenizer.DURATION, 4),
+    ])
+    expected = _compute_dur_sat_ids(tokens)
+    second_position = tokens.index(
+        tokenizer.encode_token('<Position 3>'))
+    second_voice0 = tokens.index(
+        tokenizer.encode_token('<Voice 0>'), second_position)
+    first_voice1 = tokens.index(
+        tokenizer.encode_token('<Voice 1>'), 1)
+
+    assert expected[second_position] == 3
+    assert expected[second_voice0] == 3
+    assert expected[first_voice1] == 0
+
+    model = _tiny_model(tokenizer)
+    actual = model._build_dur_sat_ids(
+        torch.tensor([tokens]))[0].tolist()
+    assert actual == expected
+
+
+def test_a3_parses_relative_note_and_velocity_values(tokenizer):
+    tokens = tokenizer.tokenize([
+        (tokenizer.BAR, None),
+        (tokenizer.POSITION, 0), (tokenizer.VOICE, 0),
+        (tokenizer.NOTE_ON, 3), (tokenizer.VELOCITY, 6),
+        (tokenizer.DURATION, 4),
+    ])
+    a3 = A3DB()
+    a3.record_bar(0, tokens, tokenizer)
+    stats = a3.get_last_bar()
+    assert stats.note_count == 1
+    assert stats.velocity_mean == 6.0
+    assert stats.pitch_class_dist[3] == 1.0
+
+
+def test_split_token_bars_ignores_prefix_tokens(tokenizer):
+    bos = tokenizer.bos_token_id
+    bar = tokenizer.bar_token_id
+    assert _split_token_bars([bos, bar, 1, bar, 2], tokenizer) == [
+        [bar, 1],
+        [bar, 2],
+    ]
+
+
+def test_overflow_ban_uses_remaining_duration(tokenizer):
+    bans = BHardBans()
+    bans.ban_overflow_durations(
+        0, cur_pos=12, tokenizer=tokenizer,
+        grid_size=16, cum_dur=[12, 0, 0, 0])
+    assert tokenizer.encode_token('<Duration 5>') in bans.duration_overflow
+    assert tokenizer.encode_token('<Duration 4>') not in bans.duration_overflow
+
+
+def test_motif_rendering_starts_with_first_degree(tokenizer):
+    dna = MotifDNA(
+        contour=[2, -1],
+        rhythm=[1.0, 0.5, 0.5],
+        scale_degrees=[1, 2, 1],
+        strong_beat_mask=[True, False, False],
+    )
+    rendered = render_dna_to_tokens(dna, tokenizer, tonic_midi=60)
+    note_on_ids = [
+        tid for tid in rendered
+        if tokenizer.decode_token(tid).startswith(tokenizer.NOTE_ON)
+    ]
+    assert [int(tokenizer.decode_token(t).split(' ')[1][:-1])
+            for t in note_on_ids] == [0, 2, 1]
+    guidance = render_dna_to_guidance(dna, tokenizer, tonic_midi=60)
+    assert len(guidance) == 3
+
+
+def test_multi_program_framework_maps_program_per_voice(tokenizer):
+    seed = tokenizer.tokenize([
+        (tokenizer.BAR, None), (tokenizer.TONIC, 'C'),
+        (tokenizer.TIMESIG, '4/4'), (tokenizer.TEMPO, 120),
+        (tokenizer.PROGRAM, 0),
+    ])
+    a1 = A1DB(plan_structure(seed, tokenizer, 2, 'free', 1))
+    a1.sections[0].programs = [0, 40]
+    framework = [tokenizer.decode_token(t) for t in
+                 a1.build_framework(tokenizer, voice_plan=[0, 1], seed_bar_count=1)]
+    pos = framework.index('<Position 0>')
+    slot = framework[pos:pos + 4]
+    assert slot == [
+        '<Position 0>', '<Voice 0>', '<Program 40>', '<Voice 1>',
+    ]
+
+
+def test_harmony_pivot_replaces_section_opening_without_extra_bar():
+    a1 = A1DB(sections=[
+        SectionPlan('theme1', 2, 'C', 'IAC'),
+        SectionPlan('development', 2, 'G', 'HC'),
+    ])
+    a1.seed_context = SeedContext(final_key='C', bar_count=1)
+    harmony = plan_harmony(a1, [], tokenizer=None)
+    assert len(harmony) == a1.total_bars == 4
+    assert [c.bar for c in harmony] == [0, 1, 2, 3]
+    assert harmony[2].func == 'V'
+
+
+def test_short_seed_voice_detection_stays_narrow(tokenizer):
+    voice0 = tokenizer.tokenize([
+        (tokenizer.VOICE, 0), (tokenizer.NOTE_ON, 0),
+    ])
+    assert detect_active_voices(voice0, tokenizer) == [0]
+    assert detect_active_voices([tokenizer.bar_token_id], tokenizer) == [0]
+
+
+def test_c_feedback_bans_convert_absolute_pitch_to_interval(tokenizer):
+    bans = BHardBans()
+    feedback = CFeedback(ban_pitches={72}, ban_intervals={-3})
+    result = apply_c_feedback_to_bans(
+        feedback, bans, type('Params', (), {
+            'temperature': 1.0, 'complexity': 5.0, 'rest_penalty': 0.0,
+        })(),
+        tokenizer=tokenizer, tonic_midi=60,
+    )
+    assert result['fatal'] is None
+    assert tokenizer.encode_token('<Note_ON 12>') in bans.c_feedback_tokens
+    assert tokenizer.encode_token('<Note_ON -3>') in bans.c_feedback_tokens
+
+
+def test_compare_tokens_to_xml_handles_piano_two_staff_layout(tokenizer, tmp_path):
+    tokens = tokenizer.tokenize([
+        (tokenizer.BAR, None), (tokenizer.TONIC, 'C'),
+        (tokenizer.TIMESIG, '4/4'), (tokenizer.TEMPO, 120),
+        (tokenizer.POSITION, 0),
+        (tokenizer.PROGRAM, 0), (tokenizer.VOICE, 0),
+        (tokenizer.NOTE_ON, 0), (tokenizer.VELOCITY, 4),
+        (tokenizer.DURATION, 4),
+        (tokenizer.PROGRAM, 0), (tokenizer.VOICE, 2),
+        (tokenizer.NOTE_ON, -12), (tokenizer.VELOCITY, 4),
+        (tokenizer.DURATION, 4),
+    ])
+    path = tmp_path / 'piano.musicxml'
+    REMIToMusicXML().render_from_tokens(
+        tokens, str(path), fast_path=True)
+
+    result = compare_tokens_to_xml(tokens, tokenizer, str(path))
+    assert result['fidelity'] == 1.0
+    assert result['ok']
+    assert result['token_note_counts'] == {0: 1, 1: 1}
+
+
+def _score_with_cadence(final_bass_degree: int) -> Score:
+    prev = Note(
+        pitch=67, onset=0.0, duration=1.0, duration_ticks=1,
+        velocity=64, voice=1, staff=1, is_rest=False,
+        is_tie_start=False, is_tie_stop=False,
+    )
+    prev_mid = Note(
+        pitch=71, onset=0.0, duration=1.0, duration_ticks=1,
+        velocity=64, voice=1, staff=1, is_rest=False,
+        is_tie_start=False, is_tie_stop=False,
+    )
+    bass_pitch = 52 if final_bass_degree == 4 else 60
+    final = Note(
+        pitch=bass_pitch, onset=2.0, duration=1.0, duration_ticks=1,
+        velocity=64, voice=1, staff=1, is_rest=False,
+        is_tie_start=False, is_tie_stop=False,
+    )
+    final_third = Note(
+        pitch=60 if final_bass_degree == 4 else 64,
+        onset=2.0, duration=1.0, duration_ticks=1,
+        velocity=64, voice=1, staff=1, is_rest=False,
+        is_tie_start=False, is_tie_stop=False,
+    )
+    final_fifth = Note(
+        pitch=67, onset=2.0, duration=1.0, duration_ticks=1,
+        velocity=64, voice=1, staff=1, is_rest=False,
+        is_tie_start=False, is_tie_stop=False,
+    )
+    final_notes = [final, final_third, final_fifth]
+    return Score(measures=[
+        Measure(1, (4, 4), 'C', 0, 'major', [prev, prev_mid]),
+        Measure(2, (4, 4), 'C', 0, 'major', final_notes),
+    ])
+
+
+def test_cadence_detection_uses_final_harmonic_roots():
+    assert _detect_cadence_from_score(_score_with_cadence(0), None) == 'PAC'
+    assert _detect_cadence_from_score(_score_with_cadence(4), None) == 'IAC'
+
+
+def test_parallel_check_is_cross_voice_not_intra_melody(tokenizer, tmp_path):
+    tokens = tokenizer.tokenize([
+        (tokenizer.BAR, None), (tokenizer.TONIC, 'C'),
+        (tokenizer.TIMESIG, '4/4'), (tokenizer.TEMPO, 120),
+        (tokenizer.POSITION, 0),
+        (tokenizer.PROGRAM, 0), (tokenizer.VOICE, 0),
+        (tokenizer.NOTE_ON, 7), (tokenizer.VELOCITY, 4),
+        (tokenizer.DURATION, 4),
+        (tokenizer.PROGRAM, 0), (tokenizer.VOICE, 3),
+        (tokenizer.NOTE_ON, 0), (tokenizer.VELOCITY, 4),
+        (tokenizer.DURATION, 4),
+        (tokenizer.POSITION, 4),
+        (tokenizer.PROGRAM, 0), (tokenizer.VOICE, 0),
+        (tokenizer.NOTE_ON, 12), (tokenizer.VELOCITY, 4),
+        (tokenizer.DURATION, 4),
+        (tokenizer.PROGRAM, 0), (tokenizer.VOICE, 3),
+        (tokenizer.NOTE_ON, 5), (tokenizer.VELOCITY, 4),
+        (tokenizer.DURATION, 4),
+    ])
+    path = tmp_path / 'parallel.musicxml'
+    REMIToMusicXML().render_from_tokens(
+        tokens, str(path), fast_path=True)
+    inspections = review_musicxml(str(path))
+    assert inspections
+    assert inspections[0].parallel_perfect
+
+
+def test_kv_cache_chunk_keeps_causal_order(tokenizer):
+    model = _tiny_model(tokenizer, max_seq_len=8)
+    prefix = torch.tensor([[1, 2]])
+
+    def run(second_token):
+        caches = [[None, None] for _ in range(model.config.n_layers)]
+        model(prefix, kv_caches=caches)
+        return model(
+            torch.tensor([[3, second_token]]), kv_caches=caches
+        )[:, 0, :]
+
+    logits_a = run(4)
+    logits_b = run(5)
+    assert torch.allclose(logits_a, logits_b, atol=1e-6)
+
+
+def test_kv_cache_rolls_and_keeps_absolute_position(tokenizer):
+    model = _tiny_model(tokenizer, max_seq_len=4)
+    caches = [[None, None] for _ in range(model.config.n_layers)]
+    model(torch.tensor([[1, 2, 3]]), kv_caches=caches)
+    model(torch.tensor([[4, 5]]), kv_caches=caches)
+    assert caches[0][0].size(2) == 4
+    assert caches[0][2] == 5
+
+
+def test_content_state_blocks_special_and_orphan_tokens(tokenizer):
+    start = _content_ids_for_state(tokenizer, 'start')
+    note_pending = _content_ids_for_state(tokenizer, 'note_pending')
+    velocity_seen = _content_ids_for_state(tokenizer, 'velocity_seen')
+    rest_pending = _content_ids_for_state(tokenizer, 'rest_pending')
+
+    for special in (
+            tokenizer.encode_token(tokenizer.BOS),
+            tokenizer.encode_token(tokenizer.PAD),
+            tokenizer.encode_token(tokenizer.EOS),
+            tokenizer.encode_token(tokenizer.MASK)):
+        assert special not in start | note_pending | velocity_seen | rest_pending
+    velocity = tokenizer.encode_token('<Velocity 4>')
+    duration = tokenizer.encode_token('<Duration 4>')
+    assert velocity not in start
+    assert velocity in note_pending
+    assert duration not in note_pending
+    assert duration in velocity_seen
+    assert duration in rest_pending
