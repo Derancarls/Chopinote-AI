@@ -31,6 +31,19 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _clone_state_to_cpu(value):
+    """Recursively snapshot nested optimizer/scheduler/EMA state for async saves."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().clone()
+    if isinstance(value, dict):
+        return {key: _clone_state_to_cpu(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clone_state_to_cpu(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_state_to_cpu(item) for item in value)
+    return value
+
+
 def _build_packed_mask(seq_ids: torch.Tensor) -> torch.Tensor:
     """v0.3.4: 从 seq_ids 构建 block-diagonal causal mask。
 
@@ -128,10 +141,10 @@ class Trainer:
         output_dir = Path(self.train_config.output_dir)
 
         # ── 将数据 copy 到 CPU，避免 GPU→CPU 迁移阻塞训练 ───
-        model_cpu = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
-        opt_cpu = {k: v.detach().cpu().clone() if hasattr(v, 'detach') else v
-                   for k, v in self.optimizer.state_dict().items()}
-        sched_cpu = {k: v if not hasattr(v, 'detach') else v for k, v in self.scheduler.state_dict().items()}
+        model_cpu = _clone_state_to_cpu(self.model.state_dict())
+        opt_cpu = _clone_state_to_cpu(self.optimizer.state_dict())
+        sched_cpu = _clone_state_to_cpu(self.scheduler.state_dict())
+        ema_cpu = _clone_state_to_cpu(self._ema_model)
         step = self.global_step
         is_best = loss < self.best_loss
         if is_best:
@@ -148,7 +161,7 @@ class Trainer:
                 'scheduler_state_dict': sched_cpu,
                 'loss': loss,
                 'config': asdict(self.model_config),
-                'ema_state_dict': self._ema_model,  # None if disabled
+                'ema_state_dict': ema_cpu,  # immutable CPU snapshot
             }
             torch.save(step_state, step_path)
             logger.info(f'Checkpoint saved: {step_path}')
@@ -182,7 +195,7 @@ class Trainer:
                     'model_state_dict': model_cpu,
                     'loss': loss,
                     'config': asdict(self.model_config),
-                    'ema_state_dict': self._ema_model,
+                    'ema_state_dict': ema_cpu,
                 }
                 torch.save(best_state, tmp_path)
                 tmp_path.rename(best_path)
