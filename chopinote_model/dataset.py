@@ -290,6 +290,52 @@ def _get_tonic_token_map() -> dict[int, int]:
     return mapping
 
 
+def _expand_section_arrays(section_data: dict, n_tokens: int,
+                           start: int, T: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build per-token section_ids / section_types for the crop window.
+
+    Two producer schemas exist:
+      * structure_annotator writes per-token `section_ids` / `section_types`.
+      * annotate_sections_v2 writes only the compact form
+        (`section_token_positions` + `section_attrs`), because it overwrites
+        the same LMDB key.
+
+    The compact form is expanded here: section i covers
+    [section_token_positions[i], section_token_positions[i+1]). Without this,
+    a v2-annotated file yields empty arrays and the length check below raises
+    on every sample.
+    """
+    sec_ids_all = section_data.get('section_ids')
+    sec_types_all = section_data.get('section_types')
+    if sec_ids_all and sec_types_all:
+        n_total = len(sec_ids_all)
+        if n_total != n_tokens:
+            raise ValueError(
+                f'.sec.json section_ids 长度 ({n_total}) 与 token 序列 '
+                f'({n_tokens}) 不匹配: 侧边文件可能已过期'
+            )
+        return (
+            torch.tensor(sec_ids_all[start:start + T], dtype=torch.long),
+            torch.tensor(sec_types_all[start:start + T], dtype=torch.long),
+        )
+
+    positions = section_data.get('section_token_positions') or []
+    attrs = section_data.get('section_attrs') or []
+    ids = torch.full((n_tokens,), NO_SECTION_ID, dtype=torch.long)
+    types = torch.full((n_tokens,), NO_SECTION_TYPE_ID, dtype=torch.long)
+    # section_token_positions are TOKEN offsets (bar starts, ascending).
+    bounds = sorted(int(p) for p in positions)
+    for i, pos in enumerate(bounds):
+        end = bounds[i + 1] if i + 1 < len(bounds) else n_tokens
+        if not (0 <= pos < n_tokens) or end <= pos:
+            continue
+        sec_type = int(attrs[i].get('type', NO_SECTION_TYPE_ID)) if i < len(attrs) else NO_SECTION_TYPE_ID
+        # sec_id is 1-based to match structure_annotator; 0 means "no section".
+        ids[pos:end] = i + 1
+        types[pos:end] = sec_type
+    return ids[start:start + T], types[start:start + T]
+
+
 def _key_ids_from_tokens(tokens: list[int]) -> list[int]:
     """扫描 token 序列，返回 per-position tonic_id (v0.3.0: <Tonic X> tokens)。"""
     tonic_map = _get_tonic_token_map()
@@ -602,25 +648,10 @@ class TokenDataset(Dataset):
 
         # ── 段落数据构建 ────────────────────────────────────────
         if section_data is not None:
-            sec_ids_all = section_data.get('section_ids', [])
-            sec_types_all = section_data.get('section_types', [])
-            n_total = len(sec_ids_all)
-
-            # 校验側边文件与 token 序列长度一致（预防过期侧边文件静默错位）
-            assert n_total == len(tokens), (
-                f'.sec.json section_ids 长度 ({n_total}) 与 token 序列 ({len(tokens)}) 不匹配: '
-                f'{self.file_paths[file_idx]}'
-            )
-
-            # 对齐到 token 裁剪窗口：section_data 与 tokens 等长
-            if start < n_total:
-                sec_ids = torch.tensor(
-                    sec_ids_all[start:start + T + 1][:-1], dtype=torch.long)
-                sec_types = torch.tensor(
-                    sec_types_all[start:start + T + 1][:-1], dtype=torch.long)
-            else:
-                sec_ids = torch.full((T,), NO_SECTION_ID, dtype=torch.long)
-                sec_types = torch.full((T,), NO_SECTION_TYPE_ID, dtype=torch.long)
+            # 兼容两种 schema：structure_annotator 的 per-token 数组，
+            # 以及 annotate_sections_v2 的紧凑形式。
+            sec_ids, sec_types = _expand_section_arrays(
+                section_data, len(tokens), start, T)
 
             # 扫描 token 序列获取每个位置的精确 key_id（取代 sec.json 的段落聚合值）
             key_ids = _key_ids_from_tokens(tokens)
@@ -796,8 +827,12 @@ def collate_fn_packed(batch: list[dict], max_seq_len: int = 4096,
     """v0.3.4: Sequence packing collate.
 
     将 batch 中所有短序列拼接成一个大序列，然后切成 max_seq_len 的 chunks
-    作为新的 batch。每个 chunk 内的不同序列用 position_ids 和 seq_ids 区分，
-    实现 block-diagonal causal attention（序列间不可互注意）。
+    作为新的 batch。每个 chunk 内的不同序列用 seq_ids 区分，实现
+    block-diagonal causal attention（序列间不可互注意）。
+
+    position_ids is deliberately NOT emitted: the model's position channel is
+    the 0-15 grid position within a bar (model._build_position_ids), not the
+    sequence index. Emitting arange(L) here produced a field nobody consumed.
     """
     if not batch:
         return {}
@@ -807,7 +842,6 @@ def collate_fn_packed(batch: list[dict], max_seq_len: int = 4096,
     # ── 1. Concatenate all sequences ──────────────────────────
     all_ids = []
     all_labels = []
-    all_pos_ids = []
     all_seq_ids = []
     side_channels = {}  # key -> list of tensors
 
@@ -819,7 +853,6 @@ def collate_fn_packed(batch: list[dict], max_seq_len: int = 4096,
 
         all_ids.append(ids)
         all_labels.append(labs)
-        all_pos_ids.append(torch.arange(L, dtype=torch.long))
         all_seq_ids.append(torch.full((L,), seq_idx, dtype=torch.long))
         seq_idx += 1
 
@@ -842,7 +875,6 @@ def collate_fn_packed(batch: list[dict], max_seq_len: int = 4096,
 
     long_ids = torch.cat(all_ids)
     long_labels = torch.cat(all_labels)
-    long_pos_ids = torch.cat(all_pos_ids)
     long_seq_ids = torch.cat(all_seq_ids)
     total = len(long_ids)
 
@@ -857,7 +889,6 @@ def collate_fn_packed(batch: list[dict], max_seq_len: int = 4096,
 
         ids_c = long_ids[start:end]
         labs_c = long_labels[start:end]
-        pos_c = long_pos_ids[start:end]
         seq_c = long_seq_ids[start:end]
 
         # Pad last chunk
@@ -865,7 +896,6 @@ def collate_fn_packed(batch: list[dict], max_seq_len: int = 4096,
             p = max_len - chunk_len
             ids_c = torch.cat([ids_c, torch.full((p,), pad_token_id, dtype=torch.long)])
             labs_c = torch.cat([labs_c, torch.full((p,), -100, dtype=torch.long)])
-            pos_c = torch.cat([pos_c, torch.zeros(p, dtype=torch.long)])
             seq_c = torch.cat([seq_c, torch.full((p,), -1, dtype=torch.long)])
 
         # attention_mask: 1 for valid tokens, 0 for padding
@@ -875,7 +905,6 @@ def collate_fn_packed(batch: list[dict], max_seq_len: int = 4096,
             'input_ids': ids_c[:max_len],
             'labels': labs_c[:max_len],
             'attention_mask': attn_mask[:max_len],
-            'position_ids': pos_c[:max_len],
             'seq_ids': seq_c[:max_len],
         }
 
@@ -986,10 +1015,9 @@ def collate_fn(batch: list[dict]) -> dict:
             sec_types_target, batch_first=True, padding_value=-1)
 
     # ── v0.3.4: packed sequence fields ────────────────────────────
-    for key in ('position_ids', 'seq_ids'):
-        if key in batch[0]:
-            result[key] = torch.nn.utils.rnn.pad_sequence(
-                [b[key] for b in batch], batch_first=True, padding_value=0)
+    if 'seq_ids' in batch[0]:
+        result['seq_ids'] = torch.nn.utils.rnn.pad_sequence(
+            [b['seq_ids'] for b in batch], batch_first=True, padding_value=0)
 
     return result
 

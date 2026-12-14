@@ -165,12 +165,14 @@ def annotate_from_ssf(ssf_data: dict) -> dict:
     bar_funcs = []
     prev_bar_func = 'T'  # 初始假设
 
-    if beat_fields:
-        num_bars = max(int(k) for k in beat_fields.keys()) + 1
-    elif local_fields:
-        num_bars = max(int(k) for k in local_fields.keys()) + 1
-    else:
-        num_bars = max(1, len(tonic_fields) * 8)
+    # num_bars must cover the whole piece. Deriving it from the highest
+    # beat_fields / local_fields key drops trailing bars that contain only
+    # rests, so bar_funcs ends up shorter than the token stream and
+    # dataset.py fills those bars with "unknown".
+    num_bars = ssf_data.get('num_bars')
+    if not isinstance(num_bars, int) or num_bars <= 0:
+        keys = list(beat_fields.keys()) + list(local_fields.keys())
+        num_bars = (max(int(k) for k in keys) + 1) if keys else max(1, len(tonic_fields) * 8)
 
     boundaries = _section_start_bars(ssf_data)
 
@@ -311,9 +313,10 @@ def main():
             has_ssf = set()
             with ro_store.env.begin(db=ro_store.main_db) as txn:
                 cursor = txn.cursor()
-                if cursor.set_range(b'v4:'):
+                prefix = LMDBStore.version_prefix()
+                if cursor.set_range(prefix):
                     for key, _ in cursor:
-                        if not key.startswith(b'v4:'):
+                        if not key.startswith(prefix):
                             break
                         parts = key.decode('utf-8').split(':')
                         if len(parts) >= 3 and parts[2] == 'ssf':

@@ -636,36 +636,43 @@ class MusicTransformer(nn.Module):
     # _build_voice_ids (dead copy) removed in v0.3.2 audit — live version below
 
     def _build_voicefig_ids(self, input_ids):
-        """v0.3.2 gen5: 追踪 per-voice fig type，在 Voice token 位置返回对应 fig type。
+        """v0.3.2 gen5: 追踪 per-voice fig type, 前向填充到当前声部的所有 token。
 
-        遇到 <FigV V X> 时更新 voice_fig[V], 遇到 <Voice V> 时输出 voice_fig[V]。
-        非 Voice token 位置填 0 (none)。
+        必须与 dataset._compute_fig_ids 语义一致: 训练时 fig_ids 会前向填充到
+        Voice token 之后的每个 Note/Velocity/Duration 位置, 若推理只在 Voice
+        token 处填值, 模型在内容 token 上收到的条件就与训练不同。
+
+        遇到 <FigV V X> 更新 voice_fig[V], 遇到 <Voice V> 切换当前声部并取
+        voice_fig[V], 其余 token 继承当前声部的 fig type; <Bar> 重置。
         """
         B, T = input_ids.shape
         fig_ids = torch.zeros(B, T, dtype=torch.long, device=input_ids.device)
         for b in range(B):
             vf = [0, 0, 0, 0]  # current fig type per voice
+            current = 0         # fig type of the voice currently in effect
             for t in range(T):
                 tid = input_ids[b, t].item()
                 if tid == self.config.bar_token_id:
                     # Figuration is a per-bar annotation; an omitted FigV
                     # token means "none" for the new bar.
                     vf = [0, 0, 0, 0]
+                    current = 0
                 # Check for per-voice fig tokens
                 for vi in range(4):
                     for fi, ftid in enumerate(self.figv_tids_by_voice[vi]):
                         if ftid > 0 and tid == ftid:
                             vf[vi] = fi  # fi=0 is 'none', 1=block, etc.
                             break
-                # Check for Voice tokens → output current fig for that voice
+                # Voice token switches the active voice
                 if tid == self.voice_tids[0]:
-                    fig_ids[b, t] = vf[0]
+                    current = vf[0]
                 elif tid == self.voice_tids[1]:
-                    fig_ids[b, t] = vf[1]
+                    current = vf[1]
                 elif tid == self.voice_tids[2]:
-                    fig_ids[b, t] = vf[2]
+                    current = vf[2]
                 elif tid == self.voice_tids[3]:
-                    fig_ids[b, t] = vf[3]
+                    current = vf[3]
+                fig_ids[b, t] = current
         return fig_ids
 
     # _build_cadence_ids (dead copy) removed in v0.3.2 audit — live version below
@@ -769,21 +776,36 @@ class MusicTransformer(nn.Module):
     def _build_cadence_ids(self, input_ids):
         """扫描 token 序列, 返回每个位置的 cadence_type_id (0=none, 1-5=PAC/IAC/HC/DC/PC)。
 
-        匹配侧信道语义: BAR token 重置当前终止式, <Cad X> token 设置类型,
-        该 bar 内后续所有位置继承该类型 (直到下一个 BAR)。"""
+        必须与 dataset._compute_cadence_ids 语义一致: 训练侧从标注填满整个 bar
+        (含 BAR token 自身), 因此这里在遇到 BAR 时向前查看本小节内的 <Cad X>,
+        而不是先填 0 再等 token 出现。
+        """
         B, T = input_ids.shape
         cad_ids = torch.zeros(B, T, dtype=torch.long, device=input_ids.device)
+        cadence_tid_to_id = {
+            ctid: ci for ci, ctid in enumerate(self.cadence_tids) if ctid > 0
+        }
         for b in range(B):
+            row = input_ids[b]
             current = 0
             for t in range(T):
-                tid = input_ids[b, t].item()
-                if tid == self.config.bar_token_id:  # BAR: reset cadence for new bar
+                tid = row[t].item()
+                if tid == self.config.bar_token_id:
+                    # The framework emits <Cad X> after <Bar>, so look ahead
+                    # within this bar to find the cadence that applies to it.
                     current = 0
-                else:
-                    for ci, ctid in enumerate(self.cadence_tids):
-                        if tid == ctid:
+                    for t2 in range(t + 1, T):
+                        nxt = row[t2].item()
+                        if nxt == self.config.bar_token_id:
+                            break
+                        ci = cadence_tid_to_id.get(nxt)
+                        if ci is not None:
                             current = ci
                             break
+                else:
+                    ci = cadence_tid_to_id.get(tid)
+                    if ci is not None:
+                        current = ci
                 cad_ids[b, t] = current
         return cad_ids
 

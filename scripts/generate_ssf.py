@@ -182,6 +182,10 @@ def compute_ssf_from_tokens(ids: list[int], sec_data: dict | None,
         # at 0, and index-aligned with tonic_fields. This is the field that
         # bar-indexed consumers (annotate_function / audit scripts) must read.
         'section_start_bars': section_start_bars,
+        # Authoritative bar count. Consumers must not infer it from the
+        # highest beat_fields / local_fields key: trailing rest-only bars
+        # have no entry there, which silently truncated bar-indexed output.
+        'num_bars': n_bars,
         'local_fields': local_fields,
         'beat_fields': beat_fields,
     }
@@ -327,9 +331,10 @@ def main():
             seen = set()
             with ro_store.env.begin(db=ro_store.main_db) as txn:
                 cursor = txn.cursor()
-                if cursor.set_range(b'v4:'):
+                prefix = LMDBStore.version_prefix()
+                if cursor.set_range(prefix):
                     for key, _ in cursor:
-                        if not key.startswith(b'v4:'):
+                        if not key.startswith(prefix):
                             break
                         parts = key.decode('utf-8').split(':')
                         if len(parts) >= 3:
