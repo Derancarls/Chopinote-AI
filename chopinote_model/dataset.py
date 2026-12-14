@@ -208,6 +208,37 @@ def _compute_measure_ids(tokens: list[int], bar_token_id: int = 4,
     return result
 
 
+def _ssf_from_func_id(func_id: int, ssf_dim: int = 12) -> list[float]:
+    """Canonical tonic-anchored SSF template shared by training and inference.
+
+    0=unknown, 1=T, 2=SD, 3=D, 4=secondary dominant.
+    These are harmonic-plan conditions, not note histograms from the target bar.
+    """
+    templates = {
+        0: [0.5] * 12,
+        1: [1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0],  # I: C-E-G
+        2: [1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0],  # IV: C-F-A
+        3: [0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 1],  # V7: D-F-G-B
+        4: [0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],  # applied dominant proxy
+    }
+    value = templates.get(int(func_id), templates[0])
+    if ssf_dim == 12:
+        return list(value)
+    if ssf_dim < 12:
+        return list(value[:ssf_dim])
+    return list(value) + [0.5] * (ssf_dim - 12)
+
+
+def _build_ssf_from_func_ids(func_ids: list[int], ssf_dim: int = 12) -> torch.Tensor:
+    """Expand harmonic-function IDs into per-token SSF conditioning."""
+    if not func_ids:
+        return torch.empty((0, ssf_dim), dtype=torch.float)
+    return torch.tensor(
+        [_ssf_from_func_id(func_id, ssf_dim) for func_id in func_ids],
+        dtype=torch.float,
+    )
+
+
 def _build_ssf_fields(tokens: list[int], ssf_data: Optional[dict],
                       bar_token_id: int = 4, ssf_dim: int = 12) -> torch.Tensor:
     """Expand section-token boundaries and bar-indexed LocalField into token space."""
@@ -764,9 +795,11 @@ class TokenDataset(Dataset):
             func_bar_ids = torch.zeros(T, dtype=torch.long)
             func_beat_ids = torch.zeros(T, dtype=torch.long)
 
-        # ── SSF field 构建 (v0.3.0) ────────────────────────────
-        ssf_data = self._load_ssf_data(file_idx)
-        ssf_full = _build_ssf_fields(tokens, ssf_data)
+        # ── SSF conditioning: derive only from the harmonic plan ──
+        # The function labels are the same 5-way conditions supplied by A1
+        # at inference. Do not build model inputs from a full target-note
+        # histogram, which would reveal future notes within the bar/section.
+        ssf_full = _build_ssf_from_func_ids(func_bar_full)
         if start > 0:
             ssf_fields = ssf_full[start:start + T + 1][:-1]
         else:
