@@ -489,3 +489,12 @@ def test_packed_mask_rejects_pathological_dense_allocations():
 def test_sequence_packing_is_opt_in_by_default():
     from chopinote_model.config import TrainingConfig
     assert TrainingConfig().use_sequence_packing is False
+
+
+def test_inference_harmony_categories_match_functional_ssf_ids():
+    from chopinote_model.generate import _func_category
+
+    expected = {'I': 1, 'IV': 2, 'V': 3, 'iv': 4, 'V/V': 4}
+    for chord_func, func_id in expected.items():
+        assert _func_category(chord_func) == func_id
+        assert _ssf_from_func_id(_func_category(chord_func)) == _ssf_from_func_id(func_id)
