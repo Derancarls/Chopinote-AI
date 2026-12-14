@@ -451,3 +451,24 @@ def test_model_infers_zero_based_measure_ids_with_packed_sequence_resets(tokeniz
             tokens, measure_ids=explicit, seq_ids=seq_ids
         )
     assert torch.allclose(inferred_logits, explicit_logits, atol=1e-6)
+
+
+def test_async_checkpoint_state_snapshot_recursively_clones_nested_tensors():
+    from chopinote_model.train import _clone_state_to_cpu
+
+    live_state = {
+        'state': {
+            7: {
+                'exp_avg': torch.tensor([1.0, 2.0]),
+                'step': torch.tensor(3),
+            }
+        },
+        'param_groups': [{'params': [7], 'lr': 1e-3}],
+    }
+    snapshot = _clone_state_to_cpu(live_state)
+    live_state['state'][7]['exp_avg'].add_(10.0)
+    live_state['state'][7]['step'].add_(1)
+
+    assert snapshot['state'][7]['exp_avg'].tolist() == [1.0, 2.0]
+    assert snapshot['state'][7]['step'].item() == 3
+    assert snapshot['param_groups'][0]['params'] == [7]
