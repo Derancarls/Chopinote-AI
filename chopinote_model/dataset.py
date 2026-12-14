@@ -219,7 +219,7 @@ def _ssf_from_func_id(func_id: int, ssf_dim: int = 12) -> list[float]:
         1: [1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0],  # I: C-E-G
         2: [1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0],  # IV: C-F-A
         3: [0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 1],  # V7: D-F-G-B
-        4: [0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],  # applied dominant proxy
+        4: [1, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0],  # V/V: D-F#-A-C
     }
     value = templates.get(int(func_id), templates[0])
     if ssf_dim == 12:
