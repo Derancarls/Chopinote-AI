@@ -323,7 +323,8 @@ def test_measure_ids_are_zero_based_and_reset_per_sample():
     sample_b = [1, bar, 12, bar, 13]
     ids_a = _compute_measure_ids(sample_a)
     ids_b = _compute_measure_ids(sample_b)
-    packed_ids = _compute_measure_ids(sample_a + sample_b)
+    # Packing concatenates per-sample side channels, not the raw token stream.
+    packed_ids = _compute_measure_ids(sample_a) + _compute_measure_ids(sample_b)
 
     assert ids_a == [0, 0, 0, 1, 1]
     assert ids_b == [0, 0, 0, 1, 1]
@@ -436,3 +437,17 @@ def test_training_and_inference_use_the_same_functional_ssf_templates():
         _build_ssf_from_func_ids([0])[0],
         torch.full((12,), 0.5),
     )
+
+
+def test_model_infers_zero_based_measure_ids_with_packed_sequence_resets(tokenizer):
+    model = _tiny_model(tokenizer, max_seq_len=16)
+    tokens = torch.tensor([[1, 4, 10, 4, 11, 4, 12]])
+    seq_ids = torch.tensor([[0, 0, 0, 0, 1, 1, 1]])
+    explicit = torch.tensor([[0, 0, 0, 1, 0, 0, 1]])
+
+    with torch.no_grad():
+        inferred_logits = model(tokens, seq_ids=seq_ids)
+        explicit_logits = model(
+            tokens, measure_ids=explicit, seq_ids=seq_ids
+        )
+    assert torch.allclose(inferred_logits, explicit_logits, atol=1e-6)
