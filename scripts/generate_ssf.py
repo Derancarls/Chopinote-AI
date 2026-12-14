@@ -76,18 +76,20 @@ def compute_beat_field(note_intervals: list[int], tonic_name: str) -> list[float
 def compute_ssf_from_tokens(ids: list[int], sec_data: dict | None,
                              TONIC_IDS: dict, POSITION_IDS: dict) -> dict:
     """从 token ID 列表计算 SSF 三粒度场。纯计算，不涉及 I/O。"""
-    # ── 段落边界 ──
-    section_boundaries = [0]
+    # section_token_positions are TOKEN offsets (not bar indices).
+    section_token_boundaries = [0]
     if sec_data:
-        section_boundaries = sec_data.get('section_token_positions', [0])
-    if not section_boundaries:
-        section_boundaries = [0]
+        section_token_boundaries = sec_data.get('section_token_positions', [0]) or [0]
+    section_token_boundaries = sorted({
+        max(0, min(int(p), len(ids))) for p in section_token_boundaries
+    } | {0})
 
-    # ── 扫描 token 序列 ──
+    # ── Scan tokens and retain exact bar-token offsets ──
     bar_idx = -1
     current_tonic = 'C'
     current_position = 0
     note_intervals = []  # [(bar_idx, position_in_bar, interval)]
+    bar_token_positions = []
 
     for pos, tid in enumerate(ids):
         if tid in TONIC_IDS:
@@ -95,6 +97,7 @@ def compute_ssf_from_tokens(ids: list[int], sec_data: dict | None,
             continue
         if tid == 4:  # <Bar>
             bar_idx += 1
+            bar_token_positions.append(pos)
             current_position = 0
             continue
         if tid in POSITION_IDS:
@@ -104,66 +107,72 @@ def compute_ssf_from_tokens(ids: list[int], sec_data: dict | None,
             interval = tid - _NOTE_ON_ZERO
             note_intervals.append((bar_idx, current_position, interval))
 
-    if bar_idx < 0:
-        bar_idx = 0
-
-    # ── 组织数据: bar_notes[bar] = list of intervals ──
-    bar_notes: dict[int, list[int]] = {b: [] for b in range(bar_idx + 1)}
-    beat_notes: dict[int, dict[int, list[int]]] = {b: {} for b in range(bar_idx + 1)}
-
+    n_bars = max(1, bar_idx + 1)
+    bar_notes: dict[int, list[int]] = {b: [] for b in range(n_bars)}
+    beat_notes: dict[int, dict[int, list[int]]] = {b: {} for b in range(n_bars)}
     for bar, pos_in_bar, interval in note_intervals:
-        if bar >= 0:
-            bar_notes.setdefault(bar, []).append(interval)
-            beat_notes.setdefault(bar, {}).setdefault(pos_in_bar, []).append(interval)
+        if 0 <= bar < n_bars:
+            bar_notes[bar].append(interval)
+            beat_notes[bar].setdefault(pos_in_bar, []).append(interval)
 
-    # ── 补全 section_boundaries ──
-    if len(section_boundaries) == 1:
-        section_boundaries.append(bar_idx + 1)
+    # Map token offsets to the first bar whose Bar token is at/after the offset.
+    # Keep the serialized boundaries in token coordinates for Dataset consumers.
+    section_start_bars = []
+    for token_offset in section_token_boundaries:
+        bar_start = next(
+            (i for i, token_pos in enumerate(bar_token_positions)
+             if token_pos >= token_offset),
+            n_bars,
+        )
+        if bar_start < n_bars and (
+                not section_start_bars or bar_start != section_start_bars[-1]):
+            section_start_bars.append(bar_start)
+    if not section_start_bars or section_start_bars[0] != 0:
+        section_start_bars.insert(0, 0)
+    section_start_bars = sorted(set(section_start_bars))
+    section_ranges = list(zip(
+        section_start_bars,
+        section_start_bars[1:] + [n_bars],
+    ))
 
-    # ── 段落级 TonicField ──
+    # ── Section-level TonicField ──
     tonic_fields = []
-    for i in range(len(section_boundaries) - 1):
-        sec_start = section_boundaries[i]
-        sec_end = section_boundaries[i + 1]
+    bar_to_section = [0] * n_bars
+    for sec_idx, (sec_start, sec_end) in enumerate(section_ranges):
         sec_intervals = []
-        for b in range(sec_start, min(sec_end, bar_idx + 1)):
+        for b in range(sec_start, sec_end):
             sec_intervals.extend(bar_notes.get(b, []))
+            bar_to_section[b] = sec_idx
         tonic_fields.append(compute_tonic_field(sec_intervals, current_tonic))
-    # 最后一段
-    last_start = section_boundaries[-1]
-    sec_intervals = []
-    for b in range(last_start, bar_idx + 1):
-        sec_intervals.extend(bar_notes.get(b, []))
-    tonic_fields.append(compute_tonic_field(sec_intervals, current_tonic))
+    if not tonic_fields:
+        tonic_fields = [compute_tonic_field([], current_tonic)]
 
-    # ── 小节级 LocalField ──
+    # ── Bar-level LocalField delta; keys are bar indices ──
     local_fields: dict[str, list[float]] = {}
-    for b in range(bar_idx + 1):
-        if b in bar_notes and bar_notes[b]:
-            sec_idx = 0
-            for i in range(len(section_boundaries)):
-                if b >= section_boundaries[i]:
-                    sec_idx = i
-            tf = tonic_fields[sec_idx] if sec_idx < len(tonic_fields) else tonic_fields[-1]
+    for b in range(n_bars):
+        if bar_notes.get(b):
+            tf = tonic_fields[bar_to_section[b]]
             delta = compute_local_field(bar_notes[b], current_tonic, tf)
             if delta is not None:
                 local_fields[str(b)] = delta
 
-    # ── 节拍级 BeatField (v0.3.3 新增) ──
+    # ── Beat-level BeatField ──
     beat_fields: dict[str, dict[str, list[float]]] = {}
-    for b in range(bar_idx + 1):
-        if b in beat_notes:
-            bar_beats = {}
-            for pos_in_bar, intervals in beat_notes[b].items():
-                bf = compute_beat_field(intervals, current_tonic)
-                if bf is not None:
-                    bar_beats[str(pos_in_bar)] = bf
-            if bar_beats:
-                beat_fields[str(b)] = bar_beats
+    for b in range(n_bars):
+        bar_beats = {}
+        for pos_in_bar, intervals in beat_notes.get(b, {}).items():
+            bf = compute_beat_field(intervals, current_tonic)
+            if bf is not None:
+                bar_beats[str(pos_in_bar)] = bf
+        if bar_beats:
+            beat_fields[str(b)] = bar_beats
 
     return {
+        'schema_version': 2,
+        'section_boundary_unit': 'token',
+        'local_field_unit': 'bar',
         'tonic_fields': tonic_fields,
-        'section_boundaries': section_boundaries,
+        'section_boundaries': section_token_boundaries,
         'local_fields': local_fields,
         'beat_fields': beat_fields,
     }
