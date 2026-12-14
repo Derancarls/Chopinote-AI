@@ -70,22 +70,22 @@ class TestConvertersSmoke:
         """FastMIDIToREMI 能正常导入。"""
         from chopinote_dataset.fast_converter import FastMIDIToREMI, process_midi_file_fast
         conv = FastMIDIToREMI()
-        assert conv.grid_size == 16
+        assert conv.grid_size == 32
 
     def test_musicxml_converter_import(self):
         from chopinote_dataset.converter import MusicXMLToREMI
         conv = MusicXMLToREMI()
-        assert conv.grid_size == 16
+        assert conv.grid_size == 32
 
     def test_pdmx_converter_import(self):
         from chopinote_dataset.converter import PDMXToREMI
         conv = PDMXToREMI()
-        assert conv.grid_size == 16
+        assert conv.grid_size == 32
 
     def test_midi_converter_import(self):
         from chopinote_dataset.converter import MIDIToREMI
         conv = MIDIToREMI()
-        assert conv.grid_size == 16
+        assert conv.grid_size == 32
 
     def test_fast_converter_synthetic_midi(self, tmp_path):
         """合成一个极简 MIDI 文件，走通 fast 转换管道。"""

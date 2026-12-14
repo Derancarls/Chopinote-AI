@@ -129,7 +129,7 @@ class TestPDMXToREMI:
 
     def test_init(self):
         p = PDMXToREMI()
-        assert p.grid_size == 16
+        assert p.grid_size == 32
 
     def test_empty_data(self):
         p = PDMXToREMI()
