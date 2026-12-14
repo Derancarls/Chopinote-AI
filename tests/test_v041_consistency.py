@@ -21,7 +21,11 @@ from chopinote_abc.scoring import (
 from chopinote_dataset.renderer import REMIToMusicXML
 from chopinote_dataset.tokenizer import REMITokenizer
 from chopinote_model.config import ModelConfig
-from chopinote_model.dataset import _compute_dur_sat_ids
+from chopinote_model.dataset import (
+    _build_ssf_fields,
+    _compute_dur_sat_ids,
+    _compute_measure_ids,
+)
 from chopinote_model.generate import (
     _content_ids_for_state,
     _split_token_bars,
@@ -309,3 +313,47 @@ def test_content_state_blocks_special_and_orphan_tokens(tokenizer):
     assert duration not in note_pending
     assert duration in velocity_seen
     assert duration in rest_pending
+
+
+def test_measure_ids_are_zero_based_and_reset_per_sample():
+    bar = 4
+    sample_a = [1, bar, 10, bar, 11]
+    sample_b = [1, bar, 12, bar, 13]
+    ids_a = _compute_measure_ids(sample_a)
+    ids_b = _compute_measure_ids(sample_b)
+    packed_ids = _compute_measure_ids(sample_a + sample_b)
+
+    assert ids_a == [0, 0, 0, 1, 1]
+    assert ids_b == [0, 0, 0, 1, 1]
+    assert packed_ids[len(sample_a):] == ids_b
+
+
+def test_ssf_local_field_is_expanded_over_its_bar_token_range():
+    tokens = [1, 4, 10, 11, 4, 12, 13, 4, 14]
+    tonic_a = [0.2] * 12
+    tonic_b = [0.4] * 12
+    delta = [0.1] * 12
+    fields = _build_ssf_fields(tokens, {
+        'schema_version': 2,
+        'section_boundary_unit': 'token',
+        'local_field_unit': 'bar',
+        'section_boundaries': [0, 4],
+        'tonic_fields': [tonic_a, tonic_b],
+        'local_fields': {'1': delta},
+    })
+
+    assert torch.allclose(fields[0], torch.tensor(tonic_a))
+    assert torch.allclose(fields[1], torch.tensor(tonic_a))
+    assert torch.allclose(fields[4], torch.tensor([0.5] * 12))
+    assert torch.allclose(fields[4], torch.tensor([0.5] * 12))
+    assert torch.allclose(fields[5], torch.tensor([0.5] * 12))
+    assert torch.allclose(fields[1], torch.tensor(tonic_a))
+    # Bar 1 spans tokens 4..7; its local delta is applied to every token.
+    assert torch.allclose(fields[4], torch.tensor([0.5] * 12))
+    assert torch.allclose(fields[5], torch.tensor([0.5] * 12))
+    assert torch.allclose(fields[6], torch.tensor([0.5] * 12))
+    assert torch.allclose(fields[7], torch.tensor([0.5] * 12))
+
+
+def test_ssf_circular_loss_is_disabled_for_tonic_anchored_fields_by_default():
+    assert ModelConfig().use_circular_ssf_loss is False
