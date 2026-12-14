@@ -168,11 +168,20 @@ def compute_ssf_from_tokens(ids: list[int], sec_data: dict | None,
             beat_fields[str(b)] = bar_beats
 
     return {
-        'schema_version': 2,
+        'schema_version': 3,
         'section_boundary_unit': 'token',
+        'section_start_bar_unit': 'bar',
         'local_field_unit': 'bar',
         'tonic_fields': tonic_fields,
+        # TOKEN offsets of section starts, as supplied by sec_data. Length is
+        # NOT guaranteed to match section_start_bars (offsets that resolve to
+        # the same bar are collapsed), so never zip these two fields.
+        # Retained for token-space slicing only.
         'section_boundaries': section_token_boundaries,
+        # BAR index of the first bar of each section: ascending, always starts
+        # at 0, and index-aligned with tonic_fields. This is the field that
+        # bar-indexed consumers (annotate_function / audit scripts) must read.
+        'section_start_bars': section_start_bars,
         'local_fields': local_fields,
         'beat_fields': beat_fields,
     }

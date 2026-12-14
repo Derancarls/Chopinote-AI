@@ -1,5 +1,6 @@
 """Regression tests for v0.4.1 model/ABC consistency fixes."""
 
+import pytest
 import torch
 
 from chopinote_abc.database import A1DB, A3DB, SectionPlan, SeedContext
@@ -34,6 +35,23 @@ from chopinote_model.generate import (
     _split_token_bars,
 )
 from chopinote_model.model import MusicTransformer
+
+
+def _load_script(name):
+    """Import a standalone script under scripts/ by path.
+
+    scripts/ is not a package, and these scripts import chopinote_* lazily
+    inside main(), so loading by path works regardless of the working
+    directory.
+    """
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / 'scripts' / f'{name}.py'
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _tiny_model(tokenizer, max_seq_len=32):
@@ -375,6 +393,11 @@ def test_ssf_generator_converts_section_token_offsets_to_bar_indices(monkeypatch
     assert len(result['tonic_fields']) == 2
     assert result['tonic_fields'][0][0] == 1.0
     assert result['tonic_fields'][1][7] == 1.0
+    # section_start_bars is the bar-indexed field that annotate_function and
+    # the audit scripts consume; section_boundaries stays token-indexed.
+    assert result['section_start_bars'] == [0, 1]
+    assert result['section_start_bar_unit'] == 'bar'
+    assert result['schema_version'] == 3
 
 
 def test_collate_fills_missing_cadence_side_channel_with_zeros():
@@ -424,6 +447,46 @@ def test_packed_collate_keeps_optional_cadence_aligned():
 
 def test_ssf_circular_loss_is_disabled_for_tonic_anchored_fields_by_default():
     assert ModelConfig().use_circular_ssf_loss is False
+
+
+def test_bar_indexed_consumers_reject_token_only_ssf_schema():
+    """A schema without section_start_bars must fail loudly, not silently.
+
+    Reading section_boundaries (TOKEN offsets) as bar indices collapsed every
+    bar into section 0, so multi-section harmony annotation degraded to a
+    single section without raising.
+    """
+    for name in ('annotate_function', 'audit_fig_func_sample', 'audit_ssf_sample'):
+        module = _load_script(name)
+        with pytest.raises(ValueError, match='section_start_bars'):
+            module._section_start_bars({
+                'tonic_fields': [[0.0] * 12, [1.0] + [0.0] * 11],
+                'section_boundaries': [0, 400],
+                'local_fields': {},
+                'beat_fields': {},
+            })
+
+
+def test_bar_indexed_consumers_map_bars_to_the_right_section():
+    """With section_start_bars present, later bars must reach later sections."""
+    module = _load_script('annotate_function')
+
+    tonic_0 = [0.0] * 12
+    tonic_1 = [1.0] + [0.0] * 11
+    result = module.annotate_from_ssf({
+        'schema_version': 3,
+        'tonic_fields': [tonic_0, tonic_1],
+        'section_boundaries': [0, 400],   # token offsets — must be ignored
+        'section_start_bars': [0, 2],     # bar indices
+        'local_fields': {},
+        'beat_fields': {
+            '0': {'0': tonic_0}, '1': {'0': tonic_0},
+            '2': {'0': tonic_1}, '3': {'0': tonic_1},
+        },
+    })
+
+    assert [entry['bar'] for entry in result['bar_funcs']] == [0, 1, 2, 3]
+    assert module._section_start_bars({'section_start_bars': [0, 2]}) == [0, 2]
 
 
 def test_training_and_inference_use_the_same_functional_ssf_templates():

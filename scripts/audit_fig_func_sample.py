@@ -302,12 +302,32 @@ def classify_ssf_vector_v3(ssf_vec, prev_func=None):
             'best_sim': round(best_sim, 3), 'reason': None}
 
 
+def _section_start_bars(ssf_data: dict) -> list[int]:
+    """First bar index of each section, index-aligned with tonic_fields.
+
+    Mirrors annotate_function._section_start_bars so this audit stays an
+    independent check of the same contract. `section_boundaries` holds TOKEN
+    offsets and must never be compared against bar numbers.
+    """
+    starts = ssf_data.get('section_start_bars')
+    if starts is None:
+        raise ValueError(
+            'SSF data has no section_start_bars (schema_version '
+            f"{ssf_data.get('schema_version', '<missing>')}). "
+            'Regenerate the SSF annotation with scripts/generate_ssf.py.'
+        )
+    starts = sorted({int(b) for b in starts})
+    if not starts or starts[0] != 0:
+        starts = [0] + starts
+    return starts
+
+
 def recompute_func(ssf_data):
     """独立重算 func v3。"""
     tonic_fields = ssf_data.get('tonic_fields', [])
     local_fields = ssf_data.get('local_fields', {})
     beat_fields = ssf_data.get('beat_fields', {})
-    section_boundaries = ssf_data.get('section_boundaries', [0])
+    section_boundaries = _section_start_bars(ssf_data)
 
     section_funcs = []
     for i, tf in enumerate(tonic_fields):
@@ -482,7 +502,15 @@ def main():
         fig_results.append(fig_r)
 
         # Func audit
-        func_r = audit_func(fid, ssf_data, func_data)
+        try:
+            func_r = audit_func(fid, ssf_data, func_data)
+        except ValueError as e:
+            # Schema mismatch (no section_start_bars): the audit cannot run,
+            # so report it instead of skipping the file silently.
+            print(f"  [{i+1}/{args.num_samples}] {fid[:50]}... FUNC AUDIT ERROR: {e}")
+            func_r = {'status': 'error', 'reason': 'schema_mismatch',
+                      'bar_match_rate': 0, 'beat_match_rate': 0,
+                      'section_match': 0, 'issues': [str(e)]}
         func_results.append(func_r)
 
         # Print summary
@@ -563,6 +591,11 @@ def main():
         print(f"  transitions: {r['top_transitions']}")
 
     print("\n✅ 审计完成")
+    schema_errors = sum(1 for r in func_results if r.get('reason') == 'schema_mismatch')
+    if schema_errors:
+        print(f"\n[FATAL] {schema_errors}/{len(func_results)} 个样本因缺少 section_start_bars "
+              f"无法审计。审计结论无效, 请重新生成 SSF 标注。")
+        sys.exit(1)
 
 
 if __name__ == '__main__':

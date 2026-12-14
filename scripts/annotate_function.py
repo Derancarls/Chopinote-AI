@@ -126,6 +126,28 @@ def classify_ssf_vector(
             'best_sim': round(best_sim, 3), 'reason': None}
 
 
+def _section_start_bars(ssf_data: dict) -> list[int]:
+    """Return the first bar index of each section, index-aligned with tonic_fields.
+
+    Only `section_start_bars` (schema_version >= 3) is a bar-indexed field.
+    `section_boundaries` holds TOKEN offsets and must never be compared
+    against bar numbers — doing so silently collapses every bar into
+    section 0, because a token offset always exceeds the bar count.
+    """
+    starts = ssf_data.get('section_start_bars')
+    if starts is None:
+        raise ValueError(
+            'SSF data has no section_start_bars (schema_version '
+            f"{ssf_data.get('schema_version', '<missing>')}). "
+            'Regenerate the SSF annotation with scripts/generate_ssf.py; '
+            'section_boundaries is token-indexed and cannot be used here.'
+        )
+    starts = sorted({int(b) for b in starts})
+    if not starts or starts[0] != 0:
+        starts = [0] + starts
+    return starts
+
+
 def annotate_from_ssf(ssf_data: dict) -> dict:
     """从 SSF 数据标注三粒度功能和声 (v3)。"""
     tonic_fields = ssf_data.get('tonic_fields', [])
@@ -150,7 +172,7 @@ def annotate_from_ssf(ssf_data: dict) -> dict:
     else:
         num_bars = max(1, len(tonic_fields) * 8)
 
-    boundaries = ssf_data.get('section_boundaries', [0])
+    boundaries = _section_start_bars(ssf_data)
 
     for b in range(num_bars):
         # 找该 bar 所属 section 的 TonicField
@@ -394,6 +416,14 @@ def main():
     print(f"  成功: {stats['ok']}")
     print(f"  错误: {stats['error']}")
     print(f"  跳过: {stats['skip']}")
+    if error_samples:
+        print(f"  错误样本: {error_samples[:5]}")
+
+    # A schema mismatch (e.g. SSF data predating section_start_bars) fails
+    # every file. Exit non-zero so an all-error run cannot look like success.
+    if stats['error'] and stats['ok'] == 0:
+        print("\n[FATAL] 全部标注失败, 未写入任何 func 记录。", flush=True)
+        sys.exit(1)
 
 
 def _flush_batch(store, batch: list):

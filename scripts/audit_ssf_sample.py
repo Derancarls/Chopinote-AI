@@ -6,7 +6,7 @@ SSF 标注精度审计 — 随机抽样 10 首，分析 tokens ↔ SSF 一致性
   1. TonicField 是否与段落内音符分布一致
   2. LocalField delta 是否合理 (bar级SSF ≈ TonicField + delta)
   3. BeatField 是否与节拍级音符分布一致
-  4. section_boundaries 是否与 sec 数据对齐
+  4. section_start_bars 是否与 sec 数据对齐
   5. SSF 向量归一化是否正确 (max=1.0)
   6. 稀疏性: LocalField 是否只在有显著偏差时存储
   7. 边界情况: 空小节、单音小节、无音符小节
@@ -109,6 +109,26 @@ def parse_tokens(ids: list[int], tonic_ids: dict, position_ids: dict, note_on_ra
     }
 
 
+def _section_start_bars(ssf_data: dict, num_bars: int = 0) -> list[int]:
+    """First bar index of each section, ascending and starting at 0.
+
+    `section_boundaries` holds TOKEN offsets; comparing it against bar numbers
+    collapses every bar into section 0 because a token offset always exceeds
+    the bar count. Only `section_start_bars` is bar-indexed.
+    """
+    starts = ssf_data.get('section_start_bars')
+    if starts is None:
+        raise ValueError(
+            'SSF data has no section_start_bars (schema_version '
+            f"{ssf_data.get('schema_version', '<missing>')}). "
+            'Regenerate the SSF annotation with scripts/generate_ssf.py.'
+        )
+    starts = sorted({int(b) for b in starts})
+    if not starts or starts[0] != 0:
+        starts = [0] + starts
+    return starts
+
+
 def analyze_one(file_id: str, tokens: list[int], ssf_data: dict, sec_data: dict | None,
                 tonic_ids: dict, position_ids: dict, note_on_range: tuple) -> dict:
     """深度分析单个文件的 SSF 标注质量。"""
@@ -119,7 +139,7 @@ def analyze_one(file_id: str, tokens: list[int], ssf_data: dict, sec_data: dict 
 
     # ── 提取 SSF 数据 ──
     tonic_fields = ssf_data.get('tonic_fields', [])
-    section_boundaries = ssf_data.get('section_boundaries', [0])
+    section_start_bars = _section_start_bars(ssf_data, num_bars)
     local_fields = ssf_data.get('local_fields', {})
     beat_fields = ssf_data.get('beat_fields', {})
 
@@ -129,12 +149,9 @@ def analyze_one(file_id: str, tokens: list[int], ssf_data: dict, sec_data: dict 
     # ═══════════════════════════════════════════════════════════
     # 检查 1: TonicField 与段落音符分布的一致性
     # ═══════════════════════════════════════════════════════════
-    if not section_boundaries:
-        section_boundaries = [0]
-
-    # 补全 section_boundaries
-    if len(section_boundaries) == 1:
-        section_boundaries = section_boundaries + [num_bars]
+    # 补全结尾边界, 便于 sec_end 取值
+    if len(section_start_bars) == 1:
+        section_start_bars = section_start_bars + [num_bars]
 
     # 按节重新计算各 section 的 TonicField
     sections_ok = 0
@@ -142,8 +159,8 @@ def analyze_one(file_id: str, tokens: list[int], ssf_data: dict, sec_data: dict 
     section_details = []
 
     for i in range(sections_total):
-        sec_start = section_boundaries[i] if i < len(section_boundaries) else 0
-        sec_end = section_boundaries[i + 1] if i + 1 < len(section_boundaries) else num_bars
+        sec_start = section_start_bars[i] if i < len(section_start_bars) else 0
+        sec_end = section_start_bars[i + 1] if i + 1 < len(section_start_bars) else num_bars
 
         # 收集该段音符
         sec_intervals = []
@@ -207,8 +224,8 @@ def analyze_one(file_id: str, tokens: list[int], ssf_data: dict, sec_data: dict 
 
             # 找到该 bar 所属 section 的 TonicField
             sec_idx = 0
-            for i in range(len(section_boundaries)):
-                if b >= section_boundaries[i]:
+            for i in range(len(section_start_bars)):
+                if b >= section_start_bars[i]:
                     sec_idx = i
             sec_tf = tonic_fields[sec_idx] if sec_idx < len(tonic_fields) else [0.5] * 12
 
@@ -297,8 +314,11 @@ def analyze_one(file_id: str, tokens: list[int], ssf_data: dict, sec_data: dict 
     }
 
     # ═══════════════════════════════════════════════════════════
-    # 检查 4: section_boundaries 与 sec 数据对齐
+    # 检查 4: section_start_bars 与 sec 数据对齐
     # ═══════════════════════════════════════════════════════════
+    # sec_bars is derived from sec_data's TOKEN offsets here, so it must be
+    # compared against section_start_bars (bar-indexed) — never against
+    # section_boundaries, which is also token-indexed.
     if sec_data:
         sec_boundaries_stored = sec_data.get('section_token_positions', [])
         if sec_boundaries_stored and len(sec_boundaries_stored) > 1:
@@ -319,20 +339,20 @@ def analyze_one(file_id: str, tokens: list[int], ssf_data: dict, sec_data: dict 
                         break
                 sec_bars.append(bar)
 
-            boundaries_match = (sec_bars == section_boundaries[:len(sec_bars)])
+            boundaries_match = (sec_bars == section_start_bars[:len(sec_bars)])
             checks['boundary_alignment'] = {
                 'sec_bars_from_data': sec_bars,
-                'ssf_boundaries': section_boundaries,
+                'ssf_section_start_bars': section_start_bars,
                 'num_sec_boundaries': len(sec_boundaries_stored),
                 'match': boundaries_match,
             }
             if not boundaries_match:
-                issues.append(f"Boundary mismatch: sec={sec_bars}, ssf={section_boundaries[:len(sec_bars)]}")
+                issues.append(f"Boundary mismatch: sec={sec_bars}, ssf={section_start_bars[:len(sec_bars)]}")
         else:
             # sec_data 只有开头边界 → SSF 正确补充了结尾边界，不算 issue
             checks['boundary_alignment'] = {
                 'note': 'sec_data has single boundary, SSF correctly added end boundary',
-                'ssf_boundaries': section_boundaries,
+                'ssf_section_start_bars': section_start_bars,
             }
 
     # ═══════════════════════════════════════════════════════════
@@ -396,9 +416,10 @@ def analyze_one(file_id: str, tokens: list[int], ssf_data: dict, sec_data: dict 
         'num_bars': num_bars,
         'num_notes': len(notes),
         'num_sections': len(tonic_fields),
-        'section_boundaries': section_boundaries,
+        'section_start_bars': section_start_bars,
         'tonic': final_tonic,
         'ssf_version': ssf_data.get('version', 'unknown'),
+        'ssf_schema_version': ssf_data.get('schema_version', 'unknown'),
         'issues': issues,
         'checks': checks,
     }
@@ -458,6 +479,7 @@ def main():
     # 用只读打开, 仅做 point read — 不会触发 cursor assertion
     store = LMDBStore.open(args.lmdb_path, readonly=True, map_size=200 * 1024**3)
     results = []
+    schema_errors = 0
 
     for i, fid in enumerate(sampled):
         try:
@@ -479,8 +501,15 @@ def main():
             print(f"  [{i + 1}/{args.num_samples}] {fid[:50]}... SKIP (no SSF)")
             continue
 
-        result = analyze_one(fid, tokens, ssf_data, sec_data,
-                           tonic_ids, position_ids, note_on_range)
+        try:
+            result = analyze_one(fid, tokens, ssf_data, sec_data,
+                               tonic_ids, position_ids, note_on_range)
+        except ValueError as e:
+            # Schema mismatch (no section_start_bars): the audit cannot run,
+            # so report it instead of skipping the file silently.
+            print(f"  [{i + 1}/{args.num_samples}] {fid[:50]}... AUDIT ERROR: {e}")
+            schema_errors += 1
+            continue
         results.append(result)
 
         n_issues = len(result['issues'])
@@ -555,6 +584,10 @@ def main():
         print(json.dumps(r, indent=2, ensure_ascii=False, default=str)[:3000])
 
     print("\n✅ 审计完成")
+    if schema_errors:
+        print(f"\n[FATAL] {schema_errors}/{len(sampled)} 个样本因缺少 section_start_bars "
+              f"无法审计。审计结论无效, 请重新生成 SSF 标注。")
+        sys.exit(1)
 
 
 if __name__ == '__main__':
