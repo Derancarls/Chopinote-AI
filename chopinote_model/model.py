@@ -706,6 +706,8 @@ class MusicTransformer(nn.Module):
             for cname in range(len(tk.CADENCE_NAMES)):
                 self.cadence_tids.append(tk.encode_token(f'<Cad {tk.CADENCE_NAMES[cname]}>'))
         # DurSat: Position token ID 集合 + Duration token ID→value 映射
+        # v0.4.2: grid_size 32; store the max position for the voice-bias clamp.
+        self.max_grid_position = tk.grid_size - 1
         if self.config.use_dur_sat or self.config.use_voice_bias:
             self.position_tids: set[int] = set()
             self.position_tid_to_value: dict[int, int] = {}
@@ -748,7 +750,7 @@ class MusicTransformer(nn.Module):
 
     def _build_position_ids(self, input_ids,
                             seq_ids: Optional[torch.Tensor] = None):
-        """Return the current 0-15 grid position at every token."""
+        """Return the current grid position (0..grid_size-1) at every token."""
         B, T = input_ids.shape
         position_ids = torch.zeros(
             B, T, dtype=torch.long, device=input_ids.device)
@@ -1017,7 +1019,11 @@ class MusicTransformer(nn.Module):
                     position_ids.unsqueeze(0)
                     if position_ids.ndim == 1 else position_ids
                 )
-            position_ids_full = position_ids_full.clamp(0, 15)
+            # v0.4.2: grid_size is 32 (fixed sixteenth positions); the old
+            # clamp(0, 15) collapsed Position 16-31 onto 15 and broke the
+            # same-position voice bias for 6/4, 4/2 and other long meters.
+            position_ids_full = position_ids_full.clamp(
+                0, self.max_grid_position)
 
             if self.config.use_voice_identity:
                 x = x + self.voice_embedding(voice_ids_full[:, -T:])

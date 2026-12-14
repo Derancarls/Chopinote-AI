@@ -1462,7 +1462,7 @@ def _stage3_iterative_generate_impl(
         model, tokenizer, seed_tokens, a1, a2, a3,
         bar_id, base_temperature, top_k, voice_plan,
         phrase_state, abc_logger=abc_logger, gen_params=gen_params,
-        seed_annotation=seed_annotation,
+        seed_annotation=seed_annotation, form=form,
     )
 
     def _apply_c_fatal_to_retry(attempt_report):
@@ -1498,7 +1498,7 @@ def _stage3_iterative_generate_impl(
             model, tokenizer, seed_tokens, a1, a2, a3,
             bar_id, base_temperature, top_k, voice_plan,
             phrase_state, abc_logger=abc_logger, gen_params=gen_params,
-            seed_annotation=seed_annotation,
+            seed_annotation=seed_annotation, form=form,
         )
 
     _apply_c_fatal_to_retry(report)
@@ -1522,6 +1522,7 @@ def _stage3_generate_once(
     abc_logger=None,
     gen_params: GenerationParams | None = None,
     seed_annotation: dict | None = None,
+    form: str = 'free',
 ) -> tuple[list[int], dict]:
     """单次逐段生成，保持完整 KV 上下文与训练侧信道。"""
     from chopinote_abc.decision import BHardBans, BFeedback, apply_zone_temperature
