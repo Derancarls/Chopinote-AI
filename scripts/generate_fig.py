@@ -55,14 +55,14 @@ def _init_constants():
     global _VOICE_IDS, _BAR_ID, _POS_MIN, _POS_MAX
     global _NOTE_ON_MIN, _NOTE_ON_MAX, _NOTE_ON_ZERO
     from chopinote_dataset.tokenizer import REMITokenizer
-    t = REMITokenizer(16, 8)
+    t = REMITokenizer(32, 8)
     _VOICE_IDS = {t.encode_token(f'<Voice {v}>'): v for v in range(4)}
     _BAR_ID = t.bar_token_id
     note_ids = [t.encode_token(f'<Note_ON {i}>') for i in range(-60, 61)]
     _NOTE_ON_MIN = min(note_ids)
     _NOTE_ON_MAX = max(note_ids)
     _NOTE_ON_ZERO = t.encode_token('<Note_ON 0>')
-    pos_ids = [t.encode_token(f'<Position {i}>') for i in range(16)]
+    pos_ids = [t.encode_token(f'<Position {i}>') for i in range(t.grid_size)]
     _POS_MIN = min(pos_ids)
     _POS_MAX = max(pos_ids)
 

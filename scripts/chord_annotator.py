@@ -305,7 +305,7 @@ def _key_coverage_stats(token_ids: list[int]) -> dict:
     Returns: {'total_bars': int, 'keyless_bars': int, 'keyless_bar_indices': list[int]}
     """
     from chopinote_dataset.tokenizer import REMITokenizer
-    tk = REMITokenizer(grid_size=16, velocity_levels=8)
+    tk = REMITokenizer(grid_size=32, velocity_levels=8)
     bar_id = tk.bar_token_id
 
     total_bars = 0

@@ -113,7 +113,7 @@ def side_channels_from_annotation(
     if bar_figs:
         from chopinote_dataset.tokenizer import REMITokenizer
 
-        tk = REMITokenizer(16, 8)
+        tk = REMITokenizer()
         voice_tids = [tk.encode_token(f'<Voice {v}>') for v in range(4)]
         parsed = {
             int(b): {int(v): int(f) for v, f in vf.items()}

@@ -14,7 +14,7 @@ TOKENS_DIR = os.path.join(BASE, 'data', 'processed', 'tokens')
 sys.path.insert(0, BASE)
 from chopinote_dataset.tokenizer import REMITokenizer
 
-tokenizer = REMITokenizer(grid_size=16, velocity_levels=8)
+tokenizer = REMITokenizer(grid_size=32, velocity_levels=8)
 id_to_token = tokenizer._id_to_token
 
 token_files = sorted(os.listdir(TOKENS_DIR))

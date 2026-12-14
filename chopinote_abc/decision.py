@@ -118,19 +118,23 @@ class BHardBans:
 
     def ban_overflow_durations(self, voice_id: int, cur_pos: int,
                                tokenizer, grid_size: int = 16,
-                               cum_dur: list[int] | None = None):
-        """Rule 1: 禁用会导致 cum_dur + dur > grid_size 的 Duration 值。
+                               cum_dur: list[int] | None = None,
+                               bar_capacity: int | None = None):
+        """Rule 1: 禁用会导致 cum_dur + dur > 小节容量 的 Duration 值。
 
         Args:
             voice_id: 当前声部索引 (0-3)
             cur_pos: 当前 Position 值
             tokenizer: REMITokenizer 实例（用于获取 Duration token ID）
-            grid_size: 小节格位数（默认 16）
+            grid_size: Position/Duration 词表大小（v0.4.2 起不再等于小节容量）
             cum_dur: 四声部累计时长列表，voice_id 为 None 时忽略（向后兼容）
+            bar_capacity: 当前拍号的小节格位数（4/4→16, 6/4→24, 4/2→32）。
+                省略时回退到 grid_size（旧调用方语义）。
         """
         self.duration_overflow.clear()
+        capacity = bar_capacity if bar_capacity is not None else grid_size
         consumed = cum_dur[voice_id] if cum_dur else 0
-        remaining = grid_size - max(cur_pos, consumed)
+        remaining = capacity - max(cur_pos, consumed)
         for dur_val in range(1, grid_size + 1):
             if dur_val > remaining:
                 dur_tid = tokenizer.encode_token(f'<Duration {dur_val}>')
@@ -138,15 +142,17 @@ class BHardBans:
 
     def ban_note_on_if_full(self, voice_id: int, cur_pos: int,
                             tokenizer, grid_size: int = 16,
-                            cum_dur: list[int] | None = None) -> bool:
+                            cum_dur: list[int] | None = None,
+                            bar_capacity: int | None = None) -> bool:
         """Rule 2: 当前剩余空间连 Duration 1 都放不下时，禁止该声部所有 Note_ON。
 
         Returns:
             True 如果 Note_ON 应被全面禁止
         """
+        capacity = bar_capacity if bar_capacity is not None else grid_size
         consumed = cum_dur[voice_id] if cum_dur else 0
-        remaining = grid_size - max(cur_pos, consumed)
-        if cur_pos + 1 > grid_size or remaining <= 0:
+        remaining = capacity - max(cur_pos, consumed)
+        if cur_pos + 1 > capacity or remaining <= 0:
             self.note_on_banned = True
             return True
         self.note_on_banned = False
@@ -154,7 +160,8 @@ class BHardBans:
 
     def ban_bar_if_not_full(self, active_voices: set[int],
                             cum_dur: list[int] | None = None,
-                            grid_size: int = 16) -> bool:
+                            grid_size: int = 16,
+                            bar_capacity: int | None = None) -> bool:
         """Rule 3: 小节活跃声部未满时禁止 Bar token。
 
         只检查当前 bar 内实际出现过的声部（active_voices）。
@@ -169,8 +176,9 @@ class BHardBans:
         if cum_dur is None:
             self.bar_early = False
             return False
+        capacity = bar_capacity if bar_capacity is not None else grid_size
         all_active_full = all(
-            cum_dur[v] >= grid_size - 1 for v in active_voices
+            cum_dur[v] >= capacity - 1 for v in active_voices
         )  # tolerance=1
         if not all_active_full:
             self.bar_early = True

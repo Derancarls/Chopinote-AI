@@ -36,10 +36,12 @@ class FastMIDIToREMI:
     list of (event_type, value) tuples ready for tokenization.
     """
 
-    def __init__(self, grid_size: int = 16, velocity_levels: int = 8):
+    def __init__(self, grid_size: int = 32, velocity_levels: int = 8):
         self.grid_size = grid_size
         self.velocity_levels = velocity_levels
-        self.quarter_per_position = 4.0 / grid_size
+        # v0.4.2: fixed sixteenth-note positions; grid_size only bounds the
+        # Position/Duration vocabulary (see converter._BaseREMI).
+        self.quarter_per_position = 0.25
 
         # Token type constants (matching REMITokenizer)
         self.BAR = '<Bar>'

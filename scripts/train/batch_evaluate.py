@@ -110,7 +110,7 @@ def run_batch_evaluation(
         logger.info('生成侧覆盖: %s', gen_override)
 
     device = next(model.parameters()).device
-    converter = MusicXMLToREMI(grid_size=16, velocity_levels=8)
+    converter = MusicXMLToREMI(grid_size=32, velocity_levels=8)
     os.makedirs(output_dir, exist_ok=True)
     if reward_log_path:
         os.makedirs(os.path.dirname(reward_log_path) or '.', exist_ok=True)

@@ -13,7 +13,7 @@ from collections import Counter
 # ── Tokenizer constants ─────────────────────────────────────
 def _get_constants():
     from chopinote_dataset.tokenizer import REMITokenizer
-    t = REMITokenizer(16, 8)
+    t = REMITokenizer(32, 8)
 
     tonic_ids = {t.encode_token(f'<Tonic {n}>'): n for n in t.TONIC_NAMES}
     voice_ids = {t.encode_token(f'<Voice {v}>'): v for v in range(4)}

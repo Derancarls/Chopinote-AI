@@ -135,7 +135,8 @@ def extract_all_from_score(score, grid_size: int = 16,
     Returns a dict with all extracted data for comparison.
     """
     parts = list(score.parts)
-    quarter_per_position = 4.0 / grid_size
+    # v0.4.2: fixed sixteenth-note positions (see converter).
+    quarter_per_position = 0.25
     all_notes: list[NoteInfo] = []
     contexts: dict[int, MeasureContext] = {}
     rest_counts: dict[int, int] = {}

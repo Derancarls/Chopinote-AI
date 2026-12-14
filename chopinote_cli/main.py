@@ -1448,7 +1448,7 @@ def main():
 
     # -- 第 2 步：解析输入 --------------------------------
     print('[2/4] 解析输入乐谱...')
-    tokenizer = REMITokenizer(grid_size=16, velocity_levels=8)
+    tokenizer = REMITokenizer(grid_size=32, velocity_levels=8)
     all_tokens, metadata = musicxml_to_seed(args.input, tokenizer, model_vocab_size)
 
     # 移除首尾 BOS/EOS 以截取有效内容

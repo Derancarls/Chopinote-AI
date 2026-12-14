@@ -794,10 +794,13 @@ def compare_tokens_to_xml(
                     xml_part_notes.get(part_idx, 0) + 1
                 # Note.onset / Note.duration are in quarterLength units for
                 # every time signature (parser divides by beat_unit and
-                # _convert_score multiplies it back), so both convert to grid
-                # positions with * 4 — grid_size 16 over a 4-quarter bar.
-                pos = max(0, min(15, int(round(n.onset * 4))))
-                dur_pos = max(1, min(16, int(round(n.duration * 4))))
+                # _convert_score multiplies it back). v0.4.2: one grid
+                # position is a fixed sixteenth note, so * 4 converts for any
+                # meter; the clamp is the Position vocabulary bound.
+                pos = max(0, min(tokenizer.grid_size - 1,
+                                 int(round(n.onset * 4))))
+                dur_pos = max(1, min(tokenizer.grid_size,
+                                     int(round(n.duration * 4))))
                 xml_note_keys.append((m.number, pos, int(n.pitch), dur_pos))
 
     result['xml_note_counts'] = dict(xml_part_notes)

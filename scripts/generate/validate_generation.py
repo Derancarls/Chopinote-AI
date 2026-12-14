@@ -254,7 +254,7 @@ def validate_generated_xml(
         {"passed": bool, "checks": dict, "summary": str}
     """
     if tokenizer is None:
-        tokenizer = REMITokenizer(grid_size=16, velocity_levels=8)
+        tokenizer = REMITokenizer(grid_size=32, velocity_levels=8)
 
     if not os.path.isfile(musicxml_path):
         return {

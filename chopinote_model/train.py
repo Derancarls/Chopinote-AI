@@ -425,7 +425,7 @@ class Trainer:
             masked_ids: Optional[set] = None
             if phase.loss_mask is not None:
                 from chopinote_dataset.tokenizer import REMITokenizer
-                t = REMITokenizer(grid_size=16, velocity_levels=8)
+                t = REMITokenizer(grid_size=32, velocity_levels=8)
                 masked_ids = phase.loss_mask.get_masked_token_ids(t)
                 logger.info(f'  屏蔽 token 数: {len(masked_ids)}')
 
@@ -871,7 +871,7 @@ class Trainer:
         """构建 token ID → 类型名映射，用于 per-token-type accuracy 统计。"""
         from chopinote_dataset.tokenizer import REMITokenizer
 
-        tokenizer = REMITokenizer(grid_size=16, velocity_levels=8)
+        tokenizer = REMITokenizer(grid_size=32, velocity_levels=8)
 
         # 自闭合 token（精确匹配）
         exact = {
@@ -1270,7 +1270,7 @@ class Trainer:
         from scripts.train.batch_evaluate import run_batch_evaluation
         from chopinote_dataset.tokenizer import REMITokenizer
 
-        tokenizer = REMITokenizer(grid_size=16, velocity_levels=8)
+        tokenizer = REMITokenizer(grid_size=32, velocity_levels=8)
 
         with open(cfg.eval_seed_list) as f:
             seeds = [line.strip() for line in f
@@ -1368,7 +1368,7 @@ class Trainer:
         )
         from chopinote_dataset.tokenizer import REMITokenizer
 
-        tokenizer = REMITokenizer(grid_size=16, velocity_levels=8)
+        tokenizer = REMITokenizer(grid_size=32, velocity_levels=8)
         pairs = build_preference_dataset(
             str(reward_log.parent), tokenizer,
             data_dir=self.train_config.data_dir,

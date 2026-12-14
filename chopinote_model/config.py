@@ -17,7 +17,7 @@ class ModelConfig:
     # values in legacy checkpoints preserve the old SDPA/inactive-bias behavior
     # during inference.
     behavior_version: int = 1
-    vocab_size: int = 574                     # v0.3.2-gen5: 542 → 574 (per-voice Fig)
+    vocab_size: int = 606                     # v0.4.2: 574 → 606 (grid 32, fixed sixteenth positions)
     d_model: int = 2048
     n_layers: int = 24
     n_heads: int = 32
@@ -87,7 +87,7 @@ class ModelConfig:
 
     # --- 时值饱和度（DurSat） ---
     use_dur_sat: bool = True
-    dur_sat_buckets: int = 17               # 0/16 ~ 16/16
+    dur_sat_buckets: int = 33               # 0/32 ~ 32/32 (grid_size + 1, v0.4.2)
 
     # --- QK-Norm（稳定注意力） ---
     use_qk_norm: bool = True

@@ -164,6 +164,21 @@ class REMITokenizer:
     MAX_SUBTRACKS = 4
     MAX_BEATS = 16
 
+    @staticmethod
+    def bar_capacity(time_signature: str, grid_size: int = 32) -> int:
+        """Number of sixteenth-note positions a bar of this meter holds.
+
+        One position is a fixed 0.25 quarter (v0.4.2), so capacity follows the
+        meter, not grid_size: 4/4 → 16, 6/4 → 24, 4/2 → 32. Clamped to
+        grid_size, the Position vocabulary bound. Unparseable meters fall back
+        to 16 (a 4/4 bar), the historical default.
+        """
+        try:
+            num, den = (int(v) for v in time_signature.split('/', 1))
+            return max(1, min(grid_size, int(round(num * 4 / den / 0.25))))
+        except (ValueError, AttributeError, ZeroDivisionError):
+            return min(grid_size, 16)
+
     # ── 常量列表 ────────────────────────────────────────────
 
     SECTION_NAMES = [
@@ -213,7 +228,12 @@ class REMITokenizer:
         '3/8', '6/8', '9/8', '12/8', '5/8', '7/8',
     ]
 
-    def __init__(self, grid_size: int = 16, velocity_levels: int = 8):
+    def __init__(self, grid_size: int = 32, velocity_levels: int = 8):
+        # grid_size is the number of Position/Duration tokens, NOT the bar
+        # capacity. One position is a fixed sixteenth note (0.25 quarter);
+        # a bar's capacity depends on its time signature (4/4 → 16,
+        # 6/4 → 24, 4/2 → 32). v0.4.2 raised it from 16 to 32 so the longest
+        # supported meter (4/2) fits without truncation.
         self.grid_size = grid_size
         self.velocity_levels = velocity_levels
         self._token_to_id: dict = {}

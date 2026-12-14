@@ -2,7 +2,9 @@
 
 > 已实现功能按版本号记录。Y 增量为大版本（架构/能力升级），Z 增量为小版本（优化/修复）。
 >
-> **当前状态 (2026-12-14)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X` 为活动开发分支。v0.4.0-fix1 已修复推理输出契约、KV cache 因果性、Tonic 渲染、生成侧信道、ABC bar 统计与闭环、框架元数据及 checkpoint 安全加载；v0.4.0-fix2 (`3adcf5ae`) 已提交 voice-bias attention 语义恢复与文档同步；当前工作区完成第二轮全链路审查修复（KV 滚动、DurSat 声部归属、Stage3 重试隔离、内容语法、C 反馈与 MusicXML 审查）。v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
+> **当前状态 (2026-12-14)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X` 为活动开发分支。v0.4.0-fix1 已修复推理输出契约、KV cache 因果性、Tonic 渲染、生成侧信道、ABC bar 统计与闭环、框架元数据及 checkpoint 安全加载；v0.4.0-fix2 (`3adcf5ae`) 已提交 voice-bias attention 语义恢复与文档同步；第二轮全链路审查修复（KV 滚动、DurSat 声部归属、Stage3 重试隔离、内容语法、C 反馈与 MusicXML 审查）已完成；v0.4.2-fix1 (`233f06f`) 修掉空槽凭空生成 Rest 导致的时值抢占；v0.4.2-fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）。v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
+>
+> **一个已勘查未实施的方向**：[Voice 槽由模型自主生成](#待评估voice-槽由模型自主生成方向-a未排期)（序列形态与训练分布对齐）。
 >
 > 当前已知问题见 [`known_issues_v0.4.0.md`](known_issues_v0.4.0.md)。
 
@@ -946,6 +948,144 @@ SSF + Voice + Fig   Voice Splitting ──→ Framework-C.S. ──→ 标注管
 | 6 | **C→B 禁令**: 绝对 MIDI 转主音相对 Note_ON，持久 pitch/interval/octave bans | ✅ |
 | 7 | **框架兼容**: 多 Program Voice→Program 映射、Motif 首音、Fig per-bar reset、旧 checkpoint behavior_version | ✅ |
 | 8 | **回归覆盖**: 228 passed / 45 skipped（CUDA/FP8 项本地跳过） | ✅ |
+
+### v0.4.2-fix1 — 空槽不再凭空生成 Rest（提交 233f06f）
+
+框架在每个 position 为每个声部预留 Voice 槽，模型未出音符的槽原先被补
+`<Rest><Duration>`。这既偏离训练分布（converter 只在声部实际发声处产出 token，
+其 `<Rest>` 来自源谱显式休止符且不带 Voice 标记），又消耗该声部的时值预算：
+`fallback_dur` 最多 4 个 grid 单位，四个凭空的 Rest 就填满 16 格小节，后续
+position 全部被 `remaining <= 0` 跳过。
+
+用 `lucy_seed_C_major_4bar` 第一小节回放到槽循环：修复前只生成 3/7 个音符，
+修复后 7/7，凭空 Rest 从 10 降到 0。模型自己采样的 `<Rest>` 保留。
+
+---
+
+## 待评估：Voice 槽由模型自主生成（方向 A，未排期）
+
+> 状态：**已勘查，未实施**。层次 1（上一条）已修掉时值抢占这一正确性缺陷；
+> 本方向解决的是剩余的**序列形态与训练分布不一致**问题。
+
+### 问题
+
+`A1.build_framework()` 的 `for v in voice_plan` 给每个 position 的每个声部
+无条件插入 `<Voice v>`，而 converter 只在声部实际发声处插入。实测
+（48 小节 sonata，4 声部）：
+
+| | Voice token/小节 | 说明 |
+|---|---|---|
+| 生成侧框架 | **59** | 16 position × 4 声部，占框架总量 71% |
+| 训练侧 seed | **7.8** | 只在发声处出现 |
+
+生成侧是训练侧的 **7.6 倍**。空槽留下连续的
+`<Voice 0><Voice 1><Voice 2><Voice 3>`，而训练数据里 `<Voice v>` 后面总是紧跟
+音符——这个形态在训练分布中不存在。
+
+若 Voice 密度降到训练侧水平，48 小节框架从 3951 降到约 1507 tokens。
+
+### 为什么 A1 拍级规划治不了根
+
+训练侧的 `<Voice v>` 是**结果**：converter 先有音符，按音高分配声部，再插标记。
+生成侧是**计划**：框架必须在模型采样**之前**预插入。A1 无法预知采样结果——
+计划 pos 4 让 V0 发声、模型偏要空着，那个标记仍是空槽。所以"给 A1 补拍级声部
+激活计划"只能减少空槽，不能消除。
+
+### 方向 A：把 Voice 交回模型
+
+框架只预插 `<Position>`，把 Voice 加入内容槽合法 token 集合，由模型决定何时
+切换声部——它是唯一知道"这里要不要放音符"的一方。
+
+已核实的前提：
+
+| 事实 | 位置 | 含义 |
+|------|------|------|
+| Voice **不在** `TokenLossMask` | `config.py` | 模型训练时学过预测 Voice |
+| Voice 在 `framework_token_ids`，权重 `frame_weight=0.1` | `train.py:1030` | 学过但降权，可能需要调权重 |
+| 内容槽 4 种状态的合法集合**均不含** Voice | `generate.py` `_content_ids_for_state` | 当前范式禁止模型输出 Voice |
+
+所以模型**有这个能力**，只是生成时被框架接管了。
+
+### 改动面（实施前需逐项确认）
+
+1. `_content_ids_for_state`：`start` 状态加入 Voice ids
+2. `build_framework`：不再预插 Voice，只保留 Position 与其余框架 token
+3. 生成循环：Voice 从"框架 token 直接 append"改为"模型采样结果"
+4. B1 声部约束：`ban_inactive_voices` / `voice_plan` 过滤改为约束模型输出的 Voice
+5. `bar_cum_dur` / `current_voice`：跟随模型输出的 Voice 而非框架给定的
+6. `frame_weight`：Voice 不再是框架 token，需重新评估其 loss 权重
+7. KV cache 一致性：Voice 位置不再可预测，需重新验证侧信道构造
+
+### 风险
+
+- 模型可能生成不平衡的声部分布（例如全挤在 V0），需 B1 兜底
+- Voice 的 loss 权重从 0.1 提到 1.0 会改变训练动态，需消融验证
+  （`experiments/suites/loss.yaml` 的 `frame_weight_1.0` 可复用）
+- 属于生成范式变更，工作量比层次 1 大一个量级
+
+### 替代方案（均已评估，不推荐）
+
+| 方案 | 结论 |
+|------|------|
+| A1 拍级计划 + 容忍偏差 | 治不了根，猜错的槽仍是空标记 |
+| 保持现状 | 层次 1 已修正确性；空标记只是冗余 token，不再破坏节奏 |
+
+---
+
+## v0.4.2-fix2 — 拍号容量解耦：固定十六分 position（已实施）
+
+### 问题（历史记录）
+
+`converter.quarter_per_position = 4.0 / grid_size` 把 position 时值与 token
+数量绑在一起，隐含"一小节 = 4 quarter"。因此无论 `grid_size` 取多大，
+长于 4/4 的拍号都会截断：
+
+| grid_size | 每 position | 4/4 需要 | 6/4 需要 | 4/2 需要 |
+|---|---|---|---|---|
+| 16 | 十六分 | 16 ✓ | 24 ✗ | 32 ✗ |
+| 32 | 三十二分 | 32 ✓ | 48 ✗ | 64 ✗ |
+| 64 | 六十四分 | 64 ✓ | 96 ✗ | 128 ✗ |
+
+受影响拍号：`5/4` `6/4` `3/2` `4/2` `9/8` `12/8`。converter 与 build_framework
+两侧都截断，所以不是训练/推理不一致，是能力限制。
+
+> 注：曾误判"grid_size=32 即可覆盖全部拍号"，原因是把 position 数量与
+> position 时值混为一谈。该次改动全部回滚后按下面的解法重新实施。
+
+### 解法（已实施）
+
+三件事解耦：
+
+```
+quarter_per_position = 0.25          # 固定十六分音符，不随 grid 变
+grid_size = 32                       # 只控制 Position/Duration 词表大小
+bar_capacity = num * 4 / den / 0.25  # 按拍号算：4/4→16, 6/4→24, 4/2→32
+```
+
+| 改动 | 位置 |
+|------|------|
+| `REMITokenizer.bar_capacity()` 静态方法 | tokenizer.py |
+| qpp 固定 0.25 | converter / renderer / fast_converter / roundtrip_test |
+| grid_size 默认 16→32，vocab 574→606 | tokenizer / config / config.yaml |
+| B1 三个 ban 函数加 `bar_capacity` 参数（省略时回退 grid_size） | decision.py |
+| 生成循环按 TimeSig token 更新容量 | generate.py |
+| 框架 position 数与 A3 bar_fill 按拍号算 | database.py |
+| DurSat 桶 17→33，上限跟随 grid_size | config / dataset / model |
+| 34 处显式 grid_size=16 实例化同步 | 全仓 |
+
+### 验证
+
+- 14 个拍号的 bar_capacity 全部正确（4/2→32 刚好用满）
+- converter 端到端：6/4、4/2、12/8、5/4、9/8 的每个音符都保留，position 不截断
+- 6/4 roundtrip：6 个四分音符铺满 6 quarter
+- 变异检验：把 qpp 改回旧公式，6 个测试准确失败
+- `tests/test_time_signature_capacity.py` 28 个测试
+
+### 代价
+
+- vocab 574→606，旧 checkpoint 失效
+- Position/Duration 语义变化，**LMDB 语料需全部重新标注**
+- DurSat embedding 17→33 桶
 
 ## 第五阶段：训练 (v0.3.5+)
 

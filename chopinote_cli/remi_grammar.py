@@ -199,7 +199,7 @@ def patch_token_sequence(token_ids: list[int], tokenizer) -> list[int]:
     last_vel = 4          # 默认力度（mf）
     last_pos = 0
     bar_id = tokenizer.bar_token_id
-    default_dur = 4       # 默认时值 = 1 拍 (grid=16, dur=4)
+    default_dur = 4       # 默认时值 = 1 拍（固定十六分 grid，dur=4）
 
     for tid in token_ids:
         ts = tokenizer.decode_token(tid)

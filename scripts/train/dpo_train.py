@@ -552,7 +552,7 @@ def main():
     logger.info("模型加载完成。参数量: %d", sum(p.numel() for p in model.parameters()))
 
     # 构建数据集
-    tokenizer = REMITokenizer(grid_size=16, velocity_levels=8)
+    tokenizer = REMITokenizer(grid_size=32, velocity_levels=8)
     pairs = build_preference_dataset(
         args.reward_dir, tokenizer,
         data_dir=args.data_dir,

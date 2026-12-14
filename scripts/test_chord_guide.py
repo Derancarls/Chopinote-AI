@@ -27,7 +27,7 @@ CHORD_PROG = ['<Chord I>', '<Chord IV>', '<Chord V>', '<Chord I>',
 
 def main():
     device = torch.device('cpu')
-    tokenizer = REMITokenizer(grid_size=16, velocity_levels=8)
+    tokenizer = REMITokenizer(grid_size=32, velocity_levels=8)
 
     # Load model
     from chopinote_model.checkpoint import load_checkpoint
@@ -43,7 +43,7 @@ def main():
     print(f"Loaded: step {ckpt['step']}, vocab={config.vocab_size}")
 
     # Tokenize seed
-    conv = MusicXMLToREMI(grid_size=16, velocity_levels=8)
+    conv = MusicXMLToREMI(grid_size=32, velocity_levels=8)
     seed_ids = conv.convert(SEED_XML)
 
     # Inject chord tokens into seed
@@ -105,7 +105,7 @@ def main():
     print(f"Generated: {len(token_ids)} tokens, {bar_gen} bars, {chord_idx} chords injected")
 
     # Render
-    renderer = REMIToMusicXML(grid_size=16, velocity_levels=8)
+    renderer = REMIToMusicXML(grid_size=32, velocity_levels=8)
     renderer.render_from_tokens(token_ids, output_path=OUT)
     print(f"Saved: {OUT}")
 

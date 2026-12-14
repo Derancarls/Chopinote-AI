@@ -40,10 +40,15 @@ def _set_voice(merged: list, idx: int, voice: int):
 class _BaseREMI:
     """三个转换器共享的基类：__init__ + tokenize 包装 + 事件组装。"""
 
-    def __init__(self, grid_size: int = 16, velocity_levels: int = 8):
+    def __init__(self, grid_size: int = 32, velocity_levels: int = 8):
         self.grid_size = grid_size
         self.velocity_levels = velocity_levels
-        self.quarter_per_position = 4.0 / grid_size
+        # v0.4.2: one position is a FIXED sixteenth note. The old formula
+        # 4.0 / grid_size tied the position duration to the token count and
+        # implicitly assumed a 4-quarter bar, so 5/4, 6/4, 9/8, 12/8, 3/2 and
+        # 4/2 were truncated at grid_size - 1 no matter how large grid_size
+        # was. grid_size now only bounds the Position/Duration vocabulary.
+        self.quarter_per_position = 0.25
         self.tokenizer = REMITokenizer(grid_size, velocity_levels)
 
     def _tokenize_events(self, events: list, collect_metadata: bool = False,

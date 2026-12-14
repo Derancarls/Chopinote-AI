@@ -19,7 +19,7 @@ def _init_voice_ids():
     if _VOICE_INITIALIZED:
         return
     from chopinote_dataset.tokenizer import REMITokenizer
-    tk = REMITokenizer(grid_size=16, velocity_levels=8)
+    tk = REMITokenizer(grid_size=32, velocity_levels=8)
     for token_str, token_id in tk._token_to_id.items():
         if token_str.startswith(REMITokenizer.POSITION):
             _VOICE_POSITION_IDS.add(token_id)
@@ -41,7 +41,7 @@ def _init_dursat_ids():
     if _DURSAT_INITIALIZED:
         return
     from chopinote_dataset.tokenizer import REMITokenizer
-    tk = REMITokenizer(grid_size=16, velocity_levels=8)
+    tk = REMITokenizer(grid_size=32, velocity_levels=8)
     for i in range(tk.grid_size):
         tid = tk.encode_token(f'<Position {i}>')
         _DURSAT_POSITION_IDS.add(tid)
@@ -75,6 +75,10 @@ def _compute_dur_sat_ids(tokens: list[int], bar_token_id: int = 4) -> list[int]:
     避免使用上一位置的声部状态。Voice token 也记录该声部自己的 bucket。
     """
     _init_dursat_ids()
+    from chopinote_dataset.tokenizer import REMITokenizer
+    # Bucket ceiling follows grid_size (v0.4.2: 16 → 32); must match
+    # ModelConfig.dur_sat_buckets.
+    max_bucket = REMITokenizer().grid_size
     result = [0] * len(tokens)
     cum_dur = [0, 0, 0, 0]
     current_voice = 0
@@ -99,12 +103,12 @@ def _compute_dur_sat_ids(tokens: list[int], bar_token_id: int = 4) -> list[int]:
                     break
                 except ValueError:
                     continue
-            result[i] = min(cum_dur[position_voice], 16)
+            result[i] = min(cum_dur[position_voice], max_bucket)
         else:
             for v, voice_tid in enumerate(_DURSAT_VOICE_TIDS):
                 if tid == voice_tid:
                     current_voice = v
-                    result[i] = min(cum_dur[v], 16)
+                    result[i] = min(cum_dur[v], max_bucket)
                     break
         # Duration token
         dur_val = _DURSAT_DUR_TID_TO_VAL.get(tid, 0)
@@ -160,6 +164,10 @@ def _compute_fig_ids(tokens: list[int], fig_data: Optional[dict],
     类 voice_count_ids — 侧信道注入，不走 token stream。
     """
     _init_dursat_ids()
+    from chopinote_dataset.tokenizer import REMITokenizer
+    # Bucket ceiling follows grid_size (v0.4.2: 16 → 32); must match
+    # ModelConfig.dur_sat_buckets.
+    max_bucket = REMITokenizer().grid_size
     result = [0] * len(tokens)
     if fig_data is None:
         return result
@@ -283,7 +291,7 @@ def _get_tonic_token_map() -> dict[int, int]:
         return _TONIC_TOKEN_MAP
 
     from chopinote_dataset.tokenizer import REMITokenizer
-    tk = REMITokenizer(grid_size=16, velocity_levels=8)
+    tk = REMITokenizer(grid_size=32, velocity_levels=8)
     mapping = {}
     for token_str, token_id in tk._token_to_id.items():
         if token_str.startswith('<Tonic ') and token_str.endswith('>'):

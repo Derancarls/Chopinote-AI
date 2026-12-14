@@ -23,7 +23,7 @@ dataset:
 
     # REMI转换配置
     remi:
-      grid_size: 16
+      grid_size: 32
       velocity_levels: 8
       include_articulations: true
       include_dynamics: true

@@ -60,7 +60,7 @@ def main():
     token_dir.mkdir(parents=True, exist_ok=True)
     meta_dir.mkdir(parents=True, exist_ok=True)
 
-    conv = MusicXMLToREMI(grid_size=16, velocity_levels=8)
+    conv = MusicXMLToREMI(grid_size=32, velocity_levels=8)
     all_files = []
     converted = 0
     skipped = 0

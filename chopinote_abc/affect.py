@@ -106,7 +106,7 @@ _INTERVAL_DISSONANCE = {
     12: 0.0,         # octave
 }
 
-# 节拍位权重 (grid_size=16: 0=downbeat, 4/8/12=beats)
+# 节拍位权重 (grid_size=32: 0=downbeat, 4/8/12=beats)
 _BEAT_WEIGHTS = {0: 1.0, 4: 0.6, 8: 1.0, 12: 0.6}
 
 # 调号亮度: 升号数 → [0,1]

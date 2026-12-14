@@ -396,7 +396,7 @@ def analyze_tokens_more():
     sys.path.insert(0, os.path.join(BASE))
     from chopinote_dataset.tokenizer import REMITokenizer
 
-    tokenizer = REMITokenizer(grid_size=16, velocity_levels=8)
+    tokenizer = REMITokenizer(grid_size=32, velocity_levels=8)
 
     # Build reverse vocabulary: id -> token string
     id_to_token = {v: k for k, v in tokenizer.vocab.items()}

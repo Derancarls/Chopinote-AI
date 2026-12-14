@@ -819,6 +819,8 @@ class MusicTransformer(nn.Module):
         """
         B, T = input_ids.shape
         dur_sat_ids = torch.zeros(B, T, dtype=torch.long, device=input_ids.device)
+        # Bucket ceiling follows grid_size (v0.4.2: 16 → 32).
+        max_bucket = self.config.dur_sat_buckets - 1
         for b in range(B):
             cum_dur = [0, 0, 0, 0]
             current_voice = 0
@@ -861,12 +863,12 @@ class MusicTransformer(nn.Module):
                                 break
                         if found_voice:
                             break
-                    dur_sat_ids[b, t] = min(cum_dur[position_voice], 16)
+                    dur_sat_ids[b, t] = min(cum_dur[position_voice], max_bucket)
                 else:
                     for v, voice_tid in enumerate(self.voice_tids):
                         if tid == voice_tid:
                             current_voice = v
-                            dur_sat_ids[b, t] = min(cum_dur[v], 16)
+                            dur_sat_ids[b, t] = min(cum_dur[v], max_bucket)
                             break
                 # Duration token: 累计时值
                 dur_val = self.dur_tid_to_value.get(tid, 0)

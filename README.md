@@ -276,7 +276,7 @@ flowchart LR
 
 ---
 
-## Token Vocabulary (REMI v4, 574 tokens)
+## Token Vocabulary (REMI v4, 606 tokens)
 
 | Category | Count | Details |
 |----------|-------|---------|
@@ -284,17 +284,17 @@ flowchart LR
 | Structure | 23 | Bar, SecSum, 21 section types (exposition, development, theme1, …) |
 | Tonic | 12 | `<Tonic C>` ~ `<Tonic B>` |
 | Voice | 4 | SATB (`<Voice 0>` ~ `<Voice 3>`) |
-| Position | 16 | Grid positions |
+| Position | 32 | Fixed sixteenth-note positions (bar capacity follows the meter) |
 | Note_ON | 121 | Tonic-relative intervals −60 ~ +60 |
 | Velocity | 8 | Velocity levels |
-| Duration | 16 | Semiquaver durations |
+| Duration | 32 | Sixteenth-note units (1–32) |
 | Program | 172 | 43 programs × 4 subtracks |
 | TimeSig | 14 | Time signatures |
 | Tempo | 22 | Tempo markings |
 | Figuration | 44 | Per-voice `<FigV0 …>` ~ `<FigV3 …>` (11 types each) |
 | Cadence | 6 | 5 types + none |
-| Markings | 45 | Clef, dynamic, hairpin, articulation, ornament, pedal, slur |
-| Other | 67 | Rest, Beat, Tuplet, Octave, Arpeggio, Bass, Repeat, Jump, GraceNote |
+| Markings | 44 | Clef, dynamic, hairpin, articulation, ornament, pedal, slur |
+| Other | 68 | Rest, Beat, Tuplet, Octave, Arpeggio, Bass, Repeat, Jump, GraceNote |
 
 **Removed from v0.2.x**: Key tokens, Anticipate tokens, Chord (func/7th/Inv) tokens, unused Program tokens — replaced by SSF, Voice, Tonic, Figuration, Cadence.
 
@@ -309,7 +309,7 @@ flowchart LR
 | Attention heads | 32 |
 | d_model | 2048 |
 | d_ff | 8192 |
-| Vocab size | **574** |
+| Vocab size | **606** |
 | Context length | 4096 tokens |
 | Position encoding | RoPE |
 | Precision | BF16 training, FP8/BF16 inference |
@@ -356,6 +356,7 @@ The per-component design notes from v0.3.x (SSF encoding, voice slicing, figurat
 | **v0.3.3** | BeatField (3-granularity SSF), functional harmony 3-granularity |
 | **v0.3.4** | Hand-aware four-voice split, Cadence side-channel, LMDB, training optimizations |
 | **v0.4.0** | Correct inference contract, Tonic rendering, full KV/side-channel context, ABC feedback, attention-level voice bias |
+| **v0.4.2** | Empty slots no longer invent rests; fixed sixteenth-note positions, grid 32, all 14 meters supported (606 vocab) |
 
 ---
 
@@ -637,7 +638,7 @@ flowchart LR
 | 注意力头 | 32 |
 | d_model | 2048 |
 | d_ff | 8192 |
-| 词表 | **574** |
+| 词表 | **606** |
 | 上下文长度 | 4096 token |
 | 位置编码 | RoPE |
 | 精度 | BF16 训练，FP8/BF16 推理 |
@@ -655,6 +656,7 @@ flowchart LR
 | **v0.3.3** | BeatField 三粒度 SSF，功能化和声三粒度 |
 | **v0.3.4** | 手感知四声部拆分，Cadence 侧信道，LMDB，训练优化代码 |
 | **v0.4.0** | 推理返回契约，Tonic 渲染，完整 KV/侧信道上下文，ABC 反馈，attention 级 voice bias |
+| **v0.4.2** | 空槽不再凭空补休止符；position 固定十六分音符，grid 32，14 个拍号全支持（606 词表） |
 
 ---
 

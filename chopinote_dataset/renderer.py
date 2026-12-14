@@ -5,7 +5,7 @@ Independent from converter and generation — only depends on tokenizer for deto
 
 Usage:
     from chopinote_dataset.renderer import REMIToMusicXML
-    renderer = REMIToMusicXML(grid_size=16, velocity_levels=8)
+    renderer = REMIToMusicXML(grid_size=32, velocity_levels=8)
     score = renderer.render(events)
     renderer.write(events, 'output.musicxml')
 """
@@ -64,13 +64,15 @@ _KEY_SIG_ALTER: dict[int, dict[str, int]] = {
 class REMIToMusicXML:
     """REMI token events → music21 Score → MusicXML."""
 
-    def __init__(self, grid_size: int = 16, velocity_levels: int = 8):
+    def __init__(self, grid_size: int = 32, velocity_levels: int = 8):
         self.grid_size = grid_size
         self.velocity_levels = velocity_levels
-        self.quarter_per_position = 4.0 / grid_size
+        # v0.4.2: one position is a fixed sixteenth note, matching the
+        # converter. grid_size only bounds the Position/Duration vocabulary.
+        self.quarter_per_position = 0.25
         self.tokenizer = REMITokenizer(grid_size, velocity_levels)
-        # Divisions per quarter note for raw MusicXML output.
-        # grid_size=16 → 4 divisions/quarter, so each position step = 1 division.
+        # Divisions per quarter note for raw MusicXML output:
+        # 4 divisions/quarter, so each position step = 1 division.
         self.raw_divisions = int(1.0 / self.quarter_per_position)
 
     # ── Public API ──────────────────────────────────────────────
@@ -119,7 +121,7 @@ class REMIToMusicXML:
 
         part_keys = sorted(parsed['parts'].keys())
         total_measures = parsed['total_measures']
-        divisions = self.raw_divisions  # e.g. 4 for grid_size=16
+        divisions = self.raw_divisions  # e.g. 4 for grid_size=32
 
         # ── Part list ──
         part_list = ET.SubElement(root, 'part-list')

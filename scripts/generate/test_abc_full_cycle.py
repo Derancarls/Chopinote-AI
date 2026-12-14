@@ -48,7 +48,7 @@ def main():
 
     # Convert seed
     print(f'\n[2/4] 转换 seed...')
-    converter = MusicXMLToREMI(grid_size=16, velocity_levels=8)
+    converter = MusicXMLToREMI(grid_size=32, velocity_levels=8)
     seed_tokens = converter.convert(SEED_XML)
     seed_bars = seed_tokens.count(tok.bar_token_id)
     print(f'  Seed: {len(seed_tokens)} tokens, {seed_bars} bars')

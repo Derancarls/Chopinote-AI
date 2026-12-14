@@ -416,11 +416,10 @@ class A1DB:
                         self.cadence_markers[global_bar] = effective_cadence
 
                 # ── Position → 内容槽 ──
-                num, den = (int(v) for v in timesig.split('/', 1))
-                positions = max(1, min(
-                    tokenizer.grid_size,
-                    int(round(num * tokenizer.grid_size / den)),
-                ))
+                # v0.4.2: capacity follows the meter (fixed sixteenth-note
+                # positions), not num * grid_size / den which assumed a
+                # 4-quarter bar and truncated 6/4, 12/8, 4/2 at grid_size.
+                positions = tokenizer.bar_capacity(timesig, tokenizer.grid_size)
                 for pos in range(positions):
                     pos_tid = tokenizer.encode_token(
                         f'{tokenizer.POSITION} {pos}>')
@@ -765,7 +764,9 @@ class A3DB:
         _VOICE_PREFIX = tokenizer.VOICE
         _DUR_PREFIX = tokenizer.DURATION
         _BAR_STR = tokenizer.BAR
-        grid_size = tokenizer.grid_size
+        # Capacity follows the meter carried by this bar's TimeSig token
+        # (v0.4.2); grid_size is only the vocabulary bound.
+        bar_capacity = min(tokenizer.grid_size, 16)
         cum_dur = [0, 0, 0, 0]
         current_voice = 0
         current_position = 0
@@ -775,6 +776,9 @@ class A3DB:
             if ts == _BAR_STR:
                 cum_dur = [0, 0, 0, 0]
                 current_position = 0
+            elif ts.startswith(tokenizer.TIMESIG):
+                bar_capacity = tokenizer.bar_capacity(
+                    ts[len(tokenizer.TIMESIG) + 1:-1], tokenizer.grid_size)
             elif ts.startswith(_VOICE_PREFIX):
                 try:
                     current_voice = int(ts.split(' ')[1].rstrip('>'))
@@ -793,10 +797,10 @@ class A3DB:
                     dur_val = 0
                 cum_dur[current_voice] = max(
                     cum_dur[current_voice], current_position) + dur_val
-                if cum_dur[current_voice] > grid_size + 2:
+                if cum_dur[current_voice] > bar_capacity + 2:
                     overflows += 1
         stats.total_duration = float(max(cum_dur))
-        stats.bar_fill_ratio = stats.total_duration / grid_size if grid_size > 0 else 0.0
+        stats.bar_fill_ratio = stats.total_duration / bar_capacity if bar_capacity > 0 else 0.0
         stats.duration_overflow = overflows > 0
 
         self.bar_log.append(stats)

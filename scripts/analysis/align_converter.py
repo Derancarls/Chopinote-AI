@@ -40,7 +40,7 @@ def coverage_report() -> dict:
     通过扫描每个转换器的源码查找 REMITokenizer.<TOKEN> 及 self/空字符串引用。
     注意: _BaseREMI 中的 token 引用在子类 scan 中也可能被间接覆盖。
     """
-    tokenizer = REMITokenizer(16, 8)
+    tokenizer = REMITokenizer(32, 8)
 
     token_types = {}
     for attr in dir(tokenizer):
@@ -110,7 +110,7 @@ def print_coverage_report():
     report = coverage_report()
 
     # Get token types from coverage_report
-    tokenizer = REMITokenizer(16, 8)
+    tokenizer = REMITokenizer(32, 8)
     token_types = {}
     for attr in dir(tokenizer):
         if attr.isupper() and not attr.startswith('_'):

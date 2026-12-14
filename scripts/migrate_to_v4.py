@@ -23,7 +23,7 @@ from chopinote_dataset.tokenizer import REMITokenizer
 class OldTokenizer:
     """v0.2.x 929-token vocab, frozen for migration only."""
 
-    def __init__(self, grid_size=16, velocity_levels=8):
+    def __init__(self, grid_size=32, velocity_levels=8):
         self.grid_size = grid_size
         self.velocity_levels = velocity_levels
         self._t2i = {}
@@ -248,7 +248,7 @@ def main():
     print(f"文件总数: {len(all_files)}")
 
     old_tok = OldTokenizer(16, 8)
-    new_tok = REMITokenizer(16, 8)
+    new_tok = REMITokenizer(32, 8)
 
     tasks = [(f, args.output_dir, old_tok, new_tok, args.dry_run) for f in all_files]
 

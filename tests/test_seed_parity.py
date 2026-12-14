@@ -29,7 +29,7 @@ def tokenizer():
     module = importlib.util.module_from_spec(spec)
     sys.modules['chopinote_dataset.tokenizer'] = module
     spec.loader.exec_module(module)
-    return module.REMITokenizer(grid_size=16, velocity_levels=8)
+    return module.REMITokenizer()
 
 
 def _load_script(name: str):

@@ -105,7 +105,7 @@ _tokenizer_instance = None
 def _get_tokenizer() -> REMITokenizer:
     global _tokenizer_instance
     if _tokenizer_instance is None:
-        _tokenizer_instance = REMITokenizer(grid_size=16, velocity_levels=8)
+        _tokenizer_instance = REMITokenizer(grid_size=32, velocity_levels=8)
     return _tokenizer_instance
 
 

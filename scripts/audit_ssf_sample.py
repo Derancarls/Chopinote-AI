@@ -435,7 +435,7 @@ def main():
     from chopinote_dataset.lmdb_store import LMDBStore
     from chopinote_dataset.tokenizer import REMITokenizer
 
-    t = REMITokenizer(16, 8)
+    t = REMITokenizer(32, 8)
 
     # 准备 token ID 映射
     tonic_ids = {}

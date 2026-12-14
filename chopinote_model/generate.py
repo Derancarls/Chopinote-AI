@@ -1679,6 +1679,12 @@ def _stage3_generate_once(
         section_token_buffer: list[int] = []
         bar_cum_dur = [0, 0, 0, 0]
         current_position_value = 0
+        # Bar capacity follows the meter (v0.4.2): 4/4 → 16, 6/4 → 24, 4/2 → 32.
+        # Updated when a TimeSig framework token passes; seed bars use the
+        # seed's own meter.
+        bar_capacity = tokenizer.bar_capacity(
+            getattr(current_section, 'time_signature', None) or '4/4',
+            tokenizer.grid_size)
         temperature = gen_params.temperature
         aborted = False
         retry_requested = False
@@ -1857,6 +1863,11 @@ def _stage3_generate_once(
                         current_position_value = int(fw_ts.split(' ')[1].rstrip('>'))
                     except (IndexError, ValueError):
                         current_position_value = 0
+                elif fw_ts.startswith(tokenizer.TIMESIG):
+                    # Meter change: recompute the bar's position capacity.
+                    bar_capacity = tokenizer.bar_capacity(
+                        fw_ts[len(tokenizer.TIMESIG) + 1:-1],
+                        tokenizer.grid_size)
                 fw_idx += 1
                 continue
 
@@ -1877,12 +1888,12 @@ def _stage3_generate_once(
 
                 hard_bans.ban_overflow_durations(
                     current_voice, current_position_value, tokenizer,
-                    tokenizer.grid_size, bar_cum_dur)
+                    tokenizer.grid_size, bar_cum_dur, bar_capacity=bar_capacity)
                 voice_full = hard_bans.ban_note_on_if_full(
                     current_voice, current_position_value, tokenizer,
-                    tokenizer.grid_size, bar_cum_dur)
+                    tokenizer.grid_size, bar_cum_dur, bar_capacity=bar_capacity)
 
-                remaining = tokenizer.grid_size - max(
+                remaining = bar_capacity - max(
                     current_position_value, bar_cum_dur[current_voice])
                 if remaining <= 0:
                     # The fixed framework still contains this Voice marker, but

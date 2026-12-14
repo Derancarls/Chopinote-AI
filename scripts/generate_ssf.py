@@ -205,7 +205,7 @@ def _get_tonic_ids() -> dict[int, str]:
     if _tonic_ids_cache is not None:
         return _tonic_ids_cache
     from chopinote_dataset.tokenizer import REMITokenizer
-    t = REMITokenizer(16, 8)
+    t = REMITokenizer(32, 8)
     mapping = {}
     for name in t.TONIC_NAMES:
         tid = t.encode_token(f'<Tonic {name}>')
@@ -219,7 +219,7 @@ def _get_position_ids() -> dict[int, int]:
     if _position_ids_cache is not None:
         return _position_ids_cache
     from chopinote_dataset.tokenizer import REMITokenizer
-    t = REMITokenizer(16, 8)
+    t = REMITokenizer(32, 8)
     mapping = {}
     for i in range(t.grid_size):
         tid = t.encode_token(f'<Position {i}>')
@@ -231,7 +231,7 @@ def _get_position_ids() -> dict[int, int]:
 def _init_note_on_range():
     global _NOTE_ON_MIN, _NOTE_ON_MAX, _NOTE_ON_ZERO
     from chopinote_dataset.tokenizer import REMITokenizer
-    t = REMITokenizer(16, 8)
+    t = REMITokenizer(32, 8)
     ids = [t.encode_token(f'<Note_ON {i}>') for i in range(-60, 61)]
     _NOTE_ON_MIN = min(ids)
     _NOTE_ON_MAX = max(ids)

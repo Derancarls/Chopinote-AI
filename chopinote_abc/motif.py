@@ -415,9 +415,10 @@ def render_dna_to_tokens(
         else:
             tokens.append(tokenizer.encode_token(f'<Velocity {velocity}>'))
 
-        # Duration: rhythm 值映射到 grid 单位 (1 beat ≈ grid_size/4 = 4)
+        # Duration: rhythm 值（quarter 单位）映射到 grid 单位。
+        # v0.4.2 起 1 grid = 固定十六分音符（0.25 quarter），1 beat = 4 grid。
         dur_val = dna.rhythm[i] if i < len(dna.rhythm) else 1.0
-        dur_grid = max(1, min(16, round(dur_val * 4)))
+        dur_grid = max(1, min(tokenizer.grid_size, round(dur_val * 4)))
         tokens.append(tokenizer.encode_token(f'<Duration {dur_grid}>'))
 
     return tokens
