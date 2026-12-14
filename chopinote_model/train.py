@@ -465,6 +465,8 @@ class Trainer:
                 with autocast('cuda', dtype=torch.bfloat16):
                     # ── 多任务 forward ────────────────────────────
                     model_kwargs = {}
+                    if 'measure_ids' in batch:
+                        model_kwargs['measure_ids'] = batch['measure_ids'].to(self.device)
                     if model.config.use_ssf and 'ssf_fields' in batch:
                         model_kwargs['ssf_fields'] = batch['ssf_fields'].to(self.device)
                     if model.config.use_voice_count and 'voice_count_ids' in batch:
@@ -1382,6 +1384,8 @@ class Trainer:
 
                 # 传递 section / voice / measure_in_section 数据
                 model_kwargs = {}
+                if 'measure_ids' in batch:
+                    model_kwargs['measure_ids'] = batch['measure_ids'].to(self.device)
                 if self.model_config.use_ssf and 'ssf_fields' in batch:
                     model_kwargs['ssf_fields'] = batch['ssf_fields'].to(self.device)
                 if self.model_config.use_voice_count and 'voice_count_ids' in batch:
