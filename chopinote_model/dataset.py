@@ -216,10 +216,12 @@ def _ssf_from_func_id(func_id: int, ssf_dim: int = 12) -> list[float]:
     """
     templates = {
         0: [0.5] * 12,
-        1: [1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0],  # I: C-E-G
-        2: [1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0],  # IV: C-F-A
-        3: [0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 1],  # V7: D-F-G-B
-        4: [1, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0],  # V/V: D-F#-A-C
+        # Keep these templates numerically identical to
+        # scripts/annotate_function.py::FUNCTION_TEMPLATES.
+        1: [1.0, 0.0, 0.1, 0.0, 0.8, 0.0, 0.0, 0.8, 0.0, 0.1, 0.0, 0.0],
+        2: [0.6, 0.0, 0.1, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.8, 0.0, 0.1],
+        3: [0.1, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.1, 0.0, 0.7],
+        4: [0.5, 0.0, 0.1, 0.0, 0.1, 1.0, 0.0, 0.0, 0.7, 0.1, 0.0, 0.0],
     }
     value = templates.get(int(func_id), templates[0])
     if ssf_dim == 12:
