@@ -386,6 +386,108 @@ def _bar_note_intervals(tokens: list[int], tokenizer) -> dict[int, list[int]]:
     return result
 
 
+class VoicePitchTracker:
+    """Per-voice pitch history for the ABC modules that need it.
+
+    ContourBias wants the previous two notes of every voice;
+    AffectCalculator wants a bar's note intervals, beat positions and
+    durations. Generation had neither, which is why those modules could not
+    be wired. The tracker is fed one token at a time as the sampler emits
+    them, and exposes a per-bar summary when a bar closes.
+
+    State is deliberately explicit rather than derived by re-parsing
+    all_tokens: the sampler needs the previous note of the *other* voices
+    while it is still inside a bar, before that bar is complete.
+    """
+
+    def __init__(self, tokenizer, max_voices: int = 4):
+        self._tk = tokenizer
+        self._max_voices = max_voices
+        self._note_prefix = tokenizer.NOTE_ON
+        self._dur_prefix = tokenizer.DURATION
+        self._pos_prefix = tokenizer.POSITION
+        self._voice_prefix = tokenizer.VOICE
+        self.reset()
+
+    def reset(self) -> None:
+        self._current_voice = 0
+        self._current_position = 0
+        self._pending: list[tuple[int, int, int]] = []  # (interval, pos, dur)
+        self._pending_interval: int | None = None
+        self._pending_position = 0
+        # voice -> (prev_interval, prev_prev_interval)
+        self._history: dict[int, tuple[int, int | None]] = {}
+        self._bar_notes: list[tuple[int, int, int]] = []
+
+    def feed(self, tid: int) -> None:
+        """Consume one generated or framework token."""
+        if tid == self._tk.bar_token_id:
+            self._flush_pending()
+            self._bar_notes = []
+            self._current_position = 0
+            return
+
+        ts = self._tk.decode_token(tid)
+        if ts.startswith(self._voice_prefix):
+            try:
+                v = int(ts[len(self._voice_prefix) + 1:-1])
+            except ValueError:
+                return
+            if 0 <= v < self._max_voices:
+                self._current_voice = v
+            return
+        if ts.startswith(self._pos_prefix):
+            try:
+                self._current_position = int(ts[len(self._pos_prefix) + 1:-1])
+            except ValueError:
+                self._current_position = 0
+            return
+        if ts.startswith(self._note_prefix):
+            try:
+                self._pending_interval = int(ts[len(self._note_prefix) + 1:-1])
+            except ValueError:
+                self._pending_interval = None
+            self._pending_position = self._current_position
+            return
+        if ts.startswith(self._dur_prefix):
+            try:
+                dur = int(ts[len(self._dur_prefix) + 1:-1])
+            except ValueError:
+                dur = 1
+            self._flush_pending(dur)
+
+    def _flush_pending(self, duration: int = 0) -> None:
+        if self._pending_interval is None:
+            return
+        interval = self._pending_interval
+        self._pending_interval = None
+        voice = self._current_voice
+        prev = self._history.get(voice, (None, None))[0]
+        self._history[voice] = (interval, prev)
+        if duration > 0:
+            self._bar_notes.append((interval, self._pending_position, duration))
+
+    def prev_notes(self) -> dict[int, int]:
+        """{voice: most recent interval} for ContourBias."""
+        return {v: h[0] for v, h in self._history.items()}
+
+    def prev_prev_notes(self) -> dict[int, int]:
+        """{voice: second most recent interval} for ContourBias."""
+        return {v: h[1] for v, h in self._history.items() if h[1] is not None}
+
+    def bar_summary(self) -> tuple[list[int], list[int], list[int]]:
+        """(note_intervals, beat_positions, durations) for AffectCalculator."""
+        return (
+            [n[0] for n in self._bar_notes],
+            [n[1] for n in self._bar_notes],
+            [n[2] for n in self._bar_notes],
+        )
+
+    @property
+    def current_voice(self) -> int:
+        return self._current_voice
+
+
 def _build_inference_conditioning(
     tokens: list[int],
     tokenizer,
