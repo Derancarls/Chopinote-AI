@@ -346,7 +346,9 @@ def _func_category(func: str | None) -> int:
         return 4  # secondary dominant / applied function
     if func in ('V', 'v', 'V7', 'vii', 'vii°', 'vii°7'):
         return 3
-    if func.startswith(('IV', 'iv', 'ii', 'ii°', 'N', 'It6', 'Fr6', 'Ger6')):
+    if func.startswith(('iv', 'It6', 'Fr6', 'Ger6')):
+        return 4
+    if func.startswith(('IV', 'ii', 'ii°', 'N')):
         return 2
     if func.startswith(('I', 'i', 'vi', 'VI', 'iii', 'III')):
         return 1
