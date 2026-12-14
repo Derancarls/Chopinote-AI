@@ -222,12 +222,12 @@ All feature embeddings are **zero-initialized** — they start as identity and g
 
 ### 7. Figuration Encoding — 11 Piano Textures
 
-Piano-specific figuration types are explicitly encoded rather than left for the model to infer:
+Piano-specific figuration types are explicitly encoded rather than left for the model to infer. Each is emitted per voice as `<FigV{voice} {type}>`:
 
 ```
-Alberti bass  ·  Arpeggio  ·  Broken chord  ·  Chordal  ·  Octave
-Scale  ·  Tremolo  ·  Trill  ·  Repeated notes
-Melody + accompaniment  ·  Polyphonic
+Block chords  ·  Alberti bass  ·  Arpeggio  ·  Stride  ·  Octave tremolo
+Walking bass  ·  Countermelody  ·  Pedal point  ·  Waltz
+Broken octave  ·  Tremolo
 ```
 
 ### 8. Cadence Awareness — 5 Types
@@ -276,25 +276,25 @@ flowchart LR
 
 ---
 
-## Token Vocabulary (REMI v4, 542 tokens)
+## Token Vocabulary (REMI v4, 574 tokens)
 
 | Category | Count | Details |
 |----------|-------|---------|
 | Special | 4 | PAD, BOS, EOS, MASK |
-| Structure | 3 | Bar, Section, SecSum |
+| Structure | 23 | Bar, SecSum, 21 section types (exposition, development, theme1, …) |
 | Tonic | 12 | `<Tonic C>` ~ `<Tonic B>` |
 | Voice | 4 | SATB (`<Voice 0>` ~ `<Voice 3>`) |
 | Position | 16 | Grid positions |
-| Note_ON | 96 | 12 pitch classes × 8 octaves |
+| Note_ON | 121 | Tonic-relative intervals −60 ~ +60 |
 | Velocity | 8 | Velocity levels |
 | Duration | 16 | Semiquaver durations |
 | Program | 172 | 43 programs × 4 subtracks |
 | TimeSig | 14 | Time signatures |
-| Tempo | 24 | Tempo markings |
-| Figuration | 12 | 11 types + none |
+| Tempo | 22 | Tempo markings |
+| Figuration | 44 | Per-voice `<FigV0 …>` ~ `<FigV3 …>` (11 types each) |
 | Cadence | 6 | 5 types + none |
-| Markings | ~70 | Clef, dynamic, hairpin, articulation, ornament, pedal |
-| Other | ~85 | Rest, Beat, Tuplet, Octave, Arpeggio, Bass, Repeat, Jump |
+| Markings | 45 | Clef, dynamic, hairpin, articulation, ornament, pedal, slur |
+| Other | 67 | Rest, Beat, Tuplet, Octave, Arpeggio, Bass, Repeat, Jump, GraceNote |
 
 **Removed from v0.2.x**: Key tokens, Anticipate tokens, Chord (func/7th/Inv) tokens, unused Program tokens — replaced by SSF, Voice, Tonic, Figuration, Cadence.
 
@@ -309,7 +309,7 @@ flowchart LR
 | Attention heads | 32 |
 | d_model | 2048 |
 | d_ff | 8192 |
-| Vocab size | **542** |
+| Vocab size | **574** |
 | Context length | 4096 tokens |
 | Position encoding | RoPE |
 | Precision | BF16 training, FP8/BF16 inference |
@@ -338,15 +338,10 @@ chopin checkpoints/step_N.pt input.musicxml --config my_cfg.yaml --max-bars 64
 
 | Document | Topic |
 |----------|-------|
-| `docs/ssf_encoding_v0.3.x.md` | SSF tonic-anchored chroma field (三粒度) |
-| `docs/voice_time_slicing_v0.3.x.md` | Four-voice SATB + Voice bias |
-| `docs/figuration_encoding_v0.3.x.md` | 11 piano figuration types |
-| `docs/cadence_awareness_v0.3.x.md` | Cadence zone + embedding |
-| `docs/duration_saturation_v0.3.x.md` | DurSat saturation buckets + B1 guard |
-| `docs/voice_splitting_v0.3.x.md` | Piano 2-track → 4-voice split |
-| `docs/framework_content_separation_v0.3.x.md` | Framework/content separation |
-| `docs/curriculum_training_v0.3.x.md` | F1–F5 filter + 3-phase curriculum |
-| `docs/abc_engine.md` | ABC Engine full architecture |
+| `docs/ROADMAP.md` | Full roadmap, dependency topology, current status |
+| `docs/known_issues_v0.4.0.md` | Known issues carried over from v0.4.0 |
+
+The per-component design notes from v0.3.x (SSF encoding, voice slicing, figuration, cadence, DurSat, framework/content separation, curriculum) are not tracked in this repository. The sections above summarise the current implementation.
 
 ---
 
@@ -565,9 +560,12 @@ flowchart LR
 
 ### 7. 十一类钢琴织体显式编码
 
+每类按声部输出为 `<FigV{声部} {类型}>`：
+
 ```
-阿尔贝蒂低音 · 琶音 · 分解和弦 · 柱式和弦 · 八度
-音阶 · 颤音 · 波音 · 重复音 · 旋律加伴奏 · 复调
+柱式和弦 · 阿尔贝蒂低音 · 琶音 · 跨步低音 · 八度震音
+行走低音 · 对位旋律 · 持续音 · 圆舞曲
+分解八度 · 震音
 ```
 
 ### 8. 五类终止式感知
@@ -639,7 +637,7 @@ flowchart LR
 | 注意力头 | 32 |
 | d_model | 2048 |
 | d_ff | 8192 |
-| 词表 | **542** |
+| 词表 | **574** |
 | 上下文长度 | 4096 token |
 | 位置编码 | RoPE |
 | 精度 | BF16 训练，FP8/BF16 推理 |
