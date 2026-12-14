@@ -694,23 +694,28 @@ def compare_tokens_to_xml(
 
     # ── 从 token 统计音符数 ──
     token_part_notes: dict[int, int] = {}
-    # (bar, pitch, duration_positions) multiset for content comparison.
+    # (bar, position, pitch, duration) multiset for content comparison.
     # Counting alone let a render with every pitch or every onset wrong pass
-    # with fidelity 1.0.
-    token_note_keys: list[tuple[int, int, int]] = []
+    # with fidelity 1.0; without position a score whose notes all collapsed
+    # onto one beat still matched as long as bar/pitch/duration agreed.
+    token_note_keys: list[tuple[int, int, int, int]] = []
     current_program = 0
     current_voice = 0
     current_tonic_midi = 60
+    current_position = 0
     pending_pitch: int | None = None
+    pending_position = 0
     programs_seen: set[int] = set()
     bar_id = tokenizer.bar_token_id
     note_on_prefix = tokenizer.NOTE_ON
     tonic_prefix = tokenizer.TONIC
+    position_prefix = tokenizer.POSITION
     bar_count = 0
 
     for t in tokens:
         if t == bar_id:
             bar_count += 1
+            current_position = 0
             if bar_count <= seed_bar_count:
                 continue
         elif bar_count <= seed_bar_count:
@@ -732,6 +737,11 @@ def compare_tokens_to_xml(
                 current_voice = int(ts[len('<Voice '):-1])
             except ValueError:
                 pass
+        elif ts.startswith(position_prefix):
+            try:
+                current_position = int(ts[len(position_prefix) + 1:-1])
+            except ValueError:
+                current_position = 0
         elif ts.startswith(tonic_prefix):
             name = ts[len(tonic_prefix) + 1:-1]
             # tonic_name_to_midi is a module-level helper, not a tokenizer
@@ -749,13 +759,17 @@ def compare_tokens_to_xml(
             except ValueError:
                 interval = 0
             pending_pitch = max(0, min(127, current_tonic_midi + interval))
+            # Snapshot the position at Note_ON: a <Position> token appearing
+            # between Note_ON and Duration must not move this note.
+            pending_position = current_position
         elif ts.startswith(tokenizer.DURATION):
             if pending_pitch is not None:
                 try:
                     dur_pos = int(ts[len(tokenizer.DURATION) + 1:-1])
                 except ValueError:
                     dur_pos = 1
-                token_note_keys.append((bar_count, pending_pitch, dur_pos))
+                token_note_keys.append(
+                    (bar_count, pending_position, pending_pitch, dur_pos))
                 pending_pitch = None
 
     result['token_note_counts'] = dict(token_part_notes)
@@ -769,7 +783,7 @@ def compare_tokens_to_xml(
         return result
 
     xml_part_notes: dict[int, int] = {}
-    xml_note_keys: list[tuple[int, int, int]] = []
+    xml_note_keys: list[tuple[int, int, int, int]] = []
     for m in score.measures:
         if m.number <= seed_bar_count:
             continue
@@ -778,14 +792,17 @@ def compare_tokens_to_xml(
                 part_idx = n.staff - 1 if n.staff > 0 else 0
                 xml_part_notes[part_idx] = \
                     xml_part_notes.get(part_idx, 0) + 1
-                # Duration in grid positions, rounded the same way the
-                # converter quantizes it, so the two sides are comparable.
+                # Note.onset / Note.duration are in quarterLength units for
+                # every time signature (parser divides by beat_unit and
+                # _convert_score multiplies it back), so both convert to grid
+                # positions with * 4 — grid_size 16 over a 4-quarter bar.
+                pos = max(0, min(15, int(round(n.onset * 4))))
                 dur_pos = max(1, min(16, int(round(n.duration * 4))))
-                xml_note_keys.append((m.number, int(n.pitch), dur_pos))
+                xml_note_keys.append((m.number, pos, int(n.pitch), dur_pos))
 
     result['xml_note_counts'] = dict(xml_part_notes)
 
-    # ── 内容对比（音高 + 小节 + 时值），不只是数量 ──
+    # ── 内容对比（小节 + 位置 + 音高 + 时值），不只是数量 ──
     # Comparing counts only let a render with every pitch transposed or every
     # onset collapsed pass with fidelity 1.0.
     if token_note_keys and xml_note_keys:

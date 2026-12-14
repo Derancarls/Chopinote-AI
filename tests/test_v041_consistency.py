@@ -405,28 +405,29 @@ def test_ssf_circular_loss_is_disabled_for_tonic_anchored_fields_by_default():
     assert ModelConfig().use_circular_ssf_loss is False
 
 
-def test_compare_tokens_to_xml_detects_wrong_pitches():
-    """The fidelity check must compare content, not only note counts.
+def _roundtrip_tokens(tokenizer):
+    """One bar with two notes at grid positions 0 and 4."""
+    return [
+        tokenizer.bar_token_id,
+        tokenizer.encode_token('<Tonic C>'),
+        tokenizer.encode_token('<Position 0>'),
+        tokenizer.encode_token('<Note_ON 0>'),
+        tokenizer.encode_token('<Velocity 4>'),
+        tokenizer.encode_token('<Duration 4>'),
+        tokenizer.encode_token('<Position 4>'),
+        tokenizer.encode_token('<Note_ON 4>'),
+        tokenizer.encode_token('<Velocity 4>'),
+        tokenizer.encode_token('<Duration 4>'),
+    ]
 
-    Counting alone returned fidelity 1.0 / ok True for a render whose every
-    pitch was transposed, which hid the renderer offset bug entirely.
-    """
+
+def _roundtrip_score(notes):
     import types
 
-    from chopinote_abc import parser as abc_parser
-    from chopinote_abc.scoring import compare_tokens_to_xml
-
-    bar = tokenizer.bar_token_id
-    tonic_c = tokenizer.encode_token('<Tonic C>')
-    n0 = tokenizer.encode_token('<Note_ON 0>')
-    n4 = tokenizer.encode_token('<Note_ON 4>')
-    vel = tokenizer.encode_token('<Velocity 4>')
-    dur = tokenizer.encode_token('<Duration 4>')
-    tokens = [bar, tonic_c, n0, vel, dur, n4, vel, dur]
-
     class _Note:
-        def __init__(self, pitch, duration):
+        def __init__(self, pitch, onset, duration):
             self.pitch = pitch
+            self.onset = onset
             self.duration = duration
             self.is_rest = False
             self.staff = 1
@@ -436,26 +437,116 @@ def test_compare_tokens_to_xml_detects_wrong_pitches():
             self.number = number
             self.notes = notes
 
-    def _score_with(pitches):
-        return types.SimpleNamespace(
-            measures=[_Measure(1, [_Note(p, 1.0) for p in pitches])])
+    return types.SimpleNamespace(
+        measures=[_Measure(1, [_Note(*n) for n in notes])])
 
-    # compare_tokens_to_xml imports parse_musicxml inside the function body,
-    # so patching scoring.parse_musicxml would have no effect: the name is
-    # re-imported from the parser module on every call. Patch the module.
+
+def _compare_with(tokenizer, notes):
+    """Run compare_tokens_to_xml against a synthetic MusicXML score.
+
+    compare_tokens_to_xml imports parse_musicxml inside its body, so the
+    parser module has to be patched, not scoring.
+    """
+    from chopinote_abc import parser as abc_parser
+    from chopinote_abc.scoring import compare_tokens_to_xml
+
     original = abc_parser.parse_musicxml
     try:
-        abc_parser.parse_musicxml = lambda _path: _score_with([67, 71])
-        wrong = compare_tokens_to_xml(tokens, tokenizer, 'x.xml', 0)
-        assert wrong['ok'] is False
-        assert wrong['content_match'] == 0.0
-
-        abc_parser.parse_musicxml = lambda _path: _score_with([60, 64])
-        right = compare_tokens_to_xml(tokens, tokenizer, 'x.xml', 0)
-        assert right['ok'] is True
-        assert right['content_match'] == 1.0
+        abc_parser.parse_musicxml = lambda _path: _roundtrip_score(notes)
+        return compare_tokens_to_xml(
+            _roundtrip_tokens(tokenizer), tokenizer, 'x.xml', 0)
     finally:
         abc_parser.parse_musicxml = original
+
+
+def test_compare_tokens_to_xml_detects_wrong_pitches(tokenizer):
+    """The fidelity check must compare content, not only note counts.
+
+    Counting alone returned fidelity 1.0 / ok True for a render whose every
+    pitch was transposed, which hid the renderer offset bug entirely.
+    """
+    wrong = _compare_with(tokenizer, [(67, 0.0, 1.0), (71, 1.0, 1.0)])
+    assert wrong['ok'] is False
+    assert wrong['content_match'] == 0.0
+
+    right = _compare_with(tokenizer, [(60, 0.0, 1.0), (64, 1.0, 1.0)])
+    assert right['ok'] is True
+    assert right['content_match'] == 1.0
+
+
+def test_compare_tokens_to_xml_detects_onset_collapse(tokenizer):
+    """Notes squeezed onto one beat must not match.
+
+    Without position in the comparison key, a render whose onsets all
+    collapsed still matched as long as bar, pitch and duration agreed — which
+    is exactly the renderer append() bug this check exists to catch.
+    """
+    collapsed = _compare_with(tokenizer, [(60, 0.0, 1.0), (64, 0.0, 1.0)])
+    assert collapsed['ok'] is False
+    assert collapsed['content_match'] < 1.0
+
+
+def test_compare_tokens_to_xml_detects_wrong_durations(tokenizer):
+    wrong = _compare_with(tokenizer, [(60, 0.0, 2.0), (64, 1.0, 1.0)])
+    assert wrong['ok'] is False
+    assert wrong['content_match'] < 1.0
+
+
+def test_compare_tokens_to_xml_handles_non_4_4_onsets(tokenizer):
+    """onset/duration are quarterLength for every time signature.
+
+    parser divides by beat_unit and _convert_score multiplies it back, so the
+    two cancel and the values stay in quarterLength units; grid positions are
+    therefore onset * 4 regardless of the meter. This guards the conversion
+    against a future change that breaks the cancellation.
+
+    The token side must use positions that a dotted-eighth grid can express,
+    so this uses its own token sequence rather than _roundtrip_tokens.
+    """
+    import types
+
+    from chopinote_abc import parser as abc_parser
+    from chopinote_abc.scoring import compare_tokens_to_xml
+
+    # A 6/8 bar: a dotted eighth is 0.75 quarter = grid position 3.
+    tokens = [
+        tokenizer.bar_token_id,
+        tokenizer.encode_token('<Tonic C>'),
+        tokenizer.encode_token('<Position 0>'),
+        tokenizer.encode_token('<Note_ON 0>'),
+        tokenizer.encode_token('<Velocity 4>'),
+        tokenizer.encode_token('<Duration 3>'),
+        tokenizer.encode_token('<Position 3>'),
+        tokenizer.encode_token('<Note_ON 4>'),
+        tokenizer.encode_token('<Velocity 4>'),
+        tokenizer.encode_token('<Duration 3>'),
+    ]
+
+    class _Note:
+        def __init__(self, pitch, onset, duration):
+            self.pitch = pitch
+            self.onset = onset
+            self.duration = duration
+            self.is_rest = False
+            self.staff = 1
+
+    class _Measure:
+        def __init__(self, number, notes):
+            self.number = number
+            self.notes = notes
+
+    score = types.SimpleNamespace(
+        measures=[_Measure(1, [_Note(60, 0.0, 0.75), _Note(64, 0.75, 0.75)])])
+
+    original = abc_parser.parse_musicxml
+    try:
+        abc_parser.parse_musicxml = lambda _path: score
+        result = compare_tokens_to_xml(tokens, tokenizer, 'x.xml', 0)
+    finally:
+        abc_parser.parse_musicxml = original
+
+    assert result['content_match'] == 1.0
+    assert result['ok'] is True
 
 
 def test_func_category_classifies_mediant_as_tonic():
