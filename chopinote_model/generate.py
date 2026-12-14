@@ -59,6 +59,22 @@ class GenerationParams:
     prog_switch_strength: float = 1.0
     prog_switch_interval: int = 12
 
+    # ── ABC 模块开关（v0.4.1 接线，默认 off）──────────────────────
+    # 全部默认关闭：打开任何一个都会改变生成行为，使结果无法与历史
+    # checkpoint 对比。消融时逐个打开（experiments/suites/abc.yaml）。
+    use_contour_bias: bool = False      # ContourBias 对位方向偏置
+    use_motif_guidance: bool = False    # apply_motif_guidance 动机引导
+    use_note_on_range: bool = False     # build_note_on_range 音域禁令
+    use_dramatic_curve: bool = False    # build_dramatic_curve + apply_dramatic_params
+    use_affect_bias: bool = False       # AffectCalculator + apply_affect_bias
+    use_motif_transform: bool = False   # MotifTransform 段首动机变形
+    use_cadence_boost: bool = False     # cadence_ssf_boost 终止区 SSF 增强
+    # chord_func_to_ssf 是 0/1 二值和弦音，与训练用的 _ssf_from_func_id
+    # 带强度模板数值不兼容，故作为并列选项而非替换。
+    ssf_template: str = 'weighted'      # 'weighted' | 'binary'
+    enable_a3: bool = True              # A3 record_bar（现有行为）
+    enable_c_feedback: bool = True      # C→B 禁令回灌（现有行为）
+
     def copy(self) -> GenerationParams:
         return GenerationParams(**self.__dict__)
 
@@ -495,14 +511,22 @@ def _build_inference_conditioning(
     a1,
     seed_bar_count: int,
     voice_plan: list[int],
+    gen_params: GenerationParams | None = None,
 ) -> dict[str, torch.Tensor]:
     """Build training-aligned side channels for autoregressive inference.
 
     The model consumes several side channels in training. During KV-cache
     decoding only one new token is passed to forward(), so these fields must
     be reconstructed from the full token history on every step.
+
+    gen_params selects the SSF variant (v0.4.1): 'weighted' uses the training
+    templates, 'binary' uses chord_func_to_ssf, and use_cadence_boost
+    strengthens the SSF inside a cadence zone.
     """
     from chopinote_model.dataset import _compute_voice_counts, _ssf_from_func_id
+
+    if gen_params is None:
+        gen_params = GenerationParams()
 
     n = len(tokens)
     if n == 0:
@@ -587,9 +611,37 @@ def _build_inference_conditioning(
         if bar_idx >= seed_bar_count and getattr(a1, 'harmony', None):
             chord = a1.get_chord(bar_idx - seed_bar_count)
             if chord is not None:
-                return _ssf_from_func_id(
-                    _func_category(chord.func), model.config.ssf_dim
-                )
+                field = None
+                if gen_params.ssf_template == 'binary':
+                    # chord_func_to_ssf emits 0/1 chord tones, which is
+                    # numerically incompatible with the weighted training
+                    # templates — hence an explicit opt-in rather than a
+                    # replacement.
+                    from chopinote_abc.planner import chord_func_to_ssf
+                    try:
+                        field = chord_func_to_ssf(
+                            chord.func, getattr(a1.seed_context, 'final_key', 'C')
+                            if a1.seed_context else 'C')
+                    except Exception:  # noqa: BLE001
+                        field = None
+                if field is None:
+                    field = _ssf_from_func_id(
+                        _func_category(chord.func), model.config.ssf_dim)
+
+                if gen_params.use_cadence_boost:
+                    sec_id, _, _ = _section_info(bar_idx)
+                    cadence = None
+                    for sec in getattr(a1, 'sections', []) or []:
+                        if sec_id and sec.type and bar_idx - seed_bar_count >= (
+                                sec.start_bar + sec.bars - 2):
+                            cadence = getattr(sec, 'cadence', None)
+                    if cadence and cadence != 'none':
+                        from chopinote_abc.planner import cadence_ssf_boost
+                        try:
+                            field = cadence_ssf_boost(cadence, field)
+                        except Exception:  # noqa: BLE001
+                            pass
+                return field
 
         return _ssf_from_func_id(0, model.config.ssf_dim)
 
@@ -1224,6 +1276,7 @@ def stage3_iterative_generate(
     top_k: int = 20,
     voice_plan: list[int] | None = None,  # v0.3.2: 活跃声部, None=全开
     abc_logger=None,
+    gen_params: GenerationParams | None = None,
 ) -> tuple[list[int], dict | None]:
     """Stage 3 逐段迭代生成 + ABC Engine 闭环 (框架-内容分离版)。
 
@@ -1231,10 +1284,15 @@ def stage3_iterative_generate(
       - A1.build_framework() 预插入全部框架 token
       - 模型只填内容槽 (Voice token 之后的 content slot)
       - B1 禁令从 ~570 暴降到 ~6 条规则
+
+    gen_params 控制 v0.4.1 接线的 ABC 模块，全部默认关闭。
     """
     from chopinote_abc.database import A1DB, A2DB, A3DB, SeedContext
     from chopinote_abc.planner import (plan_structure, plan_harmony,
                                          detect_active_voices)
+
+    if gen_params is None:
+        gen_params = GenerationParams()
 
     # Dropout must be off: callers that do not call model.eval() themselves
     # (any third-party caller of this public entry point) would otherwise
@@ -1246,7 +1304,7 @@ def stage3_iterative_generate(
     try:
         return _stage3_iterative_generate_impl(
             model, tokenizer, seed_tokens, max_bars, form, max_retries,
-            base_temperature, top_k, voice_plan, abc_logger)
+            base_temperature, top_k, voice_plan, abc_logger, gen_params)
     finally:
         if was_training:
             model.train()
@@ -1263,6 +1321,7 @@ def _stage3_iterative_generate_impl(
     top_k: int,
     voice_plan: list[int] | None,
     abc_logger,
+    gen_params: GenerationParams,
 ) -> tuple[list[int], dict | None]:
     from chopinote_abc.database import A1DB, A2DB, A3DB, SeedContext
     from chopinote_abc.planner import (plan_structure, plan_harmony,
@@ -1326,7 +1385,8 @@ def _stage3_iterative_generate_impl(
         for seed_bar, seed_bar_tokens in enumerate(
             _split_token_bars(seed_tokens, tokenizer)
         ):
-            attempt_a3.record_bar(seed_bar, seed_bar_tokens, tokenizer)
+            if gen_params.enable_a3:
+                attempt_a3.record_bar(seed_bar, seed_bar_tokens, tokenizer)
         attempt_a2 = A2DB()
         attempt_a2.from_seed(seed_tokens, attempt_a3, tokenizer)
         return attempt_a3, attempt_a2
@@ -1338,7 +1398,7 @@ def _stage3_iterative_generate_impl(
     all_tokens, report = _stage3_generate_once(
         model, tokenizer, seed_tokens, a1, a2, a3,
         bar_id, base_temperature, top_k, voice_plan,
-        phrase_state, abc_logger=abc_logger,
+        phrase_state, abc_logger=abc_logger, gen_params=gen_params,
     )
 
     def _apply_c_fatal_to_retry(attempt_report):
@@ -1373,7 +1433,7 @@ def _stage3_iterative_generate_impl(
         all_tokens, report = _stage3_generate_once(
             model, tokenizer, seed_tokens, a1, a2, a3,
             bar_id, base_temperature, top_k, voice_plan,
-            phrase_state, abc_logger=abc_logger,
+            phrase_state, abc_logger=abc_logger, gen_params=gen_params,
         )
 
     _apply_c_fatal_to_retry(report)
@@ -1395,10 +1455,17 @@ def _stage3_generate_once(
     voice_plan: list[int],
     phrase_state=None,
     abc_logger=None,
+    gen_params: GenerationParams | None = None,
 ) -> tuple[list[int], dict]:
     """单次逐段生成，保持完整 KV 上下文与训练侧信道。"""
     from chopinote_abc.decision import BHardBans, BFeedback, apply_zone_temperature
     from chopinote_abc.planner import reharmonize_from_bar
+
+    # Callers may omit gen_params; the defaults keep every v0.4.1 ABC module
+    # off, which preserves the pre-wiring behaviour exactly.
+    if gen_params is None:
+        gen_params = GenerationParams(
+            temperature=base_temperature, top_k=top_k)
 
     # This function is also called directly by tests and scripts; keep the
     # eval-mode guarantee local rather than relying on the outer wrapper.
@@ -1425,7 +1492,82 @@ def _stage3_generate_once(
         b_feedback = BFeedback()
         hard_bans = BHardBans()
         hard_bans.ban_inactive_voices(voice_plan, tokenizer)
-        gen_params = GenerationParams(temperature=base_temperature, top_k=top_k)
+
+        # ── v0.4.1 ABC 模块（全部默认 off）─────────────────────────
+        pitch_tracker = VoicePitchTracker(tokenizer)
+        for tid in seed_tokens:
+            pitch_tracker.feed(tid)
+
+        contour_bias = None
+        note_on_range = None
+        if gen_params.use_contour_bias:
+            from chopinote_abc.decision import ContourBias
+            contour_bias = ContourBias(tokenizer)
+        if gen_params.use_note_on_range:
+            from chopinote_abc.decision import build_note_on_range
+            note_on_range = build_note_on_range(tokenizer)
+
+        dramatic_curve = None
+        if gen_params.use_dramatic_curve:
+            from chopinote_abc.planner import (
+                DRAMATIC_TEMPLATES, build_dramatic_curve)
+            template = DRAMATIC_TEMPLATES.get(form) or DRAMATIC_TEMPLATES.get('free')
+            if template:
+                dramatic_curve = build_dramatic_curve(a1.sections, template)
+
+        affect_target = None
+        if gen_params.use_affect_bias:
+            from chopinote_abc.affect import AffectVector
+            affect_target = AffectVector.neutral()
+
+        motif_dna = None
+        if gen_params.use_motif_transform or gen_params.use_motif_guidance:
+            # a2.from_seed stores labels from identify_landmarks:
+            # seed_statement / seed_climax / seed_distinctive.
+            for label in ('seed_statement', 'seed_climax', 'seed_distinctive'):
+                motif_dna = a2.get_dna(label)
+                if motif_dna is not None:
+                    break
+
+        motif_target_tokens: list[int] = []
+        motif_position = 0
+        if motif_dna is not None and gen_params.use_motif_transform:
+            from chopinote_abc.motif import MotifTransform, render_dna_to_tokens
+            from chopinote_abc.decision import select_development_action
+            try:
+                # select_development_action picks the transform from the
+                # section type and position; hardcoding inversion would ignore
+                # the strategy table entirely.
+                first_section = a1.sections[0] if a1.sections else None
+                action = select_development_action(
+                    first_section.type if first_section else 'theme1',
+                    phrase_type=None,
+                    bar_in_section=0,
+                    total_bars=first_section.bars if first_section else 32,
+                )
+                transform_name = action.transform or 'inversion'
+                transform = getattr(MotifTransform, transform_name, None)
+                if transform is None:
+                    transform = MotifTransform.inversion
+                transformed = transform(motif_dna)
+                rendered = render_dna_to_tokens(
+                    transformed, tokenizer,
+                    tonic_midi=key_name_to_tonic_midi(
+                        first_section.key if first_section else 'C'),
+                    voice=action.voice if 0 <= action.voice < 4 else 0)
+                # Keep only Note_ON ids: render_dna_to_tokens emits
+                # [Voice, Note_ON, Velocity, Duration] per note, and
+                # apply_motif_guidance boosts only target_tokens[0], so
+                # feeding the raw list would boost Voice and Duration
+                # instead of the pitches.
+                note_prefix = tokenizer.NOTE_ON
+                motif_target_tokens = [
+                    t for t in rendered
+                    if tokenizer.decode_token(t).startswith(note_prefix)
+                ]
+            except Exception as e:  # noqa: BLE001
+                if abc_logger:
+                    abc_logger.warning('SYS', f'motif transform 失败: {e}')
 
         kv_caches = [[None, None] for _ in range(model.config.n_layers)]
         uncached_tokens = list(seed_tokens)
@@ -1450,7 +1592,8 @@ def _stage3_generate_once(
                 prefix_len = processed_len + len(chunk)
                 prefix = all_tokens[:prefix_len]
                 conditioning = _build_inference_conditioning(
-                    prefix, tokenizer, model, a1, seed_bar_count, voice_plan)
+                    prefix, tokenizer, model, a1, seed_bar_count, voice_plan,
+                    gen_params)
                 chunk_tensor = torch.tensor([chunk], dtype=torch.long, device=device)
                 output = model.forward(
                     chunk_tensor,
@@ -1488,7 +1631,7 @@ def _stage3_generate_once(
 
             if ftok == bar_id:
                 # Finalize the preceding generated bar before advancing sections.
-                if current_bar_tokens:
+                if current_bar_tokens and gen_params.enable_a3:
                     a3.record_bar(
                         cumulative_bar_count - 1, current_bar_tokens, tokenizer)
                     last_stats = a3.get_last_bar()
@@ -1525,7 +1668,7 @@ def _stage3_generate_once(
                         a2.from_section(
                             section_idx, section_token_buffer, a3, tokenizer, a1)
                     section_idx += 1
-                    if section_idx < len(a1.sections):
+                    if section_idx < len(a1.sections) and gen_params.enable_c_feedback:
                         try:
                             feedback_result = _apply_section_c_feedback(
                                 all_tokens, section_token_buffer, section_idx - 1,
@@ -1590,6 +1733,40 @@ def _stage3_generate_once(
                         elif progress > 0.7:
                             temperature *= 0.85
 
+                # ── v0.4.1: DramaticCurve 连续调参（默认 off）──────
+                if dramatic_curve is not None:
+                    from chopinote_abc.decision import apply_dramatic_params
+                    try:
+                        t_bar = cumulative_bar_count - 1
+                        tension = dramatic_curve.get_tension(t_bar)
+                        deriv = dramatic_curve.get_derivative(t_bar)
+                        dp = apply_dramatic_params(
+                            tension, deriv, base_temperature=gen_params.temperature)
+                        temperature = dp.temperature
+                    except Exception as e:  # noqa: BLE001
+                        if abc_logger:
+                            abc_logger.warning('SYS', f'dramatic curve 失败: {e}')
+                        dramatic_curve = None
+
+                # ── v0.4.1: AffectBias 参数偏置（默认 off）─────────
+                if affect_target is not None:
+                    from chopinote_abc.decision import apply_affect_bias
+                    try:
+                        intervals, positions, durations = pitch_tracker.bar_summary()
+                        if intervals:
+                            from chopinote_abc.affect import AffectCalculator
+                            tonic_field = [0.5] * 12
+                            vec = AffectCalculator.compute(
+                                intervals, positions, durations, tonic_field)
+                            affect_target = vec
+                        bias = apply_affect_bias(affect_target)
+                        temperature *= max(0.5, min(2.0, bias.temperature))
+                    except Exception as e:  # noqa: BLE001
+                        if abc_logger:
+                            abc_logger.warning('SYS', f'affect bias 失败: {e}')
+                        affect_target = None
+
+                pitch_tracker.feed(ftok)
                 hard_bans.clear()
                 hard_bans.ban_inactive_voices(voice_plan, tokenizer)
 
@@ -1686,6 +1863,42 @@ def _stage3_generate_once(
                     _apply_c_octave_bans(
                         logits, tokenizer, current_tonic_midi, hard_bans)
 
+                    # ── v0.4.1: ABC 模块 logits 偏置（默认 off）──────
+                    # 只在 start / note_pending 状态注入：其余状态的合法
+                    # token 集合不含 Note_ON，加偏置没有意义。
+                    if state in ('start', 'note_pending'):
+                        if contour_bias is not None:
+                            try:
+                                bias = contour_bias.compute_bias(
+                                    current_voice,
+                                    pitch_tracker.prev_notes(),
+                                    pitch_tracker.prev_prev_notes(),
+                                    list(voice_plan) if voice_plan else [0, 1, 2, 3],
+                                )
+                                for tid_b, val in bias.items():
+                                    if 0 <= tid_b < logits.size(-1):
+                                        logits[0, tid_b] += val
+                            except Exception as e:  # noqa: BLE001
+                                if abc_logger:
+                                    abc_logger.warning(
+                                        'SYS', f'contour bias 失败: {e}')
+                                contour_bias = None
+
+                        if motif_target_tokens and gen_params.use_motif_guidance:
+                            from chopinote_abc.decision import apply_motif_guidance
+                            try:
+                                apply_motif_guidance(
+                                    motif_target_tokens[motif_position:],
+                                    logits[0],
+                                    guidance_strength=0.5,
+                                    note_on_range=note_on_range,
+                                )
+                            except Exception as e:  # noqa: BLE001
+                                if abc_logger:
+                                    abc_logger.warning(
+                                        'SYS', f'motif guidance 失败: {e}')
+                                motif_target_tokens = []
+
                     if _rest_bias > 0.0 and 0 <= _REST_TOKEN_ID < logits.size(-1):
                         logits[0, _REST_TOKEN_ID] += _rest_bias
                     if _long_dur_bias > 0.0:
@@ -1705,11 +1918,18 @@ def _stage3_generate_once(
                     uncached_tokens.append(tid)
                     current_bar_tokens.append(tid)
                     section_token_buffer.append(tid)
+                    pitch_tracker.feed(tid)
 
                     ts = tokenizer.decode_token(tid)
                     saw_note = saw_note or ts.startswith(tokenizer.NOTE_ON)
                     saw_velocity = saw_velocity or ts.startswith(tokenizer.VELOCITY)
                     saw_rest = saw_rest or ts.startswith(tokenizer.REST)
+
+                    # Advance the motif pointer so the next note is guided
+                    # toward the following target pitch.
+                    if motif_target_tokens and ts.startswith(tokenizer.NOTE_ON):
+                        motif_position = min(
+                            motif_position + 1, len(motif_target_tokens))
 
                     if phrase_state and current_voice == 0 and ts.startswith(tokenizer.NOTE_ON):
                         try:
@@ -1789,7 +2009,8 @@ def _stage3_generate_once(
             fw_idx += 1
 
         if not aborted and current_bar_tokens:
-            a3.record_bar(cumulative_bar_count - 1, current_bar_tokens, tokenizer)
+            if gen_params.enable_a3:
+                a3.record_bar(cumulative_bar_count - 1, current_bar_tokens, tokenizer)
             if current_section:
                 a3.snapshot_section(
                     min(section_idx, len(a1.sections) - 1),
