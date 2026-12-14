@@ -8,6 +8,7 @@ docs/
 docs/*
 !docs/ROADMAP.md
 !docs/known_issues_v0.4.0.md
+!docs/ARCHITECTURE.md
 
 # Claude 配置
 .claude/

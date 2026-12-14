@@ -1087,6 +1087,25 @@ bar_capacity = num * 4 / den / 0.25  # 按拍号算：4/4→16, 6/4→24, 4/2→
 - Position/Duration 语义变化，**LMDB 语料需全部重新标注**
 - DurSat embedding 17→33 桶
 
+### v0.4.2-fix3 — 架构说明书提取中发现的两处回归修复（已实施）
+
+撰写 [`ARCHITECTURE.md`](ARCHITECTURE.md)（论文式系统架构说明书，5 个并行只读提取
+代理逐文件核对公式/常量/行号）时发现并修复：
+
+| # | 缺陷 | 修复 |
+|---|------|------|
+| 1 | **position_ids clamp(0,15)**（v0.4.2 grid 32 遗留）：Position 16-31 被压到 15，破坏 6/4、4/2 等长拍号的 voice_samepos 判定 | `model.py` 新增 `max_grid_position = tk.grid_size - 1`，clamp 改用它 |
+| 2 | **use_dramatic_curve 启用即 NameError**（v0.4.1 接线引入）：dramatic_curve 块引用不在 `_stage3_generate_once` 作用域的 `form` | `form` 加入签名（默认 'free'），两处调用点传入 |
+
+回归测试 `tests/test_v042_audit_fixes.py`：提取真实 dramatic_curve 代码块在 5 种
+form 下执行（form 缺失必然 NameError，功能级非空转）+ AST 验证签名与调用点 +
+clamp 源码断言 + torch 执行级断言（无 torch 环境跳过）。变异检验：form 移出签名
+→ AST 测试失败。
+
+提取还发现约 15 处**未修复**的缺陷/死代码（sections_v2 陈旧 token ID、
+VoicePitchTracker 不喂框架 token、adjustments 恒空、diversity 恒 0.3 等），
+完整清单见 ARCHITECTURE.md §8.2，待排期。
+
 ## 第五阶段：训练 (v0.3.5+)
 
 ### v0.3.5-train — 课程训练

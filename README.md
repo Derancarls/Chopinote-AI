@@ -338,6 +338,7 @@ chopin checkpoints/step_N.pt input.musicxml --config my_cfg.yaml --max-bars 64
 
 | Document | Topic |
 |----------|-------|
+| `docs/ARCHITECTURE.md` | System architecture specification (paper-style, per-module math) |
 | `docs/ROADMAP.md` | Full roadmap, dependency topology, current status |
 | `docs/known_issues_v0.4.0.md` | Known issues carried over from v0.4.0 |
 
