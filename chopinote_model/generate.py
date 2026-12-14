@@ -386,8 +386,7 @@ def _build_inference_conditioning(
     decoding only one new token is passed to forward(), so these fields must
     be reconstructed from the full token history on every step.
     """
-    from chopinote_abc.planner import chord_func_to_ssf
-    from chopinote_model.dataset import _compute_voice_counts
+    from chopinote_model.dataset import _compute_voice_counts, _ssf_from_func_id
 
     n = len(tokens)
     if n == 0:
@@ -472,11 +471,11 @@ def _build_inference_conditioning(
         if bar_idx >= seed_bar_count and getattr(a1, 'harmony', None):
             chord = a1.get_chord(bar_idx - seed_bar_count)
             if chord is not None:
-                return chord_func_to_ssf(chord.func)
+                return _ssf_from_func_id(
+                    _func_category(chord.func), model.config.ssf_dim
+                )
 
-        tonic = [0.5] * model.config.ssf_dim
-        tonic[0] = 1.0
-        return tonic
+        return _ssf_from_func_id(0, model.config.ssf_dim)
 
     ssf_by_bar = [_ssf_for_bar(b) for b in range(bar_count)]
 
