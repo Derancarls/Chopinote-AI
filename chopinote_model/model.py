@@ -889,7 +889,10 @@ class MusicTransformer(nn.Module):
         x = self.token_embedding(input_ids)
         if measure_ids is None:
             bar_mask = (input_ids == self.config.bar_token_id).int()
-            measure_ids = torch.cumsum(bar_mask, dim=1).clamp(0, self.config.max_measures)
+            # Zero-based: the first Bar token belongs to measure 0, matching
+            # Dataset and autoregressive inference side channels.
+            measure_ids = (torch.cumsum(bar_mask, dim=1) - 1).clamp(
+                0, self.config.max_measures)
         elif measure_ids.ndim == 1:
             measure_ids = measure_ids.unsqueeze(0)
         # 安全截断超出 max_measures 的值
