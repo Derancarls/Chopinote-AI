@@ -1214,13 +1214,21 @@ def generate_section_aware_once(
     import time
     from chopinote_model.generate import stage3_iterative_generate
 
+    if params.get('seed') is not None:
+        import random as _random
+        _seed = int(params['seed'])
+        _random.seed(_seed)
+        torch.manual_seed(_seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(_seed)
+
     start_time = time.time()
     full_tokens, report = stage3_iterative_generate(
         model, tokenizer, list(seed_tokens),
         max_bars=params.get('max_bars', 64),
         form=params.get('section_form', 'free'),
         max_retries=params.get('max_retries', 1),
-        temperature=params.get('temperature', 1.0),
+        base_temperature=params.get('temperature', 1.0),
         top_k=params.get('top_k', 20),
     )
 
@@ -1631,6 +1639,17 @@ def main():
         print()
 
         # 一次调用完成全部 A→B→C 流程
+        # Apply the seed here: params['seed'] was previously only read by the
+        # legacy generate_once path, so --seed had no effect on this default
+        # path and two runs with the same seed produced different scores.
+        if params.get('seed') is not None:
+            import random as _random
+            _seed = int(params['seed'])
+            _random.seed(_seed)
+            torch.manual_seed(_seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(_seed)
+            print(f'  [Seed] 固定随机种子: {_seed}')
         print('[ABC] 开始三阶段逐段迭代生成...')
         all_tokens, abc_report = stage3_iterative_generate(
             model, tokenizer, seed_tokens,

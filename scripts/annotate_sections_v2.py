@@ -14,7 +14,7 @@ Tier 3 (补漏): 调性变化 / 密度突变 / 速度变化 / 休止间隔
         --file-list /.../train.txt \
         --num-workers 16
 """
-import argparse, logging, os, sys, time, struct
+import argparse, logging, os, sys, time
 from collections import Counter
 from pathlib import Path
 from typing import Optional
@@ -225,12 +225,11 @@ def annotate_file(file_id: str, main_store) -> Optional[dict]:
     raw = main_store.get_raw(file_id, 'tokens')
     if raw is None:
         return None
-    tokens = []
-    idx = 0
-    while idx < len(raw):
-        tid = struct.unpack_from('<H', raw, idx)[0]
-        tokens.append(tid)
-        idx += 2
+    # lmdb_store packs tokens as uint32 LE (4 bytes each). Reading them as
+    # uint16 doubled the token count and inflated every bar offset by 2x,
+    # which corrupted both the Viterbi boundaries and section_token_positions.
+    from chopinote_dataset.lmdb_store import _decode_tokens
+    tokens = _decode_tokens(raw)
     n_tokens = len(tokens)
     if n_tokens < 50:
         return None

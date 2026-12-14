@@ -77,9 +77,10 @@ def main():
     total_keys = 0
     with ro_store.env.begin(db=ro_store.main_db) as txn:
         cursor = txn.cursor()
-        cursor.set_range(b'v4:')
+        prefix = LMDBStore.version_prefix()
+        cursor.set_range(prefix)
         for key, _ in cursor:
-            if not key.startswith(b'v4:'):
+            if not key.startswith(prefix):
                 break
             parts = key.decode('utf-8').split(':')
             if len(parts) >= 3 and parts[2] == 'sec':

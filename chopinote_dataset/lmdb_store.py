@@ -149,6 +149,17 @@ class LMDBStore:
     # ── Key helpers ─────────────────────────────────────────────
 
     @staticmethod
+    def version_prefix(version: int = VERSION) -> bytes:
+        """Key prefix for a data version, e.g. b'v5:'.
+
+        Cursor scans must use this instead of a hardcoded b'v4:' — a literal
+        prefix that no longer matches VERSION makes the scan land on the first
+        key of the real version and break immediately, so the script reports
+        "nothing to annotate" and exits successfully without doing any work.
+        """
+        return f"v{version}:".encode('utf-8')
+
+    @staticmethod
     def _key(file_id: str, data_type: str, version: int = VERSION) -> bytes:
         return f"v{version}:{file_id}:{data_type}".encode('utf-8')
 

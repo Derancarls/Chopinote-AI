@@ -679,6 +679,7 @@ def compare_tokens_to_xml(
         }
     """
     from .parser import parse_musicxml
+    from chopinote_dataset.tokenizer import tonic_name_to_midi
 
     result = {
         'fidelity': 1.0,
@@ -686,17 +687,25 @@ def compare_tokens_to_xml(
         'xml_note_counts': {},
         'missing_notes': 0,
         'extra_notes': 0,
+        'content_match': 1.0,
         'part_mismatches': [],
         'ok': True,
     }
 
     # ── 从 token 统计音符数 ──
     token_part_notes: dict[int, int] = {}
+    # (bar, pitch, duration_positions) multiset for content comparison.
+    # Counting alone let a render with every pitch or every onset wrong pass
+    # with fidelity 1.0.
+    token_note_keys: list[tuple[int, int, int]] = []
     current_program = 0
     current_voice = 0
+    current_tonic_midi = 60
+    pending_pitch: int | None = None
     programs_seen: set[int] = set()
     bar_id = tokenizer.bar_token_id
     note_on_prefix = tokenizer.NOTE_ON
+    tonic_prefix = tokenizer.TONIC
     bar_count = 0
 
     for t in tokens:
@@ -723,6 +732,11 @@ def compare_tokens_to_xml(
                 current_voice = int(ts[len('<Voice '):-1])
             except ValueError:
                 pass
+        elif ts.startswith(tonic_prefix):
+            name = ts[len(tonic_prefix) + 1:-1]
+            # tonic_name_to_midi is a module-level helper, not a tokenizer
+            # method; a minor key name such as 'Am' is not in its table.
+            current_tonic_midi = tonic_name_to_midi(name.removesuffix('m'))
         elif ts.startswith(note_on_prefix):
             if current_program == 0:
                 group = 0 if current_voice in (0, 1) else 1
@@ -730,6 +744,19 @@ def compare_tokens_to_xml(
             else:
                 group = 2 + current_program
                 token_part_notes[group] = token_part_notes.get(group, 0) + 1
+            try:
+                interval = int(ts[len(note_on_prefix) + 1:-1])
+            except ValueError:
+                interval = 0
+            pending_pitch = max(0, min(127, current_tonic_midi + interval))
+        elif ts.startswith(tokenizer.DURATION):
+            if pending_pitch is not None:
+                try:
+                    dur_pos = int(ts[len(tokenizer.DURATION) + 1:-1])
+                except ValueError:
+                    dur_pos = 1
+                token_note_keys.append((bar_count, pending_pitch, dur_pos))
+                pending_pitch = None
 
     result['token_note_counts'] = dict(token_part_notes)
 
@@ -742,6 +769,7 @@ def compare_tokens_to_xml(
         return result
 
     xml_part_notes: dict[int, int] = {}
+    xml_note_keys: list[tuple[int, int, int]] = []
     for m in score.measures:
         if m.number <= seed_bar_count:
             continue
@@ -750,8 +778,31 @@ def compare_tokens_to_xml(
                 part_idx = n.staff - 1 if n.staff > 0 else 0
                 xml_part_notes[part_idx] = \
                     xml_part_notes.get(part_idx, 0) + 1
+                # Duration in grid positions, rounded the same way the
+                # converter quantizes it, so the two sides are comparable.
+                dur_pos = max(1, min(16, int(round(n.duration * 4))))
+                xml_note_keys.append((m.number, int(n.pitch), dur_pos))
 
     result['xml_note_counts'] = dict(xml_part_notes)
+
+    # ── 内容对比（音高 + 小节 + 时值），不只是数量 ──
+    # Comparing counts only let a render with every pitch transposed or every
+    # onset collapsed pass with fidelity 1.0.
+    if token_note_keys and xml_note_keys:
+        from collections import Counter
+        tok_c = Counter(token_note_keys)
+        xml_c = Counter(xml_note_keys)
+        shared = sum((tok_c & xml_c).values())
+        total_keys = max(len(token_note_keys), len(xml_note_keys))
+        result['content_match'] = shared / total_keys if total_keys else 0.0
+        content_bad = total_keys - shared
+        if content_bad:
+            result['part_mismatches'].append(
+                f'内容不一致: {content_bad}/{total_keys} 个音符的 '
+                '(小节, 音高, 时值) 不匹配')
+            result['missing_notes'] += content_bad
+    elif token_note_keys or xml_note_keys:
+        result['content_match'] = 0.0
 
     # ── 对比 ──
     total_token_notes = sum(token_part_notes.values())
@@ -791,7 +842,14 @@ def compare_tokens_to_xml(
     else:
         result['fidelity'] = 0.0
 
-    result['ok'] = result['fidelity'] >= 0.7 and len(result['part_mismatches']) <= 2
+    # Content mismatches are hard failures: a score whose pitches or onsets
+    # are wrong is not a usable roundtrip even if the counts agree.
+    content_ok = result.get('content_match', 1.0) >= 0.7
+    result['ok'] = (
+        result['fidelity'] >= 0.7
+        and content_ok
+        and len(result['part_mismatches']) <= 2
+    )
     return result
 
 

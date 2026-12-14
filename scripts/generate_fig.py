@@ -328,9 +328,10 @@ def main():
             seen = set()
             with ro_store.env.begin(db=ro_store.main_db) as txn:
                 cursor = txn.cursor()
-                if cursor.set_range(b'v4:'):
+                prefix = LMDBStore.version_prefix()
+                if cursor.set_range(prefix):
                     for key, _ in cursor:
-                        if not key.startswith(b'v4:'):
+                        if not key.startswith(prefix):
                             break
                         parts = key.decode('utf-8').split(':')
                         if len(parts) >= 3:
