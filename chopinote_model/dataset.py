@@ -196,24 +196,84 @@ def _compute_fig_ids(tokens: list[int], fig_data: Optional[dict],
     return result
 
 
+def _compute_measure_ids(tokens: list[int], bar_token_id: int = 4,
+                        max_measures: int = 256) -> list[int]:
+    """Zero-based measure index per token; each sample starts independently at 0."""
+    result = []
+    measure_idx = -1
+    for tid in tokens:
+        if tid == bar_token_id:
+            measure_idx += 1
+        result.append(min(max(measure_idx, 0), max_measures))
+    return result
+
+
+def _build_ssf_fields(tokens: list[int], ssf_data: Optional[dict],
+                      bar_token_id: int = 4, ssf_dim: int = 12) -> torch.Tensor:
+    """Expand section-token boundaries and bar-indexed LocalField into token space."""
+    n_tokens = len(tokens)
+    fields = torch.full((n_tokens, ssf_dim), 0.5, dtype=torch.float)
+    if not ssf_data or n_tokens == 0:
+        return fields
+
+    boundaries = ssf_data.get('section_boundaries', [0]) or [0]
+    boundaries = sorted({
+        max(0, min(int(pos), n_tokens)) for pos in boundaries
+    } | {0})
+    tonic_fields = ssf_data.get('tonic_fields', [])
+    for sec_idx, start_pos in enumerate(boundaries):
+        end_pos = boundaries[sec_idx + 1] if sec_idx + 1 < len(boundaries) else n_tokens
+        if sec_idx < len(tonic_fields) and end_pos > start_pos:
+            value = torch.as_tensor(tonic_fields[sec_idx], dtype=torch.float)
+            if value.numel() == ssf_dim:
+                fields[start_pos:end_pos] = value
+
+    # Build bar ranges in token coordinates. Prefix metadata belongs to bar 0,
+    # matching the zero-based measure IDs used by generation.
+    bar_starts = [0]
+    seen_first_bar = False
+    for pos, tid in enumerate(tokens):
+        if tid != bar_token_id:
+            continue
+        if not seen_first_bar:
+            seen_first_bar = True
+        elif pos > bar_starts[-1]:
+            bar_starts.append(pos)
+    bar_ranges = [
+        (start, bar_starts[i + 1] if i + 1 < len(bar_starts) else n_tokens)
+        for i, start in enumerate(bar_starts)
+    ]
+
+    local_fields = ssf_data.get('local_fields', {})
+    for bar_str, delta in local_fields.items():
+        try:
+            bar_idx = int(bar_str)
+            start_pos, end_pos = bar_ranges[bar_idx]
+            delta_tensor = torch.as_tensor(delta, dtype=torch.float)
+            if delta_tensor.numel() == ssf_dim:
+                fields[start_pos:end_pos] += delta_tensor
+        except (ValueError, IndexError, TypeError):
+            continue
+    return fields.clamp(0.0, 1.0)
+
+
 def _compute_measure_in_section(tokens: list[int],
                                   section_data: Optional[dict] = None,
                                   bar_token_id: int = 4,
                                   max_ms: int = 32) -> list[int]:
     """每个 token 在所在段落内的小节偏移（0=本节第一小节）。"""
     result = [0] * len(tokens)
-    if section_data is not None and 'section_token_positions' in section_data:
-        sec_positions = set(section_data['section_token_positions'])
-    else:
-        sec_positions = set()
-
+    sec_positions = set(
+        section_data.get('section_token_positions', [])
+        if section_data is not None else []
+    )
     ms_in_section = 0
     for i, tid in enumerate(tokens):
-        result[i] = min(ms_in_section, max_ms)
         if i in sec_positions:
             ms_in_section = 0
         elif tid == bar_token_id:
             ms_in_section += 1
+        result[i] = min(ms_in_section, max_ms)
     return result
 
 
@@ -545,6 +605,9 @@ class TokenDataset(Dataset):
         input_ids = seq[:-1]
         labels = seq[1:]
         T = len(input_ids)
+        measure_full = _compute_measure_ids(tokens)
+        measure_slice = measure_full[start:start + T + 1][:-1] if start > 0 else measure_full[:T]
+        measure_ids = torch.tensor(measure_slice, dtype=torch.long)
 
         # ── 侧边文件预加载（声部/节内计算需要段落数据）─────
         section_data = self._load_section_data(file_idx)
@@ -703,34 +766,11 @@ class TokenDataset(Dataset):
 
         # ── SSF field 构建 (v0.3.0) ────────────────────────────
         ssf_data = self._load_ssf_data(file_idx)
-        if ssf_data is not None:
-            n_total_ssf = len(tokens)
-            ssf_full = torch.full((n_total_ssf, 12), 0.5, dtype=torch.float)
-            tonic_fields = ssf_data.get('tonic_fields', [])
-            boundaries = ssf_data.get('section_boundaries', [0])
-            # 填充段落级 TonicField
-            for i in range(len(boundaries)):
-                b_start = boundaries[i]
-                b_end = (boundaries[i + 1]
-                         if i + 1 < len(boundaries)
-                         else n_total_ssf)
-                if i < len(tonic_fields):
-                    tf = torch.tensor(tonic_fields[i], dtype=torch.float)
-                    ssf_full[b_start:b_end] = tf
-            # 叠加小节级 LocalField delta
-            local_fields = ssf_data.get('local_fields', {})
-            for bar_str, delta in local_fields.items():
-                bar = int(bar_str)
-                if bar < n_total_ssf:
-                    ssf_full[bar] += torch.tensor(delta, dtype=torch.float)
-            ssf_full = ssf_full.clamp(0.0, 1.0)
-            # 对齐裁剪窗口
-            if start > 0:
-                ssf_fields = ssf_full[start:start + T + 1][:-1]
-            else:
-                ssf_fields = ssf_full[:T]
+        ssf_full = _build_ssf_fields(tokens, ssf_data)
+        if start > 0:
+            ssf_fields = ssf_full[start:start + T + 1][:-1]
         else:
-            ssf_fields = torch.full((T, 12), 0.5, dtype=torch.float)
+            ssf_fields = ssf_full[:T]
 
         # ── 织体 ID (v0.3.4): 从 LMDB fig 标注构建侧信道 ─────
         fig_data = self._load_fig_data(file_idx)
@@ -751,13 +791,15 @@ class TokenDataset(Dataset):
                 cad_slice = cadence_full[:T]
             cadence_ids = torch.tensor(cad_slice, dtype=torch.long)
         else:
-            cadence_ids = None
+            cadence_ids = torch.zeros(T, dtype=torch.long)
 
         result = {
             'input_ids': input_ids,
             'labels': labels,
             'attention_mask': attention_mask,
             'ssf_fields': ssf_fields,
+            'measure_ids': measure_ids,
+            'cadence_ids': cadence_ids,
             'voice_count_ids': voice_count_ids,
             'measure_in_section_ids': measure_in_section_ids,
             'dur_sat_ids': dur_sat_ids,
@@ -771,8 +813,6 @@ class TokenDataset(Dataset):
             'func_bar_ids': func_bar_ids,
             'func_beat_ids': func_beat_ids,
         }
-        if cadence_ids is not None:
-            result['cadence_ids'] = cadence_ids
         return result
 
 
@@ -817,11 +857,22 @@ def collate_fn_packed(batch: list[dict], max_seq_len: int = 4096,
         all_seq_ids.append(torch.full((L,), seq_idx, dtype=torch.long))
         seq_idx += 1
 
-        for key in sample:
-            if key not in ('input_ids', 'labels', 'attention_mask'):
-                if key not in side_channels:
-                    side_channels[key] = []
-                side_channels[key].append(sample[key])
+        side_keys = set().union(*(
+            set(item) - {'input_ids', 'labels', 'attention_mask'}
+            for item in batch
+        ))
+        for key in side_keys:
+            if key not in side_channels:
+                side_channels[key] = []
+            value = sample.get(key)
+            if value is None:
+                template = next(item[key] for item in batch if key in item and item[key] is not None)
+                value = torch.full(
+                    (L,) + tuple(template.shape[1:]),
+                    _get_pad_value(key),
+                    dtype=template.dtype,
+                )
+            side_channels[key].append(value)
 
     long_ids = torch.cat(all_ids)
     long_labels = torch.cat(all_labels)
@@ -898,6 +949,11 @@ def collate_fn(batch: list[dict]) -> dict:
         'attention_mask': attention_mask,
     }
 
+    if any('measure_ids' in b for b in batch):
+        result['measure_ids'] = torch.nn.utils.rnn.pad_sequence(
+            [b.get('measure_ids', torch.zeros_like(b['input_ids'])) for b in batch],
+            batch_first=True, padding_value=0)
+
     # ── SSF 字段 padding (v0.3.0) ──────────────────────────────
     if 'ssf_fields' in batch[0]:
         ssf_fields = [b['ssf_fields'] for b in batch]
@@ -928,9 +984,10 @@ def collate_fn(batch: list[dict]) -> dict:
             [b['fig_ids'] for b in batch], batch_first=True, padding_value=0)
 
     # ── 终止式 ID 字段 padding (v0.3.4) ─────────────────────
-    if 'cadence_ids' in batch[0]:
+    if any('cadence_ids' in b for b in batch):
         result['cadence_ids'] = torch.nn.utils.rnn.pad_sequence(
-            [b['cadence_ids'] for b in batch], batch_first=True, padding_value=0)
+            [b.get('cadence_ids', torch.zeros_like(b['input_ids'])) for b in batch],
+            batch_first=True, padding_value=0)
 
     # ── 功能化和声字段 padding (三粒度) ────────────────────────
     if 'func_sec_ids' in batch[0]:
