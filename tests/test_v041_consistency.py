@@ -472,3 +472,20 @@ def test_async_checkpoint_state_snapshot_recursively_clones_nested_tensors():
     assert snapshot['state'][7]['exp_avg'].tolist() == [1.0, 2.0]
     assert snapshot['state'][7]['step'].item() == 3
     assert snapshot['param_groups'][0]['params'] == [7]
+
+
+def test_packed_mask_rejects_pathological_dense_allocations():
+    from chopinote_model.train import _build_packed_mask
+
+    seq_ids = torch.zeros((1, 8193), dtype=torch.long)
+    try:
+        _build_packed_mask(seq_ids)
+    except MemoryError as exc:
+        assert 'Disable sequence packing' in str(exc)
+    else:
+        raise AssertionError('oversized dense packed mask was not rejected')
+
+
+def test_sequence_packing_is_opt_in_by_default():
+    from chopinote_model.config import TrainingConfig
+    assert TrainingConfig().use_sequence_packing is False
