@@ -2040,29 +2040,34 @@ def _stage3_generate_once(
                         break
 
                 if not aborted and not saw_duration:
-                    if not saw_note and not saw_rest:
-                        rest_tid = tokenizer.encode_token(tokenizer.REST)
-                        all_tokens.append(rest_tid)
-                        uncached_tokens.append(rest_tid)
-                        current_bar_tokens.append(rest_tid)
-                        section_token_buffer.append(rest_tid)
-                    if saw_note and not saw_velocity:
-                        vel_tid = tokenizer.encode_token('<Velocity 4>')
-                        all_tokens.append(vel_tid)
-                        uncached_tokens.append(vel_tid)
-                        current_bar_tokens.append(vel_tid)
-                        section_token_buffer.append(vel_tid)
-                    fallback_dur = max(1, min(4, remaining))
-                    dur_tid = tokenizer.encode_token(
-                        f'<Duration {fallback_dur}>')
-                    all_tokens.append(dur_tid)
-                    uncached_tokens.append(dur_tid)
-                    current_bar_tokens.append(dur_tid)
-                    section_token_buffer.append(dur_tid)
-                    bar_cum_dur[current_voice] = max(
-                        bar_cum_dur[current_voice],
-                        current_position_value,
-                    ) + fallback_dur
+                    # An empty slot produces nothing. The fixed framework
+                    # reserves a Voice marker at every position for every
+                    # voice, but the converter only emits a voice where it
+                    # actually sounds (converter.py: "不填 Rest——声部按需出现"),
+                    # so inventing a Rest here both diverges from the training
+                    # distribution and spends the voice's duration budget:
+                    # fallback_dur is up to 4 grid units, so four invented
+                    # rests fill a 16-unit bar and block every later position.
+                    # A Rest the model itself sampled is kept — the converter
+                    # emits <Rest><Duration n> for explicit rests too.
+                    if saw_note or saw_rest:
+                        if saw_note and not saw_velocity:
+                            vel_tid = tokenizer.encode_token('<Velocity 4>')
+                            all_tokens.append(vel_tid)
+                            uncached_tokens.append(vel_tid)
+                            current_bar_tokens.append(vel_tid)
+                            section_token_buffer.append(vel_tid)
+                        fallback_dur = max(1, min(4, remaining))
+                        dur_tid = tokenizer.encode_token(
+                            f'<Duration {fallback_dur}>')
+                        all_tokens.append(dur_tid)
+                        uncached_tokens.append(dur_tid)
+                        current_bar_tokens.append(dur_tid)
+                        section_token_buffer.append(dur_tid)
+                        bar_cum_dur[current_voice] = max(
+                            bar_cum_dur[current_voice],
+                            current_position_value,
+                        ) + fallback_dur
 
                 fw_idx += 1
                 continue
