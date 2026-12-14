@@ -72,3 +72,7 @@ tests/output/
 
 # 测试产物目录（不追踪）
 data/test_output/
+
+# 消融试验产物（checkpoint / 日志体积大，不入库）
+# experiments/suites、tools、records 仍需追踪
+experiments/results/
