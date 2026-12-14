@@ -244,7 +244,14 @@ class CausalSelfAttention(nn.Module):
                         dropout_p=self.dropout.p if self.training else 0.0,
                         is_causal=explicit_causal,
                     )
-            except RuntimeError:
+            except RuntimeError as exc:
+                if is_packed:
+                    raise RuntimeError(
+                        'Packed SDPA failed; refusing the dense manual-attention '
+                        'fallback because its B×heads×T×T score tensor can OOM. '
+                        'Disable sequence packing or install a compatible '
+                        'block-sparse/varlen attention backend.'
+                    ) from exc
                 y = self._manual_attention(
                     q, k, v, attn_mask, explicit_causal)
 
