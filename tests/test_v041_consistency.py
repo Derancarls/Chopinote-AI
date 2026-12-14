@@ -498,3 +498,41 @@ def test_inference_harmony_categories_match_functional_ssf_ids():
     for chord_func, func_id in expected.items():
         assert _func_category(chord_func) == func_id
         assert _ssf_from_func_id(_func_category(chord_func)) == _ssf_from_func_id(func_id)
+
+
+def test_full_forward_matches_incremental_kv_cache_logits(tokenizer):
+    model = _tiny_model(tokenizer, max_seq_len=16)
+    tokens = torch.tensor([[1, tokenizer.bar_token_id, 10, 11, 12, 13]])
+    measure_ids = torch.tensor([[0, 0, 0, 0, 0, 0]])
+
+    with torch.no_grad():
+        full_logits = model(tokens, measure_ids=measure_ids)
+        caches = [[None, None] for _ in range(model.config.n_layers)]
+        prefill_logits = model(
+            tokens[:, :3],
+            measure_ids=measure_ids[:, :3],
+            kv_caches=caches,
+        )
+        decode_logits = [
+            model(
+                tokens[:, i:i + 1],
+                measure_ids=measure_ids[:, :i + 1],
+                kv_caches=caches,
+            )
+            for i in range(3, tokens.size(1))
+        ]
+        cached_logits = torch.cat([prefill_logits] + decode_logits, dim=1)
+
+    assert torch.allclose(full_logits, cached_logits, atol=2e-5, rtol=2e-5)
+
+
+def test_packed_mask_is_block_diagonal_and_causal():
+    from chopinote_model.train import _build_packed_mask
+
+    seq_ids = torch.tensor([[0, 0, 1, 1, -1]])
+    mask = _build_packed_mask(seq_ids)[0, 0]
+    assert mask[1, 0].item() == 0.0
+    assert torch.isneginf(mask[0, 1])
+    assert torch.isneginf(mask[2, 1])
+    assert mask[3, 2].item() == 0.0
+    assert torch.isneginf(mask[4, 4])
