@@ -413,7 +413,8 @@ def test_compare_tokens_to_xml_detects_wrong_pitches():
     """
     import types
 
-    from chopinote_abc import scoring
+    from chopinote_abc import parser as abc_parser
+    from chopinote_abc.scoring import compare_tokens_to_xml
 
     bar = tokenizer.bar_token_id
     tonic_c = tokenizer.encode_token('<Tonic C>')
@@ -439,19 +440,22 @@ def test_compare_tokens_to_xml_detects_wrong_pitches():
         return types.SimpleNamespace(
             measures=[_Measure(1, [_Note(p, 1.0) for p in pitches])])
 
-    original = scoring.parse_musicxml
+    # compare_tokens_to_xml imports parse_musicxml inside the function body,
+    # so patching scoring.parse_musicxml would have no effect: the name is
+    # re-imported from the parser module on every call. Patch the module.
+    original = abc_parser.parse_musicxml
     try:
-        scoring.parse_musicxml = lambda _path: _score_with([67, 71])
-        wrong = scoring.compare_tokens_to_xml(tokens, tokenizer, 'x.xml', 0)
+        abc_parser.parse_musicxml = lambda _path: _score_with([67, 71])
+        wrong = compare_tokens_to_xml(tokens, tokenizer, 'x.xml', 0)
         assert wrong['ok'] is False
         assert wrong['content_match'] == 0.0
 
-        scoring.parse_musicxml = lambda _path: _score_with([60, 64])
-        right = scoring.compare_tokens_to_xml(tokens, tokenizer, 'x.xml', 0)
+        abc_parser.parse_musicxml = lambda _path: _score_with([60, 64])
+        right = compare_tokens_to_xml(tokens, tokenizer, 'x.xml', 0)
         assert right['ok'] is True
         assert right['content_match'] == 1.0
     finally:
-        scoring.parse_musicxml = original
+        abc_parser.parse_musicxml = original
 
 
 def test_func_category_classifies_mediant_as_tonic():
@@ -509,10 +513,11 @@ def test_lmdb_version_prefix_tracks_version_constant():
     key and break immediately, so the script reports "nothing to annotate"
     and exits successfully without doing any work.
     """
-    from chopinote_dataset.lmdb_store import LMDBStore
+    # VERSION is module-level, not an LMDBStore attribute.
+    from chopinote_dataset.lmdb_store import VERSION, LMDBStore
 
     prefix = LMDBStore.version_prefix()
-    assert prefix == f'v{LMDBStore.VERSION}:'.encode('utf-8')
+    assert prefix == f'v{VERSION}:'.encode('utf-8')
     assert LMDBStore.version_prefix(4) == b'v4:'
 
 
@@ -622,11 +627,33 @@ def test_packed_mask_is_block_diagonal_and_causal():
 
     seq_ids = torch.tensor([[0, 0, 1, 1, -1]])
     mask = _build_packed_mask(seq_ids)[0, 0]
+    # Causal within a sequence.
     assert mask[1, 0].item() == 0.0
     assert torch.isneginf(mask[0, 1])
+    # No attention across sequence boundaries.
     assert torch.isneginf(mask[2, 1])
     assert mask[3, 2].item() == 0.0
-    assert torch.isneginf(mask[4, 4])
+
+
+def test_packed_mask_has_no_fully_masked_row():
+    """Padding rows must keep one finite entry.
+
+    A row that is entirely -inf makes softmax produce NaN, which poisons the
+    loss; collate_fn_packed always pads the last chunk, so this is the common
+    case rather than an edge case. Padding queries attend to themselves and
+    are excluded from the loss through labels == -100.
+    """
+    from chopinote_model.train import _build_packed_mask
+
+    seq_ids = torch.tensor([[0, 0, 1, 1, -1]])
+    mask = _build_packed_mask(seq_ids)[0, 0]
+    # The padding query attends only to itself.
+    assert mask[4, 4].item() == 0.0
+    for j in range(4):
+        assert torch.isneginf(mask[4, j])
+    # Every row has at least one finite entry.
+    for i in range(seq_ids.size(1)):
+        assert torch.isfinite(mask[i]).any()
 
 
 def test_measure_in_section_is_zero_based_at_each_section_start():

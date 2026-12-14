@@ -17,8 +17,15 @@ from music21 import (
 from .tokenizer import REMITokenizer, tonic_name_to_midi
 
 
-def _key_name_to_tonic(key_name: str) -> str:
-    """从旧 Key 名提取主音名 (e.g. 'C'→'C', 'Am'→'A', 'F#m'→'F#')."""
+def _key_name_to_tonic(key_name: str | None) -> str | None:
+    """从旧 Key 名提取主音名 (e.g. 'C'→'C', 'Am'→'A', 'F#m'→'F#').
+
+    三个调用点的 key_name 都是 Optional[str]，没有 KeySignature 时为 None；
+    直接 .endswith 会 AttributeError。返回 None 让 tonic_name_to_midi 走它
+    自己的缺省分支（C），与「无调号信息」的语义一致。
+    """
+    if key_name is None:
+        return None
     return key_name[:-1] if key_name.endswith('m') else key_name
 
 logger = logging.getLogger(__name__)
