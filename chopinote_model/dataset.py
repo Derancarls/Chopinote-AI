@@ -792,7 +792,10 @@ class TokenDataset(Dataset):
             else:
                 func_beat_ids = torch.tensor(func_beat_full[:T], dtype=torch.long)
         else:
-            # v1 format or no .func.json — all zeros
+            # v1 format or no .func.json — all-zero harmony plan (neutral SSF).
+            func_sec_full = [0] * n_total
+            func_bar_full = [0] * n_total
+            func_beat_full = [0] * n_total
             func_sec_ids = torch.zeros(T, dtype=torch.long)
             func_bar_ids = torch.zeros(T, dtype=torch.long)
             func_beat_ids = torch.zeros(T, dtype=torch.long)
