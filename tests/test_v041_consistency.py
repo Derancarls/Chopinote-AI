@@ -331,7 +331,7 @@ def test_measure_ids_are_zero_based_and_reset_per_sample():
 def test_ssf_local_field_is_expanded_over_its_bar_token_range():
     tokens = [1, 4, 10, 11, 4, 12, 13, 4, 14]
     tonic_a = [0.2] * 12
-    tonic_b = [0.4] * 12
+    tonic_b = [0.3] * 12
     delta = [0.1] * 12
     fields = _build_ssf_fields(tokens, {
         'schema_version': 2,
@@ -343,16 +343,79 @@ def test_ssf_local_field_is_expanded_over_its_bar_token_range():
     })
 
     assert torch.allclose(fields[0], torch.tensor(tonic_a))
-    assert torch.allclose(fields[1], torch.tensor(tonic_a))
-    assert torch.allclose(fields[4], torch.tensor([0.5] * 12))
-    assert torch.allclose(fields[4], torch.tensor([0.5] * 12))
-    assert torch.allclose(fields[5], torch.tensor([0.5] * 12))
-    assert torch.allclose(fields[1], torch.tensor(tonic_a))
-    # Bar 1 spans tokens 4..7; its local delta is applied to every token.
-    assert torch.allclose(fields[4], torch.tensor([0.5] * 12))
-    assert torch.allclose(fields[5], torch.tensor([0.5] * 12))
-    assert torch.allclose(fields[6], torch.tensor([0.5] * 12))
-    assert torch.allclose(fields[7], torch.tensor([0.5] * 12))
+    assert torch.allclose(fields[3], torch.tensor(tonic_a))
+    # Bar 1 spans tokens 4..6; the bar-local delta applies to all of them.
+    expected_local = torch.tensor([0.4] * 12)
+    assert torch.allclose(fields[4], expected_local)
+    assert torch.allclose(fields[5], expected_local)
+    assert torch.allclose(fields[6], expected_local)
+    # Bar 2 has no local delta and retains its section field.
+    assert torch.allclose(fields[7], torch.tensor(tonic_b))
+    assert torch.allclose(fields[8], torch.tensor(tonic_b))
+
+
+def test_ssf_generator_converts_section_token_offsets_to_bar_indices(monkeypatch):
+    from scripts import generate_ssf
+
+    monkeypatch.setattr(generate_ssf, '_NOTE_ON_MIN', 100)
+    monkeypatch.setattr(generate_ssf, '_NOTE_ON_MAX', 200)
+    monkeypatch.setattr(generate_ssf, '_NOTE_ON_ZERO', 100)
+    result = generate_ssf.compute_ssf_from_tokens(
+        [4, 20, 100, 100, 100, 4, 20, 107, 107, 107],
+        {'section_token_positions': [0, 5]},
+        TONIC_IDS={},
+        POSITION_IDS={20: 0},
+    )
+
+    assert result['section_boundaries'] == [0, 5]
+    assert len(result['tonic_fields']) == 2
+    assert result['tonic_fields'][0][0] == 1.0
+    assert result['tonic_fields'][1][7] == 1.0
+
+
+def test_collate_fills_missing_cadence_side_channel_with_zeros():
+    from chopinote_model.dataset import collate_fn
+
+    batch = [
+        {
+            'input_ids': torch.tensor([1, 2]),
+            'labels': torch.tensor([2, 3]),
+            'attention_mask': torch.ones(2, dtype=torch.long),
+        },
+        {
+            'input_ids': torch.tensor([4, 5, 6]),
+            'labels': torch.tensor([5, 6, 7]),
+            'attention_mask': torch.ones(3, dtype=torch.long),
+            'cadence_ids': torch.tensor([2, 2, 0]),
+        },
+    ]
+    result = collate_fn(batch)
+    assert result['cadence_ids'].shape == (2, 3)
+    assert result['cadence_ids'][0].tolist() == [0, 0, 0]
+    assert result['cadence_ids'][1].tolist() == [2, 2, 0]
+
+
+def test_packed_collate_keeps_optional_cadence_aligned():
+    from chopinote_model.dataset import collate_fn_packed
+
+    batch = [
+        {
+            'input_ids': torch.tensor([1, 2]),
+            'labels': torch.tensor([2, 3]),
+            'attention_mask': torch.ones(2, dtype=torch.long),
+        },
+        {
+            'input_ids': torch.tensor([4, 5, 6]),
+            'labels': torch.tensor([5, 6, 7]),
+            'attention_mask': torch.ones(3, dtype=torch.long),
+            'cadence_ids': torch.tensor([2, 2, 0]),
+        },
+    ]
+    result = collate_fn_packed(batch, max_seq_len=8)
+    assert result['cadence_ids'].shape == (1, 8)
+    assert result['cadence_ids'][0, :2].tolist() == [0, 0]
+    assert result['cadence_ids'][0, 2:5].tolist() == [2, 2, 0]
+    assert result['cadence_ids'][0, 5:].tolist() == [0, 0, 0]
 
 
 def test_ssf_circular_loss_is_disabled_for_tonic_anchored_fields_by_default():
