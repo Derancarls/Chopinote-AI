@@ -305,12 +305,19 @@ def compute_log_probs(model, input_ids: torch.Tensor, labels: torch.Tensor) -> t
     """计算每个序列的对数概率（对非 -100 位置求和）。
 
     DPO 需要 π(y|x) 的总概率，即所有 continuation token 的对数概率之和。
+
+    labels[i] 是位置 i 的目标 token，而 decoder-only 的 logits[i] 预测的是
+    位置 i+1。因此必须用 logits[:, :-1] 去 gather labels[:, 1:]；直接用
+    logits[i] gather labels[i] 会让每个 token 都用它自己作条件，π(y|x) 不再
+    是模型对 y 的概率。
     """
     logits = model(input_ids)
-    log_probs = F.log_softmax(logits, dim=-1)
+    # 丢弃最后一个位置的 logits（它预测的是序列之外的 token）
+    log_probs = F.log_softmax(logits[:, :-1, :], dim=-1)
+    shifted_labels = labels[:, 1:]
     # gather 不允许负索引，先把 -100 替换为 0 再 mask 掉
-    mask = (labels != -100)
-    safe_labels = labels.clone()
+    mask = (shifted_labels != -100)
+    safe_labels = shifted_labels.clone()
     safe_labels[~mask] = 0
     per_token_logp = log_probs.gather(dim=-1, index=safe_labels.unsqueeze(-1)).squeeze(-1)
     return (per_token_logp * mask).sum(dim=-1)
@@ -343,16 +350,18 @@ class DPODataLoader:
             pref_ids = full_pref[:self.max_seq_len]
             rej_ids = full_rej[:self.max_seq_len]
 
-            # labels: seed 位置 = -100, continuation 位置 = shifted continuation
+            # labels[i] is the target token AT position i. compute_log_probs
+            # gathers logits[:, :-1] against labels[:, 1:], so logits[i-1]
+            # scores labels[i]; no shift is needed here. The previous
+            # [1:] slice dropped the first continuation token (never scored)
+            # and made every later score use the wrong conditioning.
             seed_len = min(len(seed), self.max_seq_len)
             pref_cont_len = len(pref_ids) - seed_len
             pref_labels = ([-100] * seed_len
-                          + pair.preferred[1:pref_cont_len]
-                          + [-100])
+                          + pair.preferred[:pref_cont_len])
             rej_cont_len = len(rej_ids) - seed_len
             rej_labels = ([-100] * seed_len
-                         + pair.rejected[1:rej_cont_len]
-                         + [-100])
+                         + pair.rejected[:rej_cont_len])
 
             # 确保 labels 长度 = input_ids 长度
             assert len(pref_labels) == len(pref_ids), f"{len(pref_labels)} != {len(pref_ids)}"

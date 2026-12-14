@@ -1,6 +1,7 @@
 """训练循环。"""
 import os
 import itertools
+import random
 import shutil
 import time
 import logging
@@ -9,6 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Optional, List
 
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
@@ -67,6 +69,14 @@ def _build_packed_mask(seq_ids: torch.Tensor) -> torch.Tensor:
     valid_pair = valid.unsqueeze(-1) & valid.unsqueeze(-2)  # (B, T, T)
     causal = torch.tril(torch.ones(T, T, device=device, dtype=torch.bool))  # (T, T)
     allow = same_seq & valid_pair & causal.unsqueeze(0)  # (B, T, T)
+    # Padding rows would otherwise be entirely -inf, which makes softmax
+    # produce NaN and poisons the loss (the collate always pads the last
+    # chunk). Let each padding query attend to itself so the row stays finite;
+    # padding positions are excluded from the loss via labels == -100.
+    pad_rows = ~valid  # (B, T)
+    if bool(pad_rows.any()):
+        eye = torch.eye(T, device=device, dtype=torch.bool).unsqueeze(0)
+        allow = allow | (pad_rows.unsqueeze(-1) & eye)
     return torch.where(allow, 0.0, float('-inf')).unsqueeze(1)  # (B, 1, T, T)
 
 
@@ -84,10 +94,19 @@ def _get_collate_fn(train_config, max_seq_len: int = 4096):
 
 def _get_scheduler(optimizer, warmup_steps: int, total_steps: int):
     """Linear warmup + cosine decay scheduler."""
+    if total_steps <= warmup_steps:
+        raise ValueError(
+            f'total_steps ({total_steps}) 必须大于 warmup_steps ({warmup_steps})，'
+            '否则 cosine 段长度为零，LR 会在 warmup 之后保持线性增长'
+        )
+
     def lr_lambda(step):
         if step < warmup_steps:
             return float(step) / float(max(1, warmup_steps))
-        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        # Clamp: past total_steps an unclamped cosine rises back toward 1.0,
+        # so a resumed or over-long run would re-inflate the LR.
+        progress = float(step - warmup_steps) / float(total_steps - warmup_steps)
+        progress = min(1.0, max(0.0, progress))
         return 0.5 * (1.0 + torch.cos(torch.tensor(progress * torch.pi)).item())
     return LambdaLR(optimizer, lr_lambda)
 
@@ -154,6 +173,17 @@ class Trainer:
         opt_cpu = _clone_state_to_cpu(self.optimizer.state_dict())
         sched_cpu = _clone_state_to_cpu(self.scheduler.state_dict())
         ema_cpu = _clone_state_to_cpu(self._ema_model)
+        # RNG state: without it a resumed run draws a different crop for every
+        # sample and a different shuffle order, so the loss curve is not
+        # comparable across a restart.
+        rng_state = {
+            'torch': torch.get_rng_state().clone(),
+            'numpy': np.random.get_state(),
+            'python': random.getstate(),
+            'torch_cuda': (
+                torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+            ),
+        }
         step = self.global_step
         is_best = loss < self.best_loss
         if is_best:
@@ -171,6 +201,7 @@ class Trainer:
                 'loss': loss,
                 'config': asdict(self.model_config),
                 'ema_state_dict': ema_cpu,  # immutable CPU snapshot
+                'rng_state': rng_state,
             }
             torch.save(step_state, step_path)
             logger.info(f'Checkpoint saved: {step_path}')
@@ -293,6 +324,26 @@ class Trainer:
         self._resume_sched_state = checkpoint.get('scheduler_state_dict')
         self.global_step = checkpoint['step']
         self.best_loss = checkpoint.get('loss', float('inf'))
+        # ── 恢复 RNG 状态（保证 resume 后裁剪/洗牌序列可复现）──
+        rng_state = checkpoint.get('rng_state')
+        if rng_state is not None:
+            try:
+                if rng_state.get('torch') is not None:
+                    torch.set_rng_state(rng_state['torch'].cpu().to(torch.uint8))
+                if rng_state.get('numpy') is not None:
+                    np.random.set_state(rng_state['numpy'])
+                if rng_state.get('python') is not None:
+                    random.setstate(rng_state['python'])
+                cuda_rng = rng_state.get('torch_cuda')
+                if cuda_rng is not None and torch.cuda.is_available():
+                    torch.cuda.set_rng_state_all([s.cpu().to(torch.uint8) for s in cuda_rng])
+                logger.info('RNG state restored from checkpoint')
+            except Exception as e:
+                logger.warning(f'无法恢复 RNG 状态: {e}；resume 后数据顺序将不同')
+        else:
+            logger.warning(
+                'Checkpoint 无 rng_state（旧格式）；resume 后数据裁剪/洗牌序列'
+                '与中断前不同，loss 曲线不可直接比较')
         # ── 恢复 EMA 权重 ──
         ema = checkpoint.get('ema_state_dict')
         if ema is not None and self._ema_model is not None:
@@ -430,6 +481,12 @@ class Trainer:
                     except Exception as se:
                         logger.warning(f'{prefix}无法恢复 scheduler 状态: {se}')
                         self._resume_sched_state = None
+            # Consume the resume state. Leaving it set would make the NEXT
+            # phase load phase-1's optimizer moments and scheduler
+            # last_epoch/base_lrs into its freshly built optimizer, so phase 2
+            # would start at LR 0 and climb past its own configured peak.
+            self._resume_opt_state = None
+            self._resume_sched_state = None
 
         # 恢复训练时，用 global_step 偏移 phase 内计数器，让显示从真实进度开始
         resume_offset = self.global_step if phase_name else 0
@@ -555,8 +612,16 @@ class Trainer:
                         logits, labels, input_ids, prefix,
                         seq_ids=seq_ids_tensor)
                     # ── Z-loss（压制 logit 漂移）─────────
+                    # Mask to real positions: .mean() over the padded tensor
+                    # makes the CE:z-loss ratio depend on how much padding
+                    # the batch happened to need.
                     if config.z_loss_weight > 0:
-                        loss = loss + config.z_loss_weight * logits.float().pow(2).mean()
+                        z_valid = (labels != -100)
+                        n_z = int(z_valid.sum())
+                        if n_z > 0:
+                            z_sq = logits.float().pow(2).mean(dim=-1)
+                            loss = loss + config.z_loss_weight * (
+                                z_sq * z_valid).sum() / n_z
                     sec_loss_val = 0.0
                     ssf_loss_val = 0.0
                     cadence_contra_val = 0.0
@@ -578,10 +643,15 @@ class Trainer:
                             ssf_tgt = batch['ssf_fields'].to(self.device)
                             key_pred = sec_head_logits['key'].float()
                             valid_m = (labels != -100).unsqueeze(-1).float()
+                            # reduction='sum' accumulates over all ssf_dim
+                            # dimensions, so the denominator must count
+                            # tokens * ssf_dim. Dividing by tokens alone made
+                            # this term ssf_dim times too large, which turned
+                            # sec_loss_weight=0.03 into an effective 0.36.
                             key_loss = nn.functional.mse_loss(
                                 key_pred * valid_m, ssf_tgt[:, -key_pred.size(1):].float() * valid_m,
                                 reduction='sum',
-                            ) / max(1, valid_m.sum())
+                            ) / max(1, valid_m.sum() * model.config.ssf_dim)
                             sec_loss_val += key_loss.item()
                             loss = loss + model.config.sec_loss_weight * key_loss
                         else:
@@ -870,26 +940,44 @@ class Trainer:
         - attn_bias (sec_bias_*, voice_*, cadence_*): lr * attn_bias_lr_mult
         """
         backbone, aux_head, attn_bias = [], [], []
+        backbone_nd, aux_head_nd, attn_bias_nd = [], [], []
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
+            # bias、LayerNorm/RMSNorm 权重和 0 维标量不做 weight decay。
+            # sec_bias_alpha/beta/gamma/delta 与 voice_same/samepos 是 0 维
+            # 注意力偏置系数，衰减会把它们推向 0。
+            no_decay = (
+                p.ndim < 2
+                or name.endswith('.bias')
+                or 'ln_' in name or '.ln' in name
+                or 'norm' in name.lower()
+            )
             if any(k in name for k in ('section_head', 'ssf_reconstruction', 'ssf_proj',
                                           'mtp_heads', 'cadence_proj')):
-                aux_head.append(p)
+                (aux_head_nd if no_decay else aux_head).append(p)
             elif any(k in name for k in ('sec_bias_', 'voice_same', 'voice_samepos')):
-                attn_bias.append(p)
+                (attn_bias_nd if no_decay else attn_bias).append(p)
             else:
-                backbone.append(p)
-        groups = [
-            {'params': backbone, 'lr': lr},
-            {'params': aux_head, 'lr': lr * train_config.aux_head_lr_mult},
-            {'params': attn_bias, 'lr': lr * train_config.attn_bias_lr_mult},
-        ]
+                (backbone_nd if no_decay else backbone).append(p)
+        aux_lr = lr * train_config.aux_head_lr_mult
+        bias_lr = lr * train_config.attn_bias_lr_mult
+        groups = []
+        for params, group_lr, decay in (
+            (backbone, lr, 0.1), (backbone_nd, lr, 0.0),
+            (aux_head, aux_lr, 0.1), (aux_head_nd, aux_lr, 0.0),
+            (attn_bias, bias_lr, 0.1), (attn_bias_nd, bias_lr, 0.0),
+        ):
+            if params:
+                # Must be set per group: AdamW's constructor weight_decay is a
+                # default that applies to every group lacking the key.
+                groups.append({'params': params, 'lr': group_lr,
+                               'weight_decay': decay})
         logger.info(
-            f'Param groups: backbone={len(backbone)} aux_head={len(aux_head)}'
-            f' attn_bias={len(attn_bias)}'
-            f' (aux_lr={lr * train_config.aux_head_lr_mult:.2e}'
-            f' bias_lr={lr * train_config.attn_bias_lr_mult:.2e})')
+            f'Param groups: backbone={len(backbone)}+{len(backbone_nd)}(nd)'
+            f' aux_head={len(aux_head)}+{len(aux_head_nd)}(nd)'
+            f' attn_bias={len(attn_bias)}+{len(attn_bias_nd)}(nd)'
+            f' (aux_lr={aux_lr:.2e} bias_lr={bias_lr:.2e})')
         return groups
 
     @staticmethod
@@ -1285,65 +1373,78 @@ class Trainer:
             return
 
         # 3. 冻结全模型，只训练 LoRA
-        for p in self.model.parameters():
-            p.requires_grad_(False)
+        # 任何异常都必须在 finally 里恢复，否则参数会永久停在 requires_grad=False
+        # 且 QKV 仍是 LoRALinear 包装，checkpoint 键名变成 qkv.original.weight，
+        # CLI 的 load_model 会静默跳过全部 24 个注意力投影。
+        frozen = True
+        try:
+            for p in self.model.parameters():
+                p.requires_grad_(False)
 
-        # 4. 应用 LoRA
-        lora_params, lora_param_names = apply_lora_to_model(
-            self.model,
-            rank=self.train_config.dpo_lora_rank,
-            alpha=16.0,
-        )
-        logger.info(f'DPO: LoRA 可训练参数 {sum(p.numel() for p in lora_params)}')
+            # 4. 应用 LoRA
+            lora_params, lora_param_names = apply_lora_to_model(
+                self.model,
+                rank=self.train_config.dpo_lora_rank,
+                alpha=16.0,
+            )
+            logger.info(f'DPO: LoRA 可训练参数 {sum(p.numel() for p in lora_params)}')
 
-        # 5. 参考模型 = 当前快照（不可训练）
-        import copy
-        ref_model = copy.deepcopy(self.model)
-        ref_model.to(self.device)
-        ref_model.eval()
-        for p in ref_model.parameters():
-            p.requires_grad_(False)
+            # 5. 参考模型 = 当前快照（不可训练）
+            import copy
+            ref_model = copy.deepcopy(self.model)
+            ref_model.to(self.device)
+            ref_model.eval()
+            for p in ref_model.parameters():
+                p.requires_grad_(False)
 
-        # 6. 数据
-        dpo_loader = DPODataLoader(pairs, tokenizer, batch_size=1)
+            # 6. 数据
+            dpo_loader = DPODataLoader(pairs, tokenizer, batch_size=1)
 
-        # 7. 优化
-        dpo_optimizer = torch.optim.AdamW(lora_params, lr=1e-4, weight_decay=0.01)
-        from torch.amp import autocast
+            # 7. 优化
+            dpo_optimizer = torch.optim.AdamW(lora_params, lr=1e-4, weight_decay=0.01)
+            from torch.amp import autocast
 
-        n_batches = 0
-        final_loss = 0.0
-        for epoch in range(self.train_config.dpo_epochs):
-            for batch in dpo_loader:
-                pref_ids = batch['preferred'].to(self.device)
-                rej_ids = batch['rejected'].to(self.device)
-                pref_labels = batch['pref_labels'].to(self.device)
-                rej_labels = batch['rej_labels'].to(self.device)
+            n_batches = 0
+            final_loss = 0.0
+            for epoch in range(self.train_config.dpo_epochs):
+                for batch in dpo_loader:
+                    pref_ids = batch['preferred'].to(self.device)
+                    rej_ids = batch['rejected'].to(self.device)
+                    pref_labels = batch['pref_labels'].to(self.device)
+                    rej_labels = batch['rej_labels'].to(self.device)
 
-                dpo_optimizer.zero_grad()
+                    dpo_optimizer.zero_grad()
 
-                with autocast('cuda', dtype=torch.bfloat16):
-                    policy_w = compute_log_probs(self.model, pref_ids, pref_labels)
-                    policy_l = compute_log_probs(self.model, rej_ids, rej_labels)
-                    with torch.no_grad():
-                        ref_w = compute_log_probs(ref_model, pref_ids, pref_labels)
-                        ref_l = compute_log_probs(ref_model, rej_ids, rej_labels)
-                    loss, acc = dpo_loss(
-                        policy_w, policy_l, ref_w, ref_l,
-                        beta=self.train_config.dpo_beta,
-                    )
+                    with autocast('cuda', dtype=torch.bfloat16):
+                        policy_w = compute_log_probs(self.model, pref_ids, pref_labels)
+                        policy_l = compute_log_probs(self.model, rej_ids, rej_labels)
+                        with torch.no_grad():
+                            ref_w = compute_log_probs(ref_model, pref_ids, pref_labels)
+                            ref_l = compute_log_probs(ref_model, rej_ids, rej_labels)
+                        loss, acc = dpo_loss(
+                            policy_w, policy_l, ref_w, ref_l,
+                            beta=self.train_config.dpo_beta,
+                        )
 
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(lora_params, 1.0)
-                dpo_optimizer.step()
-                n_batches += 1
-                final_loss = loss.item()
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(lora_params, 1.0)
+                    dpo_optimizer.step()
+                    n_batches += 1
+                    final_loss = loss.item()
 
-            logger.info(f'DPO epoch {epoch+1}/{self.train_config.dpo_epochs} '
-                        f'loss={final_loss:.4f} acc={acc:.3f}')
+                logger.info(f'DPO epoch {epoch+1}/{self.train_config.dpo_epochs} '
+                            f'loss={final_loss:.4f} acc={acc:.3f}')
 
-        # 8. 合并 LoRA
-        self._merge_lora_weights()
+            # 8. 合并 LoRA（成功后 frozen 置 False，finally 不再兜底解包）
+            self._merge_lora_weights()
+            frozen = False
+        finally:
+            if frozen:
+                # 失败路径：丢弃 LoRA 增量，恢复可训练状态与原始模块结构
+                logger.error('DPO 阶段异常，撤销 LoRA 并解冻全模型')
+                self._unwrap_lora_modules()
+                for p in self.model.parameters():
+                    p.requires_grad_(True)
 
         # 9. 清理
         del ref_model
@@ -1357,12 +1458,28 @@ class Trainer:
         logger.info(f'DPO phase 完成 ({n_batches} batch, final loss={final_loss:.4f})')
         logger.info('=' * 60)
 
+    def _unwrap_lora_modules(self):
+        """把 LoRALinear 还原为原始 nn.Linear，不合并增量（失败回滚用）。"""
+        for name, module in list(self.model.named_modules()):
+            if not hasattr(module, 'lora_a'):
+                continue
+            parent = self.model
+            for p in name.split('.')[:-1]:
+                parent = getattr(parent, p)
+            if parent is not self.model:
+                setattr(parent, name.split('.')[-1], module.original)
+
     def _merge_lora_weights(self):
         """LoRA ΔW 合并回原始权重，解冻全模型。"""
         for name, module in self.model.named_modules():
             if not hasattr(module, 'lora_a'):
                 continue
-            delta = (module.lora_b.T @ module.lora_a) * module.scaling
+            # LoRALinear.forward computes x @ lora_a.T @ lora_b.T, so in
+            # nn.Linear weight space (out, in) the delta is lora_b @ lora_a.
+            # The previous lora_b.T @ lora_a had inner dims (6144, 8) and
+            # raised RuntimeError, which aborted DPO with every parameter
+            # still frozen and the QKV modules still wrapped.
+            delta = (module.lora_b @ module.lora_a) * module.scaling
             module.original.weight.data.add_(delta.to(module.original.weight.dtype))
             # 恢复为普通 nn.Linear
             parent_name = '.'.join(name.split('.')[:-1])
