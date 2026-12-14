@@ -442,9 +442,9 @@ def test_training_and_inference_use_the_same_functional_ssf_templates():
 
 def test_model_infers_zero_based_measure_ids_with_packed_sequence_resets(tokenizer):
     model = _tiny_model(tokenizer, max_seq_len=16)
-    tokens = torch.tensor([[1, 4, 10, 4, 11, 4, 12]])
-    seq_ids = torch.tensor([[0, 0, 0, 0, 1, 1, 1]])
-    explicit = torch.tensor([[0, 0, 0, 1, 0, 0, 1]])
+    tokens = torch.tensor([[1, 4, 10, 4, 11, 4, 12, 4]])
+    seq_ids = torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1]])
+    explicit = torch.tensor([[0, 0, 0, 1, 0, 0, 0, 1]])
 
     with torch.no_grad():
         inferred_logits = model(tokens, seq_ids=seq_ids)
