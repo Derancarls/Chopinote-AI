@@ -227,6 +227,12 @@ class CausalSelfAttention(nn.Module):
             explicit_causal = False
 
         if self.attn_logit_cap > 0:
+            if is_packed:
+                raise RuntimeError(
+                    'Packed attention with attn_logit_cap requires a fused '
+                    'block-sparse/varlen soft-cap kernel; the current manual '
+                    'soft-cap path materializes a dense B×heads×T×T tensor.'
+                )
             y = self._manual_attention(q, k, v, attn_mask, False)
         else:
             sdpa_backends = (
