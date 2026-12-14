@@ -235,7 +235,7 @@ class TrainingConfig:
     z_loss_weight: float = 1e-4                # Z-loss 权重（压制 logit 漂移），0=禁用
     ema_beta: float = 0.999                    # 权重 EMA 衰减率，0=禁用
     # ── v0.3.4: Sequence Packing ──
-    use_sequence_packing: bool = True          # 多短序列拼接以消除 padding 浪费
+    use_sequence_packing: bool = False         # dense block masks are opt-in after memory validation
     # ── Dropout 阶梯衰减 ──
     dropout_schedule: dict = field(default_factory=lambda: {
         0: 0.15,      # 初始
