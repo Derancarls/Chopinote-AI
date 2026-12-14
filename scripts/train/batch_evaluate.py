@@ -22,7 +22,9 @@ from typing import Optional
 
 import torch
 
-_project_root = str(Path(__file__).resolve().parent.parent)
+# scripts/train/ 距仓库根 3 层；parent.parent 指向 scripts/，会让
+# `import chopinote_dataset` 只在 CWD 恰好是仓库根时可用。
+_project_root = str(Path(__file__).resolve().parents[2])
 if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
@@ -34,6 +36,16 @@ logging.basicConfig(
     format='%(asctime)s | %(levelname)s | %(message)s',
 )
 logger = logging.getLogger('batch_eval')
+
+# 生成侧可覆盖字段。stage3_iterative_generate 的显式参数 + 阶段四接线的
+# ABC 模块开关（通过 GenerationParams / gen kwargs 传入）。
+_GEN_OVERRIDE_KEYS = frozenset({
+    'form', 'max_retries', 'top_k',
+    'use_contour_bias', 'use_motif_guidance', 'use_dramatic_curve',
+    'use_affect_bias', 'use_motif_transform', 'use_note_on_range',
+    'ssf_template', 'use_cadence_boost',
+    'enable_a3', 'enable_c_feedback',
+})
 
 
 @dataclass
@@ -60,6 +72,7 @@ def run_batch_evaluation(
     max_bars: int = 48,
     output_dir: str = '',
     reward_log_path: str = '',
+    gen_override: dict | None = None,
 ) -> list[EvalResult]:
     """核心批量评估逻辑 — train.py 可直接调用（复用已加载的模型）。
 
@@ -72,6 +85,7 @@ def run_batch_evaluation(
         max_bars: 生成长度
         output_dir: 输出目录（MusicXML + .tokens）
         reward_log_path: reward_log 路径
+        gen_override: 消融用的生成侧覆盖（form / max_retries / top_k / ABC 开关）
 
     Returns:
         EvalResult 列表
@@ -82,6 +96,19 @@ def run_batch_evaluation(
     from chopinote_abc.database import write_reward_log
     from chopinote_cli.main import save_to_musicxml
 
+    gen = {
+        'form': 'free',
+        'max_retries': 2,
+        'top_k': 20,
+    }
+    if gen_override:
+        unknown = [k for k in gen_override if k not in _GEN_OVERRIDE_KEYS]
+        if unknown:
+            raise ValueError(
+                f'gen_override 含未知字段 {unknown}；允许 {sorted(_GEN_OVERRIDE_KEYS)}')
+        gen.update(gen_override)
+        logger.info('生成侧覆盖: %s', gen_override)
+
     device = next(model.parameters()).device
     converter = MusicXMLToREMI(grid_size=16, velocity_levels=8)
     os.makedirs(output_dir, exist_ok=True)
@@ -91,11 +118,23 @@ def run_batch_evaluation(
     results: list[EvalResult] = []
     n_total = len(seeds) * len(temperatures) * samples_per_seed
     n_done = 0
+    n_missing_seeds = 0
 
     for seed_idx, seed_path in enumerate(seeds):
-        if not os.path.isfile(seed_path):
-            logger.warning("Seed 不存在，跳过: %s", seed_path)
+        # Resolve relative paths against the repo root so a seed list can use
+        # `data/test_seeds/x.musicxml` instead of an absolute path tied to one
+        # machine. A missing seed is an error, not a silent skip: a run that
+        # evaluates zero seeds looks like a clean run with no metrics.
+        resolved = seed_path
+        if not os.path.isabs(resolved):
+            candidate = os.path.join(_project_root, resolved)
+            if os.path.isfile(candidate):
+                resolved = candidate
+        if not os.path.isfile(resolved):
+            logger.error("Seed 不存在: %s（已尝试相对仓库根解析）", seed_path)
+            n_missing_seeds += 1
             continue
+        seed_path = resolved
 
         # 转换 seed
         try:
@@ -130,10 +169,10 @@ def run_batch_evaluation(
                         all_tokens, report = stage3_iterative_generate(
                             model, tokenizer, seed_tokens,
                             max_bars=max_bars,
-                            form='free',
-                            max_retries=2,
+                            form=gen['form'],
+                            max_retries=gen['max_retries'],
                             base_temperature=temp,
-                            top_k=20,
+                            top_k=gen['top_k'],
                         )
                 except Exception as e:
                     error_msg = f"生成异常: {e}"
@@ -215,6 +254,10 @@ def run_batch_evaluation(
     # 汇总
     success = [r for r in results if r.error is None]
     failed = [r for r in results if r.error is not None]
+    if n_missing_seeds:
+        logger.error("有 %d 个 seed 文件不存在，本次评估不完整", n_missing_seeds)
+    if not results:
+        logger.error("没有产生任何评估结果（seeds 全部缺失或转换失败）")
     if success:
         scores = [r.total_score for r in success]
         logger.info("=" * 50)
@@ -249,8 +292,47 @@ def main():
                         help='输出目录 (default: checkpoint 同级的 eval_output/)')
     parser.add_argument('--reward-log', default='',
                         help='reward_log 路径 (default: 从环境变量或默认路径)')
+    # ── 消融试验支持（experiments/tools/run.py 使用）──────────────
+    parser.add_argument('--config-override', default=None,
+                        help='覆盖 ModelConfig 字段的 JSON（仅行为 flag 可用，'
+                             '架构 flag 会让 checkpoint 缺参数）')
+    parser.add_argument('--gen-override', default=None,
+                        help=f'覆盖生成侧参数的 JSON，允许字段: '
+                             f'{sorted(_GEN_OVERRIDE_KEYS)}')
+    parser.add_argument('--seed', type=int, default=None,
+                        help='随机种子。消融必须固定，否则结果不可复现')
 
     args = parser.parse_args()
+
+    if args.seed is not None:
+        import random
+        import numpy as np
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(args.seed)
+        logger.info("随机种子: %d", args.seed)
+
+    config_override = None
+    if args.config_override:
+        import json
+        try:
+            config_override = json.loads(args.config_override)
+        except json.JSONDecodeError as e:
+            parser.error(f'--config-override 不是合法 JSON: {e}')
+
+    gen_override = None
+    if args.gen_override:
+        import json
+        try:
+            gen_override = json.loads(args.gen_override)
+        except json.JSONDecodeError as e:
+            parser.error(f'--gen-override 不是合法 JSON: {e}')
+        unknown = [k for k in gen_override if k not in _GEN_OVERRIDE_KEYS]
+        if unknown:
+            parser.error(f'--gen-override 含未知字段 {unknown}；'
+                         f'允许 {sorted(_GEN_OVERRIDE_KEYS)}')
 
     # 加载模型
     from chopinote_model.config import ModelConfig
@@ -297,6 +379,35 @@ def main():
         logger.warning('checkpoint 缺失 %d 个参数: %s', len(missing), missing[:8])
     if unexpected:
         logger.warning('checkpoint 多出 %d 个参数: %s', len(unexpected), unexpected[:8])
+
+    if config_override:
+        unknown = [k for k in config_override if not hasattr(cfg, k)]
+        if unknown:
+            parser.error(f'--config-override 含未知 ModelConfig 字段: {unknown}')
+        for k, v in config_override.items():
+            setattr(cfg, k, v)
+        logger.info('ModelConfig 覆盖: %s', config_override)
+        # 覆盖后必须重建模型：架构 flag 决定 nn.Module 是否创建，
+        # 只改 cfg 再 load_state_dict(strict=False) 会静默留下随机初始化的
+        # embedding，消融结果变成噪声。
+        model = MusicTransformer(cfg)
+        missing, unexpected = model.load_state_dict(
+            ckpt['model_state_dict'], strict=False)
+        if missing:
+            logger.error(
+                '覆盖后 checkpoint 缺失 %d 个参数（如 %s）：这些参数保持随机'
+                '初始化，消融结果不可信。架构 flag 的消融必须重训。',
+                len(missing), missing[:5])
+            if any(k in config_override for k in (
+                    'use_ssf', 'use_section_attention', 'use_voice_identity',
+                    'use_voice_bias', 'use_voice_count', 'use_figuration',
+                    'use_cadence', 'use_dur_sat', 'use_measure_in_section',
+                    'use_func_section', 'use_func_bar', 'use_func_beat',
+                    'use_qk_norm', 'use_head_scale')):
+                parser.error(
+                    '关闭架构 flag 会让 checkpoint 缺参数且被静默跳过；'
+                    '请改用重训档（experiments/suites/arch.yaml）')
+
     model = model.bfloat16().to(device)
     model.eval()
     logger.info("模型: %.2fB params, step=%s loss=%.4f",
@@ -337,6 +448,7 @@ def main():
         max_bars=args.max_bars,
         output_dir=output_dir,
         reward_log_path=reward_log,
+        gen_override=gen_override,
     )
 
     # 输出 JSON summary

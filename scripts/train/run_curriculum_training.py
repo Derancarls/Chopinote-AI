@@ -5,19 +5,32 @@ Phase 1: MIDI 数据预训练（屏蔽表现力 token，学习音符骨架）
 Phase 2: MusicXML 数据微调（全量 token，学习完整表达）
 
 用法:
-    python scripts/run_curriculum_training.py \
+    python scripts/train/run_curriculum_training.py \
         --midi-train-list data/processed/midi_train.txt \
         --musicxml-train-list data/processed/train.txt \
         --val-list data/processed/val.txt \
         --phase1-steps 50000 --phase2-steps 50000
+
+消融用法（experiments/tools/run.py 组装这些参数）:
+    python scripts/train/run_curriculum_training.py \
+        --midi-train-list ... --musicxml-train-list ... \
+        --model-scale proxy-s \
+        --config-override '{"use_ssf": false}' \
+        --train-override '{"total_steps": 20000}' \
+        --seed 42
 """
 import argparse
 import gc
+import json
 import logging
+import random
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# scripts/train/ 距仓库根 3 层；parent.parent 指向 scripts/，会让
+# `import chopinote_model` 只在 CWD 恰好是仓库根时可用。
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_PROJECT_ROOT))
 
 # ── CUDA 分配器配置（必须在 torch import 前设置）───────────────
 import os
@@ -28,6 +41,7 @@ os.environ['PYTORCH_CUDA_ALLOC_CONF'] = (
 )
 # ─────────────────────────────────────────────────────────────
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
@@ -121,13 +135,61 @@ def main():
                         help='评估生成长度')
     parser.add_argument('--eval-temperatures', type=str, default='0.9,1.1',
                         help='评估温度档位（逗号分隔）')
+    # ── 消融试验支持（experiments/tools/run.py 使用）──────────────
+    parser.add_argument('--model-scale', type=str, default='full',
+                        choices=['full', 'proxy-s', 'proxy-l'],
+                        help='模型规模档位。proxy-* 用于消融筛选，full 为 1.21B')
+    parser.add_argument('--config-override', type=str, default=None,
+                        help='覆盖 ModelConfig 字段的 JSON，如 \'{"use_ssf": false}\'')
+    parser.add_argument('--train-override', type=str, default=None,
+                        help='覆盖 TrainingConfig 字段的 JSON')
+    parser.add_argument('--seed', type=int, default=None,
+                        help='随机种子。消融必须固定，否则无法区分组件无效与随机波动')
     args = parser.parse_args()
+
+    # ── 随机种子（必须在建模型前设置）──────────────────────────────
+    if args.seed is not None:
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(args.seed)
+        logger.info(f'随机种子: {args.seed}')
+    else:
+        logger.warning('未指定 --seed：本次训练不可复现，消融结果无法与对照组比较')
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     logger.info(f'设备: {device}')
 
+    # ── 模型规模档位 ────────────────────────────────────────────
+    _SCALES = {
+        'full': {},
+        'proxy-s': {'d_model': 256, 'n_layers': 4, 'n_heads': 4, 'd_ff': 1024,
+                    'max_seq_len': 1024},
+        'proxy-l': {'d_model': 512, 'n_layers': 6, 'n_heads': 8, 'd_ff': 2048,
+                    'max_seq_len': 2048},
+    }
+    model_kwargs = dict(_SCALES[args.model_scale])
+    if args.model_scale != 'full':
+        logger.info(f'模型规模: {args.model_scale} → {model_kwargs}')
+        logger.warning(
+            'proxy 档的侧信道 embedding 参数量占比被放大（proxy-s 约 1.5%，'
+            '全量约 0.034%），消融幅度相对全量有失真，仅作方向性参考')
+
+    if args.config_override:
+        try:
+            override = json.loads(args.config_override)
+        except json.JSONDecodeError as e:
+            parser.error(f'--config-override 不是合法 JSON: {e}')
+        unknown = [k for k in override if not hasattr(ModelConfig(), k)]
+        if unknown:
+            parser.error(f'--config-override 含未知 ModelConfig 字段: {unknown}')
+        model_kwargs.update(override)
+        logger.info(f'ModelConfig 覆盖: {override}')
+
     # Model — 直接在 GPU bf16 创建，避免 fp32→bf16 中间态翻倍
-    model_config = ModelConfig(gradient_checkpointing=not args.no_checkpointing)
+    model_config = ModelConfig(
+        gradient_checkpointing=not args.no_checkpointing, **model_kwargs)
     model = MusicTransformer(model_config).bfloat16().to(device)
     mem = torch.cuda.memory_allocated(device) / 1024**3
     total_params = sum(p.numel() for p in model.parameters())
@@ -183,6 +245,17 @@ def main():
         eval_max_bars=args.eval_max_bars,
         eval_temperatures=args.eval_temperatures,
     )
+    if args.train_override:
+        try:
+            t_override = json.loads(args.train_override)
+        except json.JSONDecodeError as e:
+            parser.error(f'--train-override 不是合法 JSON: {e}')
+        unknown = [k for k in t_override if not hasattr(train_config, k)]
+        if unknown:
+            parser.error(f'--train-override 含未知 TrainingConfig 字段: {unknown}')
+        for k, v in t_override.items():
+            setattr(train_config, k, v)
+        logger.info(f'TrainingConfig 覆盖: {t_override}')
     if args.dpo_enabled:
         logger.info('DPO 自动微调: 启用 (间隔=%d步, 最少=%d条目)',
                     args.dpo_interval, args.dpo_min_entries)

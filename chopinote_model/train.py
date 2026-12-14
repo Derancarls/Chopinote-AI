@@ -145,6 +145,11 @@ class Trainer:
         self.best_loss = float('inf')
         self._last_avg_loss = float('inf')
         self._save_thread: Optional[threading.Thread] = None
+        # Seeded once from the global torch RNG, which the entry point seeds
+        # before constructing the Trainer. Gives DataLoader a deterministic
+        # shuffle order so two ablation runs with the same seed match.
+        self._data_generator = torch.Generator()
+        self._data_generator.manual_seed(int(torch.randint(0, 2**31 - 1, (1,)).item()))
 
         # ── EMA 权重追踪 ────────────────────────────────────
         self._ema_beta = train_config.ema_beta
@@ -411,6 +416,10 @@ class Trainer:
                 collate_fn=_get_collate_fn(
                     config, self.model_config.max_seq_len),
                 drop_last=True,
+                # Seeded generator: without it the shuffle order comes from the
+                # unseeded global RNG, so two ablation runs with the same seed
+                # would still see different batch orders.
+                generator=self._data_generator,
             )
 
             masked_ids: Optional[set] = None
