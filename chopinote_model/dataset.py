@@ -300,13 +300,13 @@ def _compute_measure_in_section(tokens: list[int],
         section_data.get('section_token_positions', [])
         if section_data is not None else []
     )
-    ms_in_section = 0
+    ms_in_section = -1
     for i, tid in enumerate(tokens):
         if i in sec_positions:
-            ms_in_section = 0
-        elif tid == bar_token_id:
+            ms_in_section = -1
+        if tid == bar_token_id:
             ms_in_section += 1
-        result[i] = min(ms_in_section, max_ms)
+        result[i] = min(max(ms_in_section, 0), max_ms)
     return result
 
 
