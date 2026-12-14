@@ -51,6 +51,15 @@ def _build_packed_mask(seq_ids: torch.Tensor) -> torch.Tensor:
     返回: (B, 1, T, T), 0=allow, -inf=block
     """
     B, T = seq_ids.shape
+    # The current implementation materializes a dense B×T×T mask.
+    # Refuse pathological allocations before they trigger an allocator OOM.
+    max_mask_elements = 64 * 1024 * 1024
+    if B * T * T > max_mask_elements:
+        raise MemoryError(
+            f'Dense packed attention mask would contain {B*T*T:,} elements; '
+            f'limit is {max_mask_elements:,}. Disable sequence packing or '
+            'use a block-sparse/varlen attention backend.'
+        )
     device = seq_ids.device
     # 同一序列内允许注意力 + causal
     same_seq = (seq_ids.unsqueeze(-1) == seq_ids.unsqueeze(-2))  # (B, T, T)
