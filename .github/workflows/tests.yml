@@ -1,0 +1,43 @@
+name: tests
+
+on:
+  push:
+    branches: [main, 'v0.4.X', 'chopinote/**']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # Pure-Python contract tests: no torch / music21 / lmdb needed, so they run
+  # in seconds on a bare Python install and gate the annotation-schema and
+  # token-contract invariants that are the most likely silent breakages.
+  contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pytest
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest
+      - name: Byte-compile every module
+        run: python -m compileall -q chopinote_model chopinote_dataset chopinote_abc chopinote_cli scripts tests
+      - name: Contract tests
+        run: python -m pytest tests/test_contracts.py -q
+
+  # Full suite. CUDA-gated tests skip themselves; nothing here needs a GPU.
+  full:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install (CPU torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[dev]"
+      - name: Run test suite
+        run: python -m pytest tests/ -q

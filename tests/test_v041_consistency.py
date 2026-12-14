@@ -36,23 +36,6 @@ from chopinote_model.generate import (
 from chopinote_model.model import MusicTransformer
 
 
-def _load_script(name):
-    """Import a standalone script under scripts/ by path.
-
-    scripts/ is not a package, and these scripts import chopinote_* lazily
-    inside main(), so loading by path works regardless of the working
-    directory.
-    """
-    import importlib.util
-    from pathlib import Path
-
-    path = Path(__file__).resolve().parent.parent / 'scripts' / f'{name}.py'
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def _tiny_model(tokenizer, max_seq_len=32):
     config = ModelConfig(
         vocab_size=tokenizer.vocab_size,
@@ -422,44 +405,115 @@ def test_ssf_circular_loss_is_disabled_for_tonic_anchored_fields_by_default():
     assert ModelConfig().use_circular_ssf_loss is False
 
 
-def test_bar_indexed_consumers_reject_token_only_ssf_schema():
-    """A schema without section_start_bars must fail loudly, not silently.
+def test_compare_tokens_to_xml_detects_wrong_pitches():
+    """The fidelity check must compare content, not only note counts.
 
-    Reading section_boundaries (TOKEN offsets) as bar indices collapsed every
-    bar into section 0, so multi-section harmony annotation degraded to a
-    single section without raising.
+    Counting alone returned fidelity 1.0 / ok True for a render whose every
+    pitch was transposed, which hid the renderer offset bug entirely.
     """
-    for name in ('annotate_function', 'audit_fig_func_sample', 'audit_ssf_sample'):
-        module = _load_script(name)
-        with pytest.raises(ValueError, match='section_start_bars'):
-            module._section_start_bars({
-                'tonic_fields': [[0.0] * 12, [1.0] + [0.0] * 11],
-                'section_boundaries': [0, 400],
-                'local_fields': {},
-                'beat_fields': {},
-            })
+    import types
+
+    from chopinote_abc import scoring
+
+    bar = tokenizer.bar_token_id
+    tonic_c = tokenizer.encode_token('<Tonic C>')
+    n0 = tokenizer.encode_token('<Note_ON 0>')
+    n4 = tokenizer.encode_token('<Note_ON 4>')
+    vel = tokenizer.encode_token('<Velocity 4>')
+    dur = tokenizer.encode_token('<Duration 4>')
+    tokens = [bar, tonic_c, n0, vel, dur, n4, vel, dur]
+
+    class _Note:
+        def __init__(self, pitch, duration):
+            self.pitch = pitch
+            self.duration = duration
+            self.is_rest = False
+            self.staff = 1
+
+    class _Measure:
+        def __init__(self, number, notes):
+            self.number = number
+            self.notes = notes
+
+    def _score_with(pitches):
+        return types.SimpleNamespace(
+            measures=[_Measure(1, [_Note(p, 1.0) for p in pitches])])
+
+    original = scoring.parse_musicxml
+    try:
+        scoring.parse_musicxml = lambda _path: _score_with([67, 71])
+        wrong = scoring.compare_tokens_to_xml(tokens, tokenizer, 'x.xml', 0)
+        assert wrong['ok'] is False
+        assert wrong['content_match'] == 0.0
+
+        scoring.parse_musicxml = lambda _path: _score_with([60, 64])
+        right = scoring.compare_tokens_to_xml(tokens, tokenizer, 'x.xml', 0)
+        assert right['ok'] is True
+        assert right['content_match'] == 1.0
+    finally:
+        scoring.parse_musicxml = original
 
 
-def test_bar_indexed_consumers_map_bars_to_the_right_section():
-    """With section_start_bars present, later bars must reach later sections."""
-    module = _load_script('annotate_function')
+def test_func_category_classifies_mediant_as_tonic():
+    """`iii` must not be swallowed by the `ii` prefix test.
 
-    tonic_0 = [0.0] * 12
-    tonic_1 = [1.0] + [0.0] * 11
-    result = module.annotate_from_ssf({
-        'schema_version': 3,
-        'tonic_fields': [tonic_0, tonic_1],
-        'section_boundaries': [0, 400],   # token offsets — must be ignored
-        'section_start_bars': [0, 2],     # bar indices
-        'local_fields': {},
-        'beat_fields': {
-            '0': {'0': tonic_0}, '1': {'0': tonic_0},
-            '2': {'0': tonic_1}, '3': {'0': tonic_1},
-        },
-    })
+    The old startswith('ii') branch classified `iii` as subdominant while
+    `III` matched the tonic branch, so the two spellings disagreed.
+    """
+    from chopinote_model.generate import _func_category
 
-    assert [entry['bar'] for entry in result['bar_funcs']] == [0, 1, 2, 3]
-    assert module._section_start_bars({'section_start_bars': [0, 2]}) == [0, 2]
+    assert _func_category('iii') == _func_category('III') == 1
+    assert _func_category('ii') == _func_category('II') == 2
+    assert _func_category('ii°') == 2
+    assert _func_category('I') == 1
+    assert _func_category('IV') == 2
+    assert _func_category('V') == 3
+    assert _func_category('iv') == 4
+    # Applied chords have no training class.
+    assert _func_category('V/V') == 0
+    assert _func_category(None) == 0
+
+
+def test_section_arrays_expand_from_compact_schema():
+    """annotate_sections_v2 writes the compact schema; it must still load.
+
+    It overwrites the same LMDB key that structure_annotator writes, but omits
+    per-token section_ids/section_types. The old code asserted the array
+    length and raised on every v2-annotated sample.
+    """
+    from chopinote_model.dataset import _expand_section_arrays
+
+    compact = {
+        'section_token_positions': [2, 5],
+        'section_attrs': [{'type': 14, 'bars': 3}, {'type': 15, 'bars': 2}],
+    }
+    ids, types = _expand_section_arrays(compact, 7, 0, 7)
+    assert ids.tolist() == [0, 0, 1, 1, 1, 2, 2]
+    assert types.tolist() == [0, 0, 14, 14, 14, 15, 15]
+
+    # Cropping must stay aligned with input_ids.
+    ids, types = _expand_section_arrays(compact, 7, 3, 3)
+    assert ids.tolist() == [1, 1, 2]
+    assert types.tolist() == [14, 14, 15]
+
+    # A stale per-token sidecar is still an error, not a silent misalignment.
+    with pytest.raises(ValueError):
+        _expand_section_arrays(
+            {'section_ids': [1, 2], 'section_types': [1, 2]}, 7, 0, 7)
+
+
+def test_lmdb_version_prefix_tracks_version_constant():
+    """Cursor scans must not hardcode a version prefix.
+
+    A literal b'v4:' against a v5 store makes the scan land on the first v5
+    key and break immediately, so the script reports "nothing to annotate"
+    and exits successfully without doing any work.
+    """
+    from chopinote_dataset.lmdb_store import LMDBStore
+
+    prefix = LMDBStore.version_prefix()
+    assert prefix == f'v{LMDBStore.VERSION}:'.encode('utf-8')
+    assert LMDBStore.version_prefix(4) == b'v4:'
 
 
 def test_training_and_inference_use_the_same_functional_ssf_templates():

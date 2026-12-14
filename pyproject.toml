@@ -25,8 +25,25 @@ dependencies = [
     "tqdm>=4.67",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+]
+
 [project.scripts]
 chopin = "chopinote_cli.main:main"
 
 [tool.setuptools.packages.find]
 include = ["chopinote_cli*", "chopinote_dataset*", "chopinote_model*", "chopinote_abc*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Repo root on sys.path so `from scripts import generate_ssf` resolves without
+# an editable install; scripts/ has no __init__.py (namespace package).
+pythonpath = ["."]
+addopts = "-ra --strict-markers"
+markers = [
+    "cuda: requires a CUDA device",
+    "slow: long-running test",
+]

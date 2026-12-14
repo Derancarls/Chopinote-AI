@@ -5,9 +5,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from chopinote_dataset.tokenizer import REMITokenizer
-
 
 @pytest.fixture(scope="module")
 def tokenizer():
+    # Imported inside the fixture: chopinote_dataset/__init__ pulls music21,
+    # so a module-level import would make every test file uncollectable on a
+    # bare Python install (the pure-Python contract tests need no dependency).
+    from chopinote_dataset.tokenizer import REMITokenizer
+
     return REMITokenizer(grid_size=16, velocity_levels=8)
