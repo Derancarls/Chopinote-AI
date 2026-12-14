@@ -115,6 +115,11 @@ def _compute_dur_sat_ids(tokens: list[int], bar_token_id: int = 4) -> list[int]:
 
 _CADENCE_NAME_TO_ID = {'PAC': 1, 'IAC': 2, 'HC': 3, 'DC': 4, 'PC': 5}
 
+# Functional-harmony labels → embedding ids. Module-level so the inference side
+# can map seed annotations onto the same ids; it used to be a local inside
+# __getitem__, which made the mapping unreachable from outside.
+_FUNC_NAME_TO_ID = {'T': 1, 'SD': 2, 'D': 3, 'SDom': 4}
+
 
 def _compute_cadence_ids(tokens: list[int], cadence_data: Optional[dict],
                           bar_token_id: int = 4) -> list[int]:
@@ -684,7 +689,6 @@ class TokenDataset(Dataset):
         # ── 和弦数据 — v0.3.0 已移除 Chord tokens, 不再需要 .chord.json ──
 
         # ── 功能化和声 three granularities (v0.3.3): 段落/小节/节拍 ──
-        _FUNC_NAME_TO_ID = {'T': 1, 'SD': 2, 'D': 3, 'SDom': 4}
         func_data = self._load_func_data(file_idx)
         n_total = len(tokens)
 

@@ -512,6 +512,7 @@ def _build_inference_conditioning(
     seed_bar_count: int,
     voice_plan: list[int],
     gen_params: GenerationParams | None = None,
+    seed_annotation: dict | None = None,
 ) -> dict[str, torch.Tensor]:
     """Build training-aligned side channels for autoregressive inference.
 
@@ -522,6 +523,12 @@ def _build_inference_conditioning(
     gen_params selects the SSF variant (v0.4.1): 'weighted' uses the training
     templates, 'binary' uses chord_func_to_ssf, and use_cadence_boost
     strengthens the SSF inside a cadence zone.
+
+    seed_annotation carries func / fig / cadence labels for the seed bars,
+    computed by chopinote_model.seed_annotation with the same pure functions
+    the training-side annotation pipeline uses. Without it the seed bars fall
+    back to scanning tokens, which yields zeros for fig and cadence because a
+    seed carries no <FigV> / <Cad> tokens — the mismatch this argument fixes.
     """
     from chopinote_model.dataset import _compute_voice_counts, _ssf_from_func_id
 
@@ -591,10 +598,36 @@ def _build_inference_conditioning(
     section_info = [_section_info(b) for b in range(bar_count)]
     note_intervals = _bar_note_intervals(tokens, tokenizer)
 
+    # ── Seed 标注（v0.4.1）：与训练侧同源 ─────────────────────────
+    # func / fig / cadence labels for seed bars, computed with the same pure
+    # functions the training annotation pipeline runs. A seed carries no
+    # <FigV> / <Cad> tokens, so scanning tokens would leave those channels at
+    # zero while training fills them from LMDB labels.
+    seed_side: dict[str, list[int]] = {}
+    seed_bar_func_ids: dict[int, int] = {}
+    if seed_annotation:
+        from chopinote_model.dataset import _FUNC_NAME_TO_ID
+        for b in seed_annotation.get('func', {}).get('bar_funcs', []) or []:
+            seed_bar_func_ids[b.get('bar', -1)] = _FUNC_NAME_TO_ID.get(
+                b.get('func', ''), 0)
+        if seed_bar_count > 0:
+            try:
+                from chopinote_model.seed_annotation import (
+                    side_channels_from_annotation)
+                seed_side = side_channels_from_annotation(
+                    seed_annotation, n, tokenizer.bar_token_id, tokens)
+            except Exception:  # noqa: BLE001
+                seed_side = {}
+
     def _ssf_for_bar(bar_idx: int) -> list[float]:
-        # Seed bars carry observed harmony. Generated bars keep the A1 plan
-        # fixed for the whole bar; switching to a partial-note histogram in
-        # the middle of a bar would make cached tokens inconsistent.
+        # Training builds the SSF field from the bar-level functional label
+        # for every bar, seed bars included (_build_ssf_from_func_ids). A note
+        # histogram is a different distribution, so it would only be used
+        # when no func label is available for that bar.
+        if bar_idx < seed_bar_count and bar_idx in seed_bar_func_ids:
+            return _ssf_from_func_id(
+                seed_bar_func_ids[bar_idx], model.config.ssf_dim)
+
         intervals = (
             note_intervals.get(bar_idx, [])
             if bar_idx < seed_bar_count else []
@@ -648,7 +681,9 @@ def _build_inference_conditioning(
     ssf_by_bar = [_ssf_for_bar(b) for b in range(bar_count)]
 
     def _func_for_bar(bar_idx: int) -> int:
-        if bar_idx < seed_bar_count or not getattr(a1, 'harmony', None):
+        if bar_idx < seed_bar_count:
+            return seed_bar_func_ids.get(bar_idx, 0)
+        if not getattr(a1, 'harmony', None):
             return 0
         chord = a1.get_chord(bar_idx - seed_bar_count)
         return _func_category(chord.func if chord else None)
@@ -679,6 +714,21 @@ def _build_inference_conditioning(
         model._build_cadence_ids(input_tensor)[0]
         if model.config.use_cadence else zeros
     )
+
+    # Seed bars: prefer the annotation over token scanning. A seed carries no
+    # <FigV> / <Cad> tokens, so _build_voicefig_ids / _build_cadence_ids
+    # return 0 for the whole seed region while training fills it from LMDB
+    # labels. Only the seed region is overridden; generated bars keep using
+    # the framework tokens A1 injects.
+    if seed_side and seed_bar_count > 0:
+        seed_idx = [i for i in range(n) if bar_ids[i] < seed_bar_count]
+        for name, target in (('fig_ids', fig_ids), ('cadence_ids', cadence_ids)):
+            values = seed_side.get(name)
+            if not values:
+                continue
+            for i in seed_idx:
+                if i < len(values):
+                    target[i] = values[i]
 
     ssf_fields = torch.tensor(
         [ssf_by_bar[bar_ids[i]] for i in range(n)],
@@ -1277,6 +1327,7 @@ def stage3_iterative_generate(
     voice_plan: list[int] | None = None,  # v0.3.2: 活跃声部, None=全开
     abc_logger=None,
     gen_params: GenerationParams | None = None,
+    seed_annotation: dict | None = None,
 ) -> tuple[list[int], dict | None]:
     """Stage 3 逐段迭代生成 + ABC Engine 闭环 (框架-内容分离版)。
 
@@ -1286,6 +1337,9 @@ def stage3_iterative_generate(
       - B1 禁令从 ~570 暴降到 ~6 条规则
 
     gen_params 控制 v0.4.1 接线的 ABC 模块，全部默认关闭。
+
+    seed_annotation 为 seed 的 func / fig / cadence 标注。省略时现场用
+    chopinote_model.seed_annotation 计算，与训练侧标注管线同源。
     """
     from chopinote_abc.database import A1DB, A2DB, A3DB, SeedContext
     from chopinote_abc.planner import (plan_structure, plan_harmony,
@@ -1293,6 +1347,13 @@ def stage3_iterative_generate(
 
     if gen_params is None:
         gen_params = GenerationParams()
+
+    if seed_annotation is None:
+        try:
+            from chopinote_model.seed_annotation import annotate_seed_tokens
+            seed_annotation = annotate_seed_tokens(seed_tokens, tokenizer)
+        except Exception:  # noqa: BLE001
+            seed_annotation = None
 
     # Dropout must be off: callers that do not call model.eval() themselves
     # (any third-party caller of this public entry point) would otherwise
@@ -1304,7 +1365,8 @@ def stage3_iterative_generate(
     try:
         return _stage3_iterative_generate_impl(
             model, tokenizer, seed_tokens, max_bars, form, max_retries,
-            base_temperature, top_k, voice_plan, abc_logger, gen_params)
+            base_temperature, top_k, voice_plan, abc_logger, gen_params,
+            seed_annotation)
     finally:
         if was_training:
             model.train()
@@ -1322,6 +1384,7 @@ def _stage3_iterative_generate_impl(
     voice_plan: list[int] | None,
     abc_logger,
     gen_params: GenerationParams,
+    seed_annotation: dict | None = None,
 ) -> tuple[list[int], dict | None]:
     from chopinote_abc.database import A1DB, A2DB, A3DB, SeedContext
     from chopinote_abc.planner import (plan_structure, plan_harmony,
@@ -1399,6 +1462,7 @@ def _stage3_iterative_generate_impl(
         model, tokenizer, seed_tokens, a1, a2, a3,
         bar_id, base_temperature, top_k, voice_plan,
         phrase_state, abc_logger=abc_logger, gen_params=gen_params,
+        seed_annotation=seed_annotation,
     )
 
     def _apply_c_fatal_to_retry(attempt_report):
@@ -1434,6 +1498,7 @@ def _stage3_iterative_generate_impl(
             model, tokenizer, seed_tokens, a1, a2, a3,
             bar_id, base_temperature, top_k, voice_plan,
             phrase_state, abc_logger=abc_logger, gen_params=gen_params,
+            seed_annotation=seed_annotation,
         )
 
     _apply_c_fatal_to_retry(report)
@@ -1456,6 +1521,7 @@ def _stage3_generate_once(
     phrase_state=None,
     abc_logger=None,
     gen_params: GenerationParams | None = None,
+    seed_annotation: dict | None = None,
 ) -> tuple[list[int], dict]:
     """单次逐段生成，保持完整 KV 上下文与训练侧信道。"""
     from chopinote_abc.decision import BHardBans, BFeedback, apply_zone_temperature
@@ -1593,7 +1659,7 @@ def _stage3_generate_once(
                 prefix = all_tokens[:prefix_len]
                 conditioning = _build_inference_conditioning(
                     prefix, tokenizer, model, a1, seed_bar_count, voice_plan,
-                    gen_params)
+                    gen_params, seed_annotation)
                 chunk_tensor = torch.tensor([chunk], dtype=torch.long, device=device)
                 output = model.forward(
                     chunk_tensor,
