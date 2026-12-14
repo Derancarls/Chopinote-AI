@@ -339,16 +339,17 @@ _SECTION_TYPE_IDS: dict[str, int] = {
 
 
 def _func_category(func: str | None) -> int:
-    """Map a planned chord function to the 5-way functional-harmony field."""
+    """Map Roman-numeral harmony to 0=unknown, 1=T, 2=SD, 3=D, 4=SDom."""
     if not func:
         return 0
+    # Applied chords (e.g. V/V) have no dedicated class in training labels.
     if '/' in func:
-        return 4  # secondary dominant / applied function
+        return 0
     if func in ('V', 'v', 'V7', 'vii', 'vii°', 'vii°7'):
         return 3
-    if func.startswith(('iv', 'It6', 'Fr6', 'Ger6')):
+    if func.startswith('iv'):
         return 4
-    if func.startswith(('IV', 'ii', 'ii°', 'N')):
+    if func.startswith(('IV', 'ii', 'ii°', 'N', 'It6', 'Fr6', 'Ger6')):
         return 2
     if func.startswith(('I', 'i', 'vi', 'VI', 'iii', 'III')):
         return 1
