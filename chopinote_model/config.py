@@ -51,7 +51,7 @@ class ModelConfig:
     ssf_loss_weight: float = 0.1
     ssf_tonic_weight: float = 1.0
     ssf_local_weight: float = 0.5
-    use_circular_ssf_loss: bool = True     # v0.3.4: cyclic MSE (mod 12 torus)
+    use_circular_ssf_loss: bool = False    # SSF dimensions are tonic-anchored; do not rotate targets by default
 
     # --- 声部感知（voice-aware） ---
     use_voice_count: bool = True
