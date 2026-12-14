@@ -102,7 +102,7 @@ python scripts/train/run_curriculum_training.py \
 - `voice_embedding: nn.Embedding(5, d_model)` — zero-init per-voice identity
 - `voice_same/samepos` bias (2 learnable scalars) — same-voice history + same-position cross-voice
 
-**Vocabulary**: 929 → 542 → 574 tokens (v0.3.3)
+**Vocabulary**: 929 → 542 → 574 → **606 tokens** (v0.4.2: grid 16→32)
 - Removed: 30 Key, 30 Anticipate, 21 Chord func/7th/Inv, 508 unused Program
 - Added: 12 Tonic, 4 Voice, 12 Fig, 5 Cadence
 
@@ -133,13 +133,13 @@ A1 (框架记忆) → A2 (动机提取) → A3 (统计画像) → B1 (硬约束)
 
 - **`chopinote_model/`** — Decoder-only Transformer:
   - `model.py` — MusicTransformer, 24 layers, 1.21B params, RoPE, **QK-Norm**, per-head scaling, **SSF field injection** (ssf_proj), **voice_embedding** (per-voice identity), **voice_bias** (same-voice/same-pos), **fig_embedding**, **cadence_embedding**, sec_bias (α/β/γ/δ), voice_count_embedding, measure_in_section_embedding, SectionPredictionHead, SSFReconstructionHead, weight tying, FP8 Linear, logit soft-capping.
-  - `config.py` — ModelConfig (vocab_size=574, use_ssf, ssf_dim=12, n_voice_ids=5, n_fig_types=12, n_cadence_types=6), TrainingConfig (FP8, Z-loss, EMA, dropout schedule, SSF loss weight)
+  - `config.py` — ModelConfig (vocab_size=606, use_ssf, ssf_dim=12, n_voice_ids=5, n_fig_types=12, n_cadence_types=6), TrainingConfig (FP8, Z-loss, EMA, dropout schedule, SSF loss weight)
   - `train.py` — Trainer: next_token + sec_type(CE) + key_head(MSE) + SSF_recon(MSE) + Z-loss. No chord loss.
   - `dataset.py` — TokenDataset, supports LMDB mode (`use_lmdb=True`) with numpy→torch fast path. Auto-loads sec/ssf/fig/func from LMDB. Lengths from LMDB (8 bytes per lookup).
   - `generate.py` — **UNCHANGED from v0.2.x** (待 v0.3.4 框架-内容分离重写).
 
 - **`chopinote_dataset/`** — Data:
-  - `tokenizer.py` — REMITokenizer, **vocab=574** (grid_size=16, velocity_levels=8). TONIC_NAMES(12), VOICE_NAMES(4), PROGRAM_NAMES(43), FIGURATION_NAMES(12), CADENCE_NAMES(6).
+  - `tokenizer.py` — REMITokenizer, **vocab=606** (grid_size=32, velocity_levels=8; position fixed at one sixteenth note, bar capacity per time signature). TONIC_NAMES(12), VOICE_NAMES(4), PROGRAM_NAMES(43), FIGURATION_NAMES(12), CADENCE_NAMES(6).
   - `converter.py` — MusicXML/PDMX/MIDI→REMI.
   - `renderer.py` — REMI→MusicXML (fast path via ElementTree).
   - `lmdb_store.py` — LMDBStore: `get_tokens()` / `get_ssf()` / `get_func()` / `get_sec()` / `get_length()` / `get_raw()` / `_txn_put()`.
@@ -163,7 +163,9 @@ A1 (框架记忆) → A2 (动机提取) → A3 (统计画像) → B1 (硬约束)
 
 ### Key Constraints
 
-- Vocab: 574 tokens, deterministic given grid_size=16, velocity_levels=8
+- Vocab: 606 tokens, deterministic given grid_size=32, velocity_levels=8
+- **grid_size=32 bounds the Position/Duration vocabulary only**, not the bar capacity;
+  use `REMITokenizer.bar_capacity(timesig)` for per-bar capacity (4/4→16, 6/4→24, 4/2→32).
 - CloudTrain branch: local/remote diverged, write-only push only
 - Git commits: `Derancarls <derancarls@foxmail.com>`, **NO** `Co-Authored-By`
 - **禁止自动提交**: 未经用户明确要求，不得执行 `git commit`。只有用户明确说"提交"时才能提交

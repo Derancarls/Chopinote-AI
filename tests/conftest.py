@@ -13,4 +13,6 @@ def tokenizer():
     # bare Python install (the pure-Python contract tests need no dependency).
     from chopinote_dataset.tokenizer import REMITokenizer
 
-    return REMITokenizer(grid_size=16, velocity_levels=8)
+    # v0.4.2: production default is grid_size=32 (fixed sixteenth positions);
+    # the fixture must match the configuration the model actually ships with.
+    return REMITokenizer(grid_size=32, velocity_levels=8)

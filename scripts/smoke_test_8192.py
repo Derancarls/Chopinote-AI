@@ -92,7 +92,7 @@ logits, sec_head_logits, ssf_pred = model(
     func_beat_ids=batch.get('func_beat_ids'),
     return_sec_head=True,
 )
-print(f"  logits: {logits.shape} (expected: [2, 8192, 574])")
+print(f"  logits: {logits.shape} (expected: [2, 8192, 606])")
 print(f"  forward 显存: {torch.cuda.memory_allocated() / 1024**3:.2f} GiB "
       f"(+{torch.cuda.memory_allocated()/1024**3 - mem_before_fwd:.2f})")
 

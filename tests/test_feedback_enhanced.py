@@ -176,4 +176,4 @@ class TestBDecision:
 
 class TestTokenizer:
     def test_vocab_size(self, tokenizer):
-        assert tokenizer.vocab_size == 574
+        assert tokenizer.vocab_size == 606

@@ -85,17 +85,17 @@ A1 (框架记忆) → A2 (动机提取) → A3 (统计画像) → B1 (硬约束)
 - **`chopinote_model/`** — Decoder-only Transformer:
   - `model.py` — MusicTransformer, 24 layers, 1.21B params, RoPE, **QK-Norm**, per-head scaling, **SSF field injection** (ssf_proj), **voice_embedding** (per-voice identity), **voice_bias** (same-voice/same-pos), **fig_embedding**, **cadence_embedding**, sec_bias (α/β/γ/δ), voice_count_embedding, measure_in_section_embedding, SectionPredictionHead (key: 12-dim regression, type: 23-class), SSFReconstructionHead, weight tying, FP8 Linear, logit soft-capping.
     - **Removed** (v0.3.0): chord_embedding, chord_bias (γ/ε/ζ), ChordPredictionHead, `_compute_chord_bias`
-  - `config.py` — ModelConfig (vocab_size=574, use_ssf, ssf_dim=12, n_voice_ids=5, n_fig_types=12, n_cadence_types=6, n_func_types=5), TrainingConfig (FP8, Z-loss, EMA, dropout schedule, SSF loss weight)
+  - `config.py` — ModelConfig (vocab_size=606, use_ssf, ssf_dim=12, n_voice_ids=5, n_fig_types=12, n_cadence_types=6, n_func_types=5), TrainingConfig (FP8, Z-loss, EMA, dropout schedule, SSF loss weight)
   - `train.py` — Trainer: next_token + sec_type(CE) + key_head(MSE) + SSF_recon(MSE) + Z-loss. No chord loss.
-  - `dataset.py` — TokenDataset, auto-loads `.sec.json` + `.ssf.json`, collate_fn pads ssf_fields
+  - `dataset.py` — TokenDataset, reads LMDB (v5) with `.sec.json`/`.ssf.json` sidecars as legacy fallback, collate_fn pads ssf_fields
   - `generate.py` — maintained Stage3 framework/content engine. It preserves full framework KV context and supplies SSF/function/section/voice/fig/cadence/duration side channels during decoding. Legacy `<Key>` and Chord/Inv generation APIs are removed or explicitly deprecated.
 
 - **`chopinote_dataset/`** — Data:
-  - `tokenizer.py` — REMITokenizer, **vocab=574** (grid_size=16, velocity_levels=8). TONIC_NAMES(12), VOICE_NAMES(4), PROGRAM_NAMES(43), FIGURATION_NAMES(12), CADENCE_NAMES(6), per-voice FigV(44). `framework_token_ids` includes framework Program/Position/Voice tokens.
+  - `tokenizer.py` — REMITokenizer, **vocab=606** (grid_size=32, velocity_levels=8; position fixed at one sixteenth note, bar capacity derived per time signature). TONIC_NAMES(12), VOICE_NAMES(4), PROGRAM_NAMES(43), FIGURATION_NAMES(12), CADENCE_NAMES(6), per-voice FigV(44). `framework_token_ids` includes framework Program/Position/Voice tokens.
   - `converter.py` — MusicXML/PDMX/MIDI→REMI. Emits `<Tonic X>` (not `<Key X>`), `<Program N> <Voice M>` (not `<Program N_M>`), no Anticipate tokens.
-  - `renderer.py` — REMI→MusicXML (fast path via ElementTree, 54000x speedup)
+  - `renderer.py` — REMI→MusicXML (fast path via ElementTree, ~100x speedup)
 
-- **`chopinote_abc/`** — ABC Engine. v0.3.3 advanced modules exist, but opt1/opt3/opt4/opt5 are not all wired into the Stage3 sampling loop yet.
+- **`chopinote_abc/`** — ABC Engine. v0.4.1 wired the v0.3.3 advanced modules into Stage3 behind `GenerationParams` switches (all default off; the CLI does not yet pass `gen_params`).
   - `planner.py` — plan_structure, plan_harmony, **harmony_to_ssf()** (ChordAtBar→12-dim SSF), chord_func_to_ssf()
   - `decision.py` — B1 hard bans, DurSat overflow rules, B2 temperature/innovation and persistent C-feedback bans
   - `scoring.py` — MusicXML review, cross-voice parallel checks, Token↔XML roundtrip, cadence detection and C feedback
@@ -109,7 +109,10 @@ A1 (框架记忆) → A2 (动机提取) → A3 (统计画像) → B1 (硬约束)
 
 ### Key Constraints
 
-- Vocab: 574 tokens, deterministic given grid_size=16, velocity_levels=8
+- Vocab: 606 tokens, deterministic given grid_size=32, velocity_levels=8
+- **grid_size=32 bounds the Position/Duration vocabulary only** — it is NOT the bar
+  capacity. A position is a fixed sixteenth note (0.25 quarter); per-bar capacity comes
+  from `REMITokenizer.bar_capacity(timesig)` (4/4→16, 6/4→24, 4/2→32, 9/8→18, 7/8→14).
 - CloudTrain branch: local/remote diverged, write-only push only
 - Git commits: `Derancarls <derancarls@foxmail.com>`, **NO** `Co-Authored-By`
 - **禁止自动提交**: 未经用户明确要求，不得执行 `git commit`。只有用户明确说"提交"时才能提交
