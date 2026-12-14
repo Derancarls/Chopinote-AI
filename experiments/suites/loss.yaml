@@ -1,0 +1,94 @@
+# 训练策略消融 — proxy-s 档
+#
+# 与 arch.yaml 共用同一 baseline 配置，便于交叉比较：
+# 「组件本身没用」与「组件有用但权重设错了」是两种不同结论。
+suite: loss
+
+baseline:
+  tier: proxy-s
+  train:
+    total_steps: 20000
+    warmup_steps: 1000
+    lr: 3.0e-4
+    batch_size: 8
+    grad_accum_steps: 2
+    frame_weight: 0.1
+    position_token_loss_weight: 2.0
+    repetition_penalty: 1.2
+    z_loss_weight: 1.0e-4
+    aux_head_lr_mult: 0.5
+    attn_bias_lr_mult: 0.1
+  repeat_seeds: [42, 7]
+
+trials:
+  # ── token 级 loss 权重 ──────────────────────────────────────
+  - id: frame_weight_1.0
+    tier: proxy-s
+    desc: 框架 token 不降权（默认 0.1）
+    train: {frame_weight: 1.0}
+    expect: 框架 token 预测变强，内容 token 相对变弱
+    promote_to: proxy-l
+
+  - id: frame_weight_0.0
+    tier: proxy-s
+    desc: 完全不学框架 token
+    train: {frame_weight: 0.0}
+    expect: 框架 token 预测能力丧失；推理时框架由 A1 预插入，影响可能有限
+
+  - id: position_weight_1.0
+    tier: proxy-s
+    desc: Position token 不提权（默认 2.0）
+    train: {position_token_loss_weight: 1.0}
+    expect: 换位感知下降
+
+  - id: repetition_penalty_off
+    tier: proxy-s
+    desc: 关闭连续同类型 token 惩罚（默认 1.2）
+    train: {repetition_penalty: 1.0}
+    expect: 重复 token 增多
+
+  - id: z_loss_off
+    tier: proxy-s
+    desc: 关闭 Z-loss
+    train: {z_loss_weight: 0.0}
+    expect: logit 漂移，数值稳定性下降
+
+  # ── 分组学习率 ──────────────────────────────────────────────
+  - id: aux_lr_1.0
+    tier: proxy-s
+    desc: 辅助头用与 backbone 相同 LR（默认 ×0.5）
+    train: {aux_head_lr_mult: 1.0}
+    expect: 辅助头可能主导梯度
+
+  - id: attn_bias_lr_1.0
+    tier: proxy-s
+    desc: 注意力偏置标量用与 backbone 相同 LR（默认 ×0.1）
+    train: {attn_bias_lr_mult: 1.0}
+    expect: α/β/γ/δ 可能震荡
+
+  # ── 优化与显存 ──────────────────────────────────────────────
+  - id: no_grad_checkpointing
+    tier: proxy-s
+    desc: 关闭梯度检查点（更快但更耗显存）
+    train: {gradient_checkpointing: false}
+    expect: 速度提升；结果应与 baseline 一致（仅效率差异）
+
+  - id: seq_packing_on
+    tier: proxy-s
+    desc: 打开 sequence packing（v0.4.0 曾默认开启，后改为 opt-in）
+    train: {use_sequence_packing: true}
+    expect: 吞吐提升；padding 浪费消除。packed mask 的 NaN 防护已修
+
+  # ── 课程学习 ────────────────────────────────────────────────
+  - id: single_phase
+    tier: proxy-s
+    desc: 不分阶段，直接全量 token 训练（跳过 MIDI 预训练）
+    train: {total_steps: 40000}
+    expect: 与两阶段等步数对比，验证课程学习的价值
+    promote_to: proxy-l
+
+  - id: longer_schedule
+    tier: proxy-s
+    desc: 步数翻倍，验证 20k 是否够收敛
+    train: {total_steps: 40000}
+    expect: 若 val_loss 仍在下降，说明 20k 的结论不稳

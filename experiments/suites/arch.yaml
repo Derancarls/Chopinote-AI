@@ -1,0 +1,141 @@
+# 模型架构开关消融 — proxy-s 档（256d/4L 筛选）+ proxy-l 复核
+#
+# 10 个架构 flag 控制 nn.Module 创建：关掉后 state_dict 少键，
+# 旧 checkpoint 加载会静默跳过 → 必须重训，schema.py 会拒绝 infer 档。
+#
+# 侧信道 embedding 参数量随 d_model 线性缩放，proxy-s 占比 1.49%
+# （全量 0.034%），所以本档只用于筛选「哪些组件有影响」，
+# 幅度需 promote_to: proxy-l 复核。
+suite: arch
+
+baseline:
+  tier: proxy-s
+  train:
+    total_steps: 20000
+    warmup_steps: 1000
+    lr: 3.0e-4
+    batch_size: 8
+    grad_accum_steps: 2
+  repeat_seeds: [42, 7]
+
+trials:
+  # ── 调性与和声 ──────────────────────────────────────────────
+  - id: no_ssf
+    tier: proxy-s
+    desc: 去掉 SSF 12 维 chroma 调性注入
+    model: {use_ssf: false}
+    expect: val_loss 上升；生成样本调性一致性下降
+    promote_to: proxy-l
+
+  - id: no_func_section
+    tier: proxy-s
+    desc: 去掉段落级功能场（保留 bar/beat）
+    model: {use_func_section: false}
+    expect: 段落级和声规划失效
+    promote_to: proxy-l
+
+  - id: no_func_bar
+    tier: proxy-s
+    desc: 去掉小节级功能场
+    model: {use_func_bar: false}
+    expect: 小节级和声标签失效
+    promote_to: proxy-l
+
+  - id: no_func_beat
+    tier: proxy-s
+    desc: 去掉节拍级功能场（保留 section/bar）
+    model: {use_func_beat: false}
+    expect: 验证 beat 粒度是否必要；推理侧本就把 beat 降级为 bar
+    promote_to: proxy-l
+
+  - id: no_func_all
+    tier: proxy-s
+    desc: 三粒度功能场全关
+    model: {use_func_section: false, use_func_bar: false, use_func_beat: false}
+    expect: 与 no_ssf 一起构成「调性信息全无」上界
+
+  # ── 曲式结构 ────────────────────────────────────────────────
+  - id: no_section_attention
+    tier: proxy-s
+    desc: 关掉段落感知注意力（α/β/γ/δ 四标量 + 段落 embedding）
+    model: {use_section_attention: false}
+    expect: 长曲式结构退化
+    promote_to: proxy-l
+
+  - id: no_measure_in_section
+    tier: proxy-s
+    desc: 去掉段内小节偏移 embedding
+    model: {use_measure_in_section: false}
+    expect: 段内位置感知丢失
+
+  # ── 织体与终止式 ────────────────────────────────────────────
+  - id: no_figuration
+    tier: proxy-s
+    desc: 去掉织体 embedding（11 类钢琴织体）
+    model: {use_figuration: false}
+    expect: 织体多样性下降
+    promote_to: proxy-l
+
+  - id: no_cadence
+    tier: proxy-s
+    desc: 去掉终止式 embedding
+    model: {use_cadence: false}
+    expect: 终止式感知丢失
+    promote_to: proxy-l
+
+  # ── 声部 ────────────────────────────────────────────────────
+  - id: no_voice_bias
+    tier: proxy-s
+    desc: 去掉声部注意力偏置（voice_same / voice_samepos）
+    model: {use_voice_bias: false}
+    expect: 声部间协调下降
+    promote_to: proxy-l
+
+  - id: no_voice_identity
+    tier: proxy-s
+    desc: 去掉 per-voice identity embedding
+    model: {use_voice_identity: false}
+
+  - id: no_voice_count
+    tier: proxy-s
+    desc: 去掉同时发声数 embedding
+    model: {use_voice_count: false}
+
+  # ── 时值 ────────────────────────────────────────────────────
+  - id: no_dur_sat
+    tier: proxy-s
+    desc: 去掉 DurSat 时值饱和度 embedding
+    model: {use_dur_sat: false}
+    expect: 小节填充感知丢失
+
+  # ── 注意力机制细节 ──────────────────────────────────────────
+  - id: no_qk_norm
+    tier: proxy-s
+    desc: 去掉 QK-Norm
+    model: {use_qk_norm: false}
+    expect: 训练稳定性下降（可能需要更低 LR）
+
+  - id: no_head_scale
+    tier: proxy-s
+    desc: 去掉 per-head scaling
+    model: {use_head_scale: false}
+
+  # ── 纯行为 flag（不创建参数，可用旧 checkpoint）──────────────
+  - id: no_voice_weighted_loss
+    tier: proxy-s
+    desc: 外声部 loss ×1.5 是否有益
+    model: {use_voice_weighted_loss: false}
+    expect: 外声部旋律质量下降
+    promote_to: proxy-l
+
+  - id: no_ssf_reconstruction
+    tier: proxy-s
+    desc: 去掉 SSF 重建辅助任务
+    model: {use_ssf_reconstruction: false}
+    expect: SSF 表示质量下降
+
+  - id: circular_ssf_loss_on
+    tier: proxy-s
+    desc: 打开 mod-12 环状 SSF loss（v0.4.0 曾默认开启，后改为 off）
+    model: {use_circular_ssf_loss: true}
+    expect: 验证「tonic-anchored 维度不该旋转」这一判断

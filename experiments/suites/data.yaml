@@ -1,0 +1,65 @@
+# 数据与标注管线消融 — proxy-s 档
+#
+# 成本最高：需要先重跑 LMDB 标注管线（generate_ssf / annotate_function /
+# generate_fig / annotate_cadence / annotate_sections_v2）。
+# 建议在 arch.yaml 有结论之后再跑，避免在错误的前提上花重标注成本。
+#
+# 注意：旧 corpus 缺 SSF 的 num_bars 字段时，annotate_function 会回退到
+# 「从最高 beat_fields/local_fields key 推断」，尾部休止小节仍会被丢弃。
+# 重标注才能让本 suite 的结论可靠。
+suite: data
+
+baseline:
+  tier: proxy-s
+  train:
+    total_steps: 20000
+    warmup_steps: 1000
+    lr: 3.0e-4
+    batch_size: 8
+    grad_accum_steps: 2
+  repeat_seeds: [42, 7]
+
+trials:
+  # ── 功能场标注 ──────────────────────────────────────────────
+  - id: data_no_func
+    tier: proxy-s
+    desc: 去掉 func 标注（全部走 unknown），同时需关掉对应 embedding
+    model: {use_func_section: false, use_func_bar: false, use_func_beat: false}
+    expect: 与 arch.yaml 的 no_func_all 对照：区分「标注缺失」与「通道关闭」
+    promote_to: proxy-l
+
+  # ── 织体标注 ────────────────────────────────────────────────
+  - id: data_no_fig
+    tier: proxy-s
+    desc: 去掉 fig 标注（侧信道全 0）
+    model: {use_figuration: false}
+    expect: 与 arch.yaml 的 no_figuration 对照
+
+  # ── 终止式标注 ──────────────────────────────────────────────
+  - id: data_no_cadence
+    tier: proxy-s
+    desc: 去掉 cadence 标注
+    model: {use_cadence: false}
+    expect: 与 arch.yaml 的 no_cadence 对照
+
+  # ── 段落标注 ────────────────────────────────────────────────
+  - id: data_no_section
+    tier: proxy-s
+    desc: 去掉段落标注（section_ids 全 NO_SECTION_ID）
+    model: {use_section_attention: false}
+    expect: 段落感知注意力与段落 embedding 同时失效
+
+  # ── SSF 粒度 ────────────────────────────────────────────────
+  - id: data_ssf_two_granularity
+    tier: proxy-s
+    desc: SSF 只保留 TonicField + LocalField，去掉 BeatField
+    model: {use_ssf: true}
+    expect: 需重跑 generate_ssf 的降级版本；验证三粒度是否都必要
+    promote_to: proxy-l
+
+  # ── 课程数据配比 ────────────────────────────────────────────
+  - id: data_midi_only
+    tier: proxy-s
+    desc: 只用 MIDI 数据（两阶段同源，验证 MusicXML 微调的价值）
+    expect: 表现力 token 预测能力缺失
+    promote_to: proxy-l
