@@ -650,7 +650,11 @@ class REMIToMusicXML:
                             if len(regular_notes) == 1:
                                 ni = regular_notes[0]
                                 n = self._make_note(ni, offset)
-                                measure_obj.append(n)
+                                # insert(), not append(): Stream.append() places
+                                # the element at highestTime and discards the
+                                # offset already set on it, which collapsed
+                                # every gap between notes.
+                                measure_obj.insert(offset, n)
                                 notes_created.append(n)
                                 if ni.get('tuplet'):
                                     _apply_tuplet(n, ni['tuplet'])
@@ -675,7 +679,7 @@ class REMIToMusicXML:
                                         c.expressions.append(expressions.ArpeggioMark())
                                     except Exception:
                                         pass
-                                measure_obj.append(c)
+                                measure_obj.insert(offset, c)
                                 notes_created.append(c)
 
                     # Slur starts
@@ -700,7 +704,7 @@ class REMIToMusicXML:
                         r = note.Rest(
                             quarterLength=ri.get('duration', 1) * self.quarter_per_position)
                         r.offset = offset
-                        measure_obj.append(r)
+                        measure_obj.insert(offset, r)
 
                 part_stream.append(measure_obj)
 

@@ -335,7 +335,10 @@ class MusicXMLToREMI(_BaseREMI):
             if ks_objs:
                 k = ks_objs[0].asKey()
                 key_name = k.tonic.name.replace('-', 'b') + ('m' if k.mode == 'minor' else '')
-        tonic_midi = tonic_name_to_midi(key_name)
+        # tonic_name_to_midi looks up a bare pitch name; a minor key name
+        # such as 'Am' misses the table and silently falls back to C (60),
+        # transposing the whole piece. Strip the mode first.
+        tonic_midi = tonic_name_to_midi(_key_name_to_tonic(key_name))
         # ──────────────────────────────────────────────────────
 
         # ── 分段调性检测（Anticipate 用）───────────────────
@@ -740,7 +743,10 @@ class PDMXToREMI(_BaseREMI):
                 root = 'C'
             root = root.replace('-', 'b').replace('♭', 'b').replace('♯', '#')
             key_name = root + ('m' if first.get('mode') == 'minor' else '')
-        tonic_midi = tonic_name_to_midi(key_name)
+        # tonic_name_to_midi looks up a bare pitch name; a minor key name
+        # such as 'Am' misses the table and silently falls back to C (60),
+        # transposing the whole piece. Strip the mode first.
+        tonic_midi = tonic_name_to_midi(_key_name_to_tonic(key_name))
         # ──────────────────────────────────────────────────────
 
         # ── 分段调性检测（Anticipate 用）───────────────────
@@ -1089,7 +1095,10 @@ class MIDIToREMI(_BaseREMI):
         if key_objs:
             k = key_objs[0]
             key_name = k.tonic.name.replace('-', 'b') + ('m' if k.mode == 'minor' else '')
-        tonic_midi = tonic_name_to_midi(key_name)
+        # tonic_name_to_midi looks up a bare pitch name; a minor key name
+        # such as 'Am' misses the table and silently falls back to C (60),
+        # transposing the whole piece. Strip the mode first.
+        tonic_midi = tonic_name_to_midi(_key_name_to_tonic(key_name))
         # ──────────────────────────────────────────────────────
 
         # ── 分段调性检测（Anticipate 用）───────────────────
