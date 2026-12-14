@@ -23,6 +23,8 @@ from chopinote_dataset.tokenizer import REMITokenizer
 from chopinote_model.config import ModelConfig
 from chopinote_model.dataset import (
     _build_ssf_fields,
+    _build_ssf_from_func_ids,
+    _ssf_from_func_id,
     _compute_dur_sat_ids,
     _compute_measure_ids,
 )
@@ -420,3 +422,17 @@ def test_packed_collate_keeps_optional_cadence_aligned():
 
 def test_ssf_circular_loss_is_disabled_for_tonic_anchored_fields_by_default():
     assert ModelConfig().use_circular_ssf_loss is False
+
+
+def test_training_and_inference_use_the_same_functional_ssf_templates():
+    for func_id in range(5):
+        expected = torch.tensor(_ssf_from_func_id(func_id))
+        actual = _build_ssf_from_func_ids([func_id])[0]
+        assert torch.equal(actual, expected)
+
+    # Unannotated harmony remains neutral rather than leaking target-note
+    # statistics into the conditioning channel.
+    assert torch.equal(
+        _build_ssf_from_func_ids([0])[0],
+        torch.full((12,), 0.5),
+    )
