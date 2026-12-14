@@ -211,7 +211,7 @@ def _compute_measure_ids(tokens: list[int], bar_token_id: int = 4,
 def _ssf_from_func_id(func_id: int, ssf_dim: int = 12) -> list[float]:
     """Canonical tonic-anchored SSF template shared by training and inference.
 
-    0=unknown, 1=T, 2=SD, 3=D, 4=secondary dominant.
+    0=unknown, 1=T, 2=SD, 3=D, 4=SDom (minor subdominant).
     These are harmonic-plan conditions, not note histograms from the target bar.
     """
     templates = {
