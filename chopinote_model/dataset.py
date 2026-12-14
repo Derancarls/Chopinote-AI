@@ -241,55 +241,6 @@ def _build_ssf_from_func_ids(func_ids: list[int], ssf_dim: int = 12) -> torch.Te
     )
 
 
-def _build_ssf_fields(tokens: list[int], ssf_data: Optional[dict],
-                      bar_token_id: int = 4, ssf_dim: int = 12) -> torch.Tensor:
-    """Expand section-token boundaries and bar-indexed LocalField into token space."""
-    n_tokens = len(tokens)
-    fields = torch.full((n_tokens, ssf_dim), 0.5, dtype=torch.float)
-    if not ssf_data or n_tokens == 0:
-        return fields
-
-    boundaries = ssf_data.get('section_boundaries', [0]) or [0]
-    boundaries = sorted({
-        max(0, min(int(pos), n_tokens)) for pos in boundaries
-    } | {0})
-    tonic_fields = ssf_data.get('tonic_fields', [])
-    for sec_idx, start_pos in enumerate(boundaries):
-        end_pos = boundaries[sec_idx + 1] if sec_idx + 1 < len(boundaries) else n_tokens
-        if sec_idx < len(tonic_fields) and end_pos > start_pos:
-            value = torch.as_tensor(tonic_fields[sec_idx], dtype=torch.float)
-            if value.numel() == ssf_dim:
-                fields[start_pos:end_pos] = value
-
-    # Build bar ranges in token coordinates. Prefix metadata belongs to bar 0,
-    # matching the zero-based measure IDs used by generation.
-    bar_starts = [0]
-    seen_first_bar = False
-    for pos, tid in enumerate(tokens):
-        if tid != bar_token_id:
-            continue
-        if not seen_first_bar:
-            seen_first_bar = True
-        elif pos > bar_starts[-1]:
-            bar_starts.append(pos)
-    bar_ranges = [
-        (start, bar_starts[i + 1] if i + 1 < len(bar_starts) else n_tokens)
-        for i, start in enumerate(bar_starts)
-    ]
-
-    local_fields = ssf_data.get('local_fields', {})
-    for bar_str, delta in local_fields.items():
-        try:
-            bar_idx = int(bar_str)
-            start_pos, end_pos = bar_ranges[bar_idx]
-            delta_tensor = torch.as_tensor(delta, dtype=torch.float)
-            if delta_tensor.numel() == ssf_dim:
-                fields[start_pos:end_pos] += delta_tensor
-        except (ValueError, IndexError, TypeError):
-            continue
-    return fields.clamp(0.0, 1.0)
-
-
 def _compute_measure_in_section(tokens: list[int],
                                   section_data: Optional[dict] = None,
                                   bar_token_id: int = 4,
@@ -413,9 +364,10 @@ class TokenDataset(Dataset):
                 raise ValueError('没有可用的训练文件')
 
             # 小缓存仅存解码后的 sidecar dicts (tokens 用快速路径，不缓存)
+            # 无 SSF 缓存: SSF 侧信道由 func_bar_ids 派生 (见 __getitem__),
+            # 不再从 .ssf.json / LMDB ssf 键读取。
             from collections import OrderedDict
             self._cache_sec: OrderedDict[int, dict] = OrderedDict()
-            self._cache_ssf: OrderedDict[int, dict] = OrderedDict()
             self._cache_func: OrderedDict[int, dict] = OrderedDict()
             self._cache_fig: OrderedDict[int, dict] = OrderedDict()
             self._cache_cadence: OrderedDict[int, dict] = OrderedDict()
@@ -542,30 +494,6 @@ class TokenDataset(Dataset):
             return None
 
     # _load_chord_data removed in v0.3.2 audit — chord tokens removed in v0.3.0
-
-    def _load_ssf_data(self, file_idx: int) -> Optional[dict]:
-        """加载 SSF (Sliding Scale Field) 标注 (v0.3.0)。"""
-        if self.use_lmdb:
-            fid = self.file_ids[file_idx]
-            if fid in self._cache_ssf:
-                return self._cache_ssf[fid]
-            data = self.lmdb.get_ssf(fid)
-            if data is not None:
-                self._cache_ssf[fid] = data
-                self._cache_ssf.move_to_end(fid)
-                if len(self._cache_ssf) > self._cache_max:
-                    self._cache_ssf.popitem(last=False)
-            return data
-
-        path = self._resolve_path(self.file_paths[file_idx])
-        ssf_path = path.with_suffix('.ssf.json')
-        if not ssf_path.exists():
-            return None
-        try:
-            with open(ssf_path, 'r') as f:
-                return json.load(f)
-        except Exception:
-            return None
 
     def _load_func_data(self, file_idx: int) -> Optional[dict]:
         """加载功能和声标注 (v0.3.3-opt2)。"""

@@ -23,7 +23,6 @@ from chopinote_dataset.renderer import REMIToMusicXML
 from chopinote_dataset.tokenizer import REMITokenizer
 from chopinote_model.config import ModelConfig
 from chopinote_model.dataset import (
-    _build_ssf_fields,
     _build_ssf_from_func_ids,
     _ssf_from_func_id,
     _compute_dur_sat_ids,
@@ -348,32 +347,6 @@ def test_measure_ids_are_zero_based_and_reset_per_sample():
     assert ids_a == [0, 0, 0, 1, 1]
     assert ids_b == [0, 0, 0, 1, 1]
     assert packed_ids[len(sample_a):] == ids_b
-
-
-def test_ssf_local_field_is_expanded_over_its_bar_token_range():
-    tokens = [1, 4, 10, 11, 4, 12, 13, 4, 14]
-    tonic_a = [0.2] * 12
-    tonic_b = [0.3] * 12
-    delta = [0.1] * 12
-    fields = _build_ssf_fields(tokens, {
-        'schema_version': 2,
-        'section_boundary_unit': 'token',
-        'local_field_unit': 'bar',
-        'section_boundaries': [0, 4],
-        'tonic_fields': [tonic_a, tonic_b],
-        'local_fields': {'1': delta},
-    })
-
-    assert torch.allclose(fields[0], torch.tensor(tonic_a))
-    assert torch.allclose(fields[3], torch.tensor(tonic_a))
-    # Bar 1 spans tokens 4..6; the bar-local delta applies to all of them.
-    expected_local = torch.tensor([0.4] * 12)
-    assert torch.allclose(fields[4], expected_local)
-    assert torch.allclose(fields[5], expected_local)
-    assert torch.allclose(fields[6], expected_local)
-    # Bar 2 has no local delta and retains its section field.
-    assert torch.allclose(fields[7], torch.tensor(tonic_b))
-    assert torch.allclose(fields[8], torch.tensor(tonic_b))
 
 
 def test_ssf_generator_converts_section_token_offsets_to_bar_indices(monkeypatch):
