@@ -27,6 +27,7 @@ from chopinote_model.dataset import (
     _ssf_from_func_id,
     _compute_dur_sat_ids,
     _compute_measure_ids,
+    _compute_measure_in_section,
 )
 from chopinote_model.generate import (
     _content_ids_for_state,
@@ -536,3 +537,11 @@ def test_packed_mask_is_block_diagonal_and_causal():
     assert torch.isneginf(mask[2, 1])
     assert mask[3, 2].item() == 0.0
     assert torch.isneginf(mask[4, 4])
+
+
+def test_measure_in_section_is_zero_based_at_each_section_start():
+    tokens = [1, 4, 10, 4, 11, 4, 12]
+    section_data = {'section_token_positions': [1, 5]}
+    ids = _compute_measure_in_section(tokens, section_data)
+
+    assert ids == [0, 0, 0, 1, 1, 0, 0]
