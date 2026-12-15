@@ -67,6 +67,7 @@ class GenerationParams:
     use_note_on_range: bool = False     # build_note_on_range 音域禁令
     use_dramatic_curve: bool = False    # build_dramatic_curve + apply_dramatic_params
     use_affect_bias: bool = False       # AffectCalculator + apply_affect_bias
+    use_theory_bans: bool = True        # B1 乐理硬约束（平行五/八度、声部交叉、极端跳跃）
     use_motif_transform: bool = False   # MotifTransform 段首动机变形
     use_cadence_boost: bool = False     # cadence_ssf_boost 终止区 SSF 增强
     # chord_func_to_ssf 是 0/1 二值和弦音，与训练用的 _ssf_from_func_id
@@ -1594,6 +1595,8 @@ def _stage3_generate_once(
 
         cumulative_bar_count = seed_bar_count
         b_feedback = BFeedback()
+        # v0.4.2-fix17: 上一小节的 {voice: 末音 interval}，供跨小节乐理约束使用
+        prev_bar_note_map: dict[int, int] | None = None
         hard_bans = BHardBans()
         hard_bans.ban_inactive_voices(voice_plan, tokenizer)
 
@@ -1797,6 +1800,23 @@ def _stage3_generate_once(
             fw_ts = tokenizer.decode_token(ftok)
 
             if ftok == bar_id:
+                # ── v0.4.2-fix17: B1 乐理硬约束（跨小节）────────────
+                # 此前 HardBans 的 7 个乐理字段（parallel_fifths /
+                # parallel_octaves / voice_crossing / extreme_leap /
+                # out_of_range / unresolved_leading_tone / contour_violation）
+                # 全部只有定义、没有任何填充点，merge_all() 遍历它们是空转。
+                # constraints.py 里早已实现这些检查且文档写明"B1 层使用"，
+                # 但生产代码从未调用——本次接上。
+                if (gen_params.use_theory_bans
+                        and prev_bar_note_map is not None
+                        and current_bar_tokens):
+                    _apply_theory_bans(
+                        hard_bans, current_bar_tokens,
+                        prev_bar_note_map, tokenizer, abc_logger)
+                # 记录本小节的声部音符，供下一小节做跨小节检查
+                prev_bar_note_map = _extract_voice_last_notes(
+                    current_bar_tokens, tokenizer)
+
                 # Finalize the preceding generated bar before advancing sections.
                 if current_bar_tokens and gen_params.enable_a3:
                     a3.record_bar(
@@ -2383,6 +2403,74 @@ def _extract_current_contour(tokens: list[int], tokenizer) -> list[int] | None:
     return None
 
 
+def _extract_voice_last_notes(bar_tokens: list[int],
+                              tokenizer) -> dict[int, int] | None:
+    """从一小节的 token 里提取每个声部的最后一个音（interval）。
+
+    v0.4.2-fix17: 跨小节乐理约束（平行五/八度、极端跳跃）需要知道
+    上一小节各声部落在什么音上，而 HardBans 之前完全没保留这个信息。
+    """
+    out: dict[int, int] = {}
+    cur_voice = None
+    for t in bar_tokens:
+        try:
+            s = tokenizer.decode_token(t)
+        except Exception:  # noqa: BLE001
+            continue
+        if s.startswith(tokenizer.VOICE):
+            try:
+                cur_voice = int(s[len(tokenizer.VOICE) + 1:-1])
+            except ValueError:
+                cur_voice = None
+        elif s.startswith(tokenizer.NOTE_ON) and cur_voice is not None:
+            try:
+                out[cur_voice] = int(s[len(tokenizer.NOTE_ON) + 1:-1])
+            except ValueError:
+                continue
+    return out or None
+
+
+def _apply_theory_bans(hard_bans, bar_tokens: list[int],
+                       prev_notes: dict[int, int] | None,
+                       tokenizer, logger=None) -> None:
+    """跑三个 Token 级乐理约束，把禁令合并进 HardBans（v0.4.2-fix17）。
+
+    这些字段此前恒为空：constraints.py 实现了检查、文档写明"B1 层使用"，
+    但生产代码从未调用。
+    """
+    try:
+        from chopinote_abc import constraints as _cons
+    except Exception:  # noqa: BLE001
+        return
+
+    checks = (
+        ('parallel', _cons.check_parallel_fifths_octaves_tokens,
+         (bar_tokens, prev_notes or {}, tokenizer)),
+        ('crossing', _cons.check_voice_crossing_tokens,
+         (bar_tokens, prev_notes, tokenizer)),
+        ('jump', _cons.check_extreme_jump_tokens,
+         (bar_tokens, prev_notes, tokenizer)),
+    )
+    for label, fn, args in checks:
+        try:
+            for c in fn(*args):
+                ids = getattr(c, 'banned_token_ids', None) or []
+                if not ids:
+                    continue
+                rule = getattr(c, 'rule', '')
+                if 'octave' in rule:
+                    hard_bans.parallel_octaves.update(ids)
+                elif 'parallel' in rule:
+                    hard_bans.parallel_fifths.update(ids)
+                elif 'crossing' in rule:
+                    hard_bans.voice_crossing.update(ids)
+                elif 'jump' in rule:
+                    hard_bans.extreme_leap.update(ids)
+        except Exception as e:  # noqa: BLE001
+            if logger:
+                logger.warning('SYS', f'theory ban {label} 失败: {e}')
+
+
 def _compute_b1_proxy(bar_tokens: list[int], tokenizer) -> float:
     """Phase 2 B1 代理分 — 纯规则快速计算，不依赖模型。
 
@@ -2543,8 +2631,20 @@ def _c_evaluate(all_tokens, a1, a2, a3, tokenizer,
 
     # ── Phase 2: 新颖性加分 + 多样性奖励 ──
     novelty = compute_novelty_bonus(a3, legality_violation_rate=0.05)
-    # diversity: use A3 baselines for comparison when no previous generations
-    diversity = compute_diversity_bonus(all_tokens, [], tokenizer)
+    # diversity: 与「种子」对比而不是传空列表。
+    #
+    # 原来固定传 []，而 compute_diversity_bonus 在 previous_generations 为空
+    # 时直接 `return 0.3`，导致 diversity_score 恒为 0.3 —— 这个指标实际上
+    # 从来没有提供过任何信息（注释写着 "use A3 baselines for comparison"
+    # 但代码没这么做）。
+    #
+    # 现在用 seed_tokens 作为参照：生成结果与种子的 token 类型分布差异越大，
+    # 说明越不像是简单复制种子，多样性得分越高。没有种子时才退回中性值。
+    if seed_tokens:
+        diversity = compute_diversity_bonus(
+            all_tokens, [list(seed_tokens)], tokenizer)
+    else:
+        diversity = compute_diversity_bonus(all_tokens, [], tokenizer)
 
     # ── Phase 3: MusicXML 审查 + Token↔XML 对比 ──
     xml_review: list = []

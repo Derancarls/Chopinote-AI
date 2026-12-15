@@ -344,6 +344,27 @@ class BFeedback:
             if admitted:
                 self.innovations_used += 1
 
+        # ── v0.4.2-fix18: 填充软调节建议 ──────────────────────
+        # 此前 result['adjustments'] 恒为 {}，而生成侧
+        # `if decision.get('adjustments'): gen_params.apply_adjustments(...)`
+        # 永远不成立 —— B2 的自适应调节能力完全空转。
+        # 真正计算调整的 get_development_adjustments() 也从未被调用。
+        #
+        # 现在在 bar 完成时按当前情况给出调整建议：
+        #   - B1 得分偏低（接近违规）→ 降温度、降复杂度
+        #   - 密度持续偏低 → 提高温度鼓励探索
+        #   - 密度持续偏高 → 降温度收敛
+        if b1_score is not None and b1_score < 0.5:
+            result['adjustments']['temperature'] = -0.03
+            if b1_score < 0.35:
+                result['adjustments']['complexity'] = -0.2
+        if bar_stats is not None:
+            density = getattr(bar_stats, 'density', 0.0)
+            if self.consecutive_empty >= 2:
+                result['adjustments']['temperature'] = +0.05
+            elif density > 14.0:
+                result['adjustments']['temperature'] = -0.03
+
         return result
 
     def _check_innovation(self, bar_stats, section: SectionPlan,

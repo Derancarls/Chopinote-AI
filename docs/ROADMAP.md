@@ -4,7 +4,7 @@
 >
 > **当前状态 (2026-12-15)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X` 为活动开发分支。
 >
-> **v0.4.2 系列**（已完成，fix1~fix15）：fix1 修空槽凭空生成 Rest 的时值抢占；fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；fix3 修 position clamp 与 dramatic_curve 作用域；fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言；fix6 按全局一致性审查修 8 项并新增默认值契约测试；fix7 修四声部拆分的手别归属（单音不再一律 V0）；**fix8 预留和声色彩空间接口（零参数增量，旧 checkpoint 兼容）**；**fix9~fix11 把 SSF 改为因果累积滑动场**（三粒度 × 12 = 36 维，消除训练期信息泄露，训练/推理 parity 已验证）；fix12 完成 SSF 变化率 Δ 的无模型特征验证（推荐 lag=4）；**fix13 打通 AffectCalculator 的 12 个死参数**（此前 13 个里只有 temperature 生效）；**fix14 修动机变形按「段 × 段内阶段」规划**（此前 bar_in_section 写死 0 导致 5 策略表被完全绕过）；fix15 修掉 CI 连续三次红的 music21 依赖并完成全局一致性审查。
+> **v0.4.2 系列**（已完成，fix1~fix15）：fix1 修空槽凭空生成 Rest 的时值抢占；fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；fix3 修 position clamp 与 dramatic_curve 作用域；fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言；fix6 按全局一致性审查修 8 项并新增默认值契约测试；fix7 修四声部拆分的手别归属（单音不再一律 V0）；**fix8 预留和声色彩空间接口（零参数增量，旧 checkpoint 兼容）**；**fix9~fix11 把 SSF 改为因果累积滑动场**（三粒度 × 12 = 36 维，消除训练期信息泄露，训练/推理 parity 已验证）；fix12 完成 SSF 变化率 Δ 的无模型特征验证（推荐 lag=4）；**fix13 打通 AffectCalculator 的 12 个死参数**（此前 13 个里只有 temperature 生效）；**fix14 修动机变形按「段 × 段内阶段」规划**（此前 bar_in_section 写死 0 导致 5 策略表被完全绕过）；fix15 修掉 CI 连续三次红的 music21 依赖并完成全局一致性审查；**fix17 接上 B1 乐理硬约束**（此前 7 个字段填充点全为 0，平行五度/声部交叉/极端跳跃形同虚设）；**fix18 修 B2 自适应调节链路**（adjustments 恒为空）；**fix19 修 diversity 恒为 0.3**。
 >
 > v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
 >
@@ -1389,6 +1389,70 @@ development   bar 0  transform=None        transpose=0   guide=0.6
 
 **待验证**：策略表的权重（fragment 0.25 / sequence 0.25 / …）是设计值，
 未经实验校准。修复让功能可用，但「哪种变形更好」需训练后的模型验证。
+
+### v0.4.2-fix17 — B1 乐理硬约束接线（此前完全空转，已实施）
+
+全局审查发现 B1 层存在「实现了但从未被调用」的静默缺陷。
+
+**问题**：`BHardBans` 定义 12 个字段，`merge_all()` 遍历合并它们，但实测
+7 个乐理字段填充点全为 0：
+
+| 字段 | 定义 | 被填充 | 被消费 |
+|------|------|--------|--------|
+| parallel_fifths | ✅ | ❌ 0 处 | ✅ merge_all |
+| parallel_octaves | ✅ | ❌ 0 处 | ✅ merge_all |
+| voice_crossing | ✅ | ❌ 0 处 | ✅ merge_all |
+| out_of_range | ✅ | ❌ 0 处 | ✅ merge_all |
+| extreme_leap | ✅ | ❌ 0 处 | ✅ merge_all |
+| unresolved_leading_tone | ✅ | ❌ 0 处 | ✅ merge_all |
+| contour_violation | ✅ | ❌ 0 处 | ✅ merge_all |
+| duration_overflow | ✅ | ✅ | ✅ |
+
+AGENTS.md 声称「B1 — 上下文禁令、声部音域 (VOICE_RANGE)、平行禁止」，
+但 **VOICE_RANGE 在代码里根本不存在**，平行禁止也从未生效。
+
+**根因**：`chopinote_abc/constraints.py` 早已实现这些检查，文档明写
+「Token 级: 生成时实时检查（B1 层使用）」，但生产代码从未调用它，
+只有 tests/test_feedback_enhanced.py 引用。
+
+**顺带修正了约束函数本身的缺陷**（不能直接接线，否则无效或误伤）：
+
+| 函数 | 原缺陷 | 修正 |
+|------|--------|------|
+| check_parallel_fifths_octaves_tokens | 用 `sorted()` 后按索引配对，抹掉声部身份 → 大量假阳性 | 按 `<Voice N>` 归属配对，并要求两个声部都移动（排除共同保持音） |
+| check_voice_crossing_tokens | 返回 `banned_token_ids=[]` 空禁令；判据「相邻升序音跨度 > 12」不是声部交叉定义 | 按 SATB 约定（V0 最高、V3 最低）检测低编号声部音高低于高编号声部，返回真实禁令 |
+| check_extreme_jump_tokens | 同样返回空禁令 | 返回真正要禁的 Note_ON token |
+
+**接线**：新增 `use_theory_bans`（默认 True）、`_extract_voice_last_notes()`、
+`_apply_theory_bans()`，在 bar 边界（上一小节完成、下一小节将开始）跑
+跨小节检查并填进 HardBans。
+
+实测：注入平行五度后 `parallel_fifths` 从 0 变 2 个 token，`has_bans()`
+返回 True；合法乐句不产生误伤。
+
+### v0.4.2-fix18 — B2 自适应调节链路修复（此前断裂，已实施）
+
+`BFeedback.on_bar_complete()` 返回的 `adjustments` **恒为 `{}`**，而生成侧
+
+```python
+if decision.get('adjustments'):
+    gen_params.apply_adjustments(decision['adjustments'])
+```
+
+永远不成立。真正计算调整的 `get_development_adjustments()` 从未被调用。
+
+现在在 bar 完成时按情况填充：B1 得分 <0.5 → 降温度；<0.35 → 再降复杂度；
+连续空小节 ≥2 → 升温鼓励探索；密度 >14 → 降温收敛。实测 B1=0.4 时产出
+`{'temperature': -0.03}`，健康乐句不产生调整。
+
+### v0.4.2-fix19 — diversity_score 不再恒为 0.3（已实施）
+
+`generate.py` 调用 `compute_diversity_bonus(all_tokens, [], tokenizer)`，
+而该函数开头就是 `if not previous_generations: return 0.3` —— 指标永远
+无信息（注释写着 "use A3 baselines for comparison" 但代码没这么做）。
+
+改为优先用 `seed_tokens` 作为参照（生成结果与种子差异越大 → 多样性越高），
+无种子时才退回中性值 0.3。
 
 ### v0.4.2-fix15 — 全局一致性审查 + 修复 CI 连续红（已实施）
 

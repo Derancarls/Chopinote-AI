@@ -24,111 +24,192 @@ class TokenConstraint:
     description: str = ""
 
 
+def _extract_voice_notes(bar_tokens: list[int], tokenizer
+                         ) -> dict[int, list[tuple[int, int]]]:
+    """从 token 流里按声部提取音符：{voice: [(note_token_id, interval), ...]}。
+
+    关键：必须按 `<Voice N>` 归属配对，而不是排序后按索引硬配。
+    排序抹掉了声部身份，会让 V0 的高音和 V3 的低音被当成"相邻声部"，
+    从而产生大量假阳性。
+    """
+    out: dict[int, list[tuple[int, int]]] = {}
+    cur_voice = None
+    pending_tid = None
+    for t in bar_tokens:
+        try:
+            s = tokenizer.decode_token(t)
+        except Exception:  # noqa: BLE001
+            continue
+        if s.startswith(tokenizer.VOICE):
+            try:
+                cur_voice = int(s[len(tokenizer.VOICE) + 1:-1])
+            except ValueError:
+                cur_voice = None
+        elif s.startswith(tokenizer.NOTE_ON) and cur_voice is not None:
+            try:
+                iv = int(s[len(tokenizer.NOTE_ON) + 1:-1])
+            except ValueError:
+                continue
+            pending_tid = t
+            out.setdefault(cur_voice, []).append((t, iv))
+    return out
+
+
+def _prev_voice_notes(prev_bar_notes: list[int], tokenizer) -> dict[int, list[int]]:
+    """把上一小节留下的 interval 列表整理成 {voice: [interval]}。
+
+    调用方传入的 prev_bar_notes 若已是 dict 则直接归一化；若是 interval
+    列表（旧接口），按出现顺序平均分配到已知声部（退化为单声部比较）。
+    """
+    if isinstance(prev_bar_notes, dict):
+        out: dict[int, list[int]] = {}
+        for k, v in prev_bar_notes.items():
+            if isinstance(v, (list, tuple)):
+                out[int(k)] = [int(x) for x in v]
+            elif v is not None:
+                out[int(k)] = [int(v)]
+        return out
+    if isinstance(prev_bar_notes, (list, tuple)):
+        return {0: [int(x) for x in prev_bar_notes]}
+    return {0: [int(prev_bar_notes)]}
+
+
 def check_parallel_fifths_octaves_tokens(
     bar_tokens: list[int],
-    prev_bar_notes: list[int],
+    prev_bar_notes,
     tokenizer,
 ) -> list[TokenConstraint]:
-    """Token 级平行五度/八度检测 — 检查当前 bar 与前一 bar 的对应声部。
+    """Token 级平行五度/八度检测。
 
-    在 B 生成新 bar 时调用，如果有平行五度/八度，返回应禁止的 token ID。
+    判据（严格版）：两个**不同声部**在两个相邻小节之间，同时：
+      1. 音程类别（mod 12）相同；
+      2. 该音程是纯五度（7）或纯八度/同度（0）；
+      3. 两个声部都发生了移动（排除共同保持音）。
+
+    返回的 constraint 里 banned_token_ids 是**会形成平行进行的那个
+    Note_ON token**，B1 层可以直接合并进禁令集合。
     """
-    # 提取当前 bar 的 note_on intervals
-    cur_notes = []
-    for t in bar_tokens:
-        s = tokenizer.decode_token(t)
-        if s.startswith('<Note_ON'):
-            cur_notes.append(int(s[len('<Note_ON') + 1:-1]))
-
-    if len(cur_notes) < 2 or len(prev_bar_notes) < 2:
+    cur = _extract_voice_notes(bar_tokens, tokenizer)
+    prev = _prev_voice_notes(prev_bar_notes, tokenizer)
+    voices = sorted(set(cur) & set(prev))
+    if len(voices) < 2:
         return []
 
-    constraints = []
-    n_voices = min(len(cur_notes), len(prev_bar_notes))
-    cur_sorted = sorted(cur_notes)
-    prev_sorted = sorted(prev_bar_notes)
+    constraints: list[TokenConstraint] = []
+    for a_i in range(len(voices)):
+        for b_i in range(a_i + 1, len(voices)):
+            va, vb = voices[a_i], voices[b_i]
+            ca, cb = cur[va], cur[vb]
+            pa, pb = prev[va], prev[vb]
+            if not (ca and cb and pa and pb):
+                continue
+            # 取各声部本小节的首音与前一小节末音
+            iv_a_now, iv_b_now = ca[0][1], cb[0][1]
+            iv_a_prev, iv_b_prev = pa[-1], pb[-1]
 
-    for i in range(n_voices):
-        for j in range(i + 1, n_voices):
-            interval_prev = abs(prev_sorted[j] - prev_sorted[i])
-            interval_cur = abs(cur_sorted[j] - cur_sorted[i])
+            iv_prev = abs(iv_b_prev - iv_a_prev) % 12
+            iv_now = abs(iv_b_now - iv_a_now) % 12
+            if iv_prev not in (0, 7) or iv_now != iv_prev:
+                continue
+            moved_a = iv_a_now != iv_a_prev
+            moved_b = iv_b_now != iv_b_prev
+            if not (moved_a and moved_b):
+                continue                       # 共同保持音不算平行
 
-            # 纯五度/八度平行移动 → 硬约束
-            if interval_prev % 12 in (7, 0) and interval_cur % 12 == interval_prev % 12:
-                if interval_prev != 0 and (prev_sorted[i] != cur_sorted[i] or prev_sorted[j] != cur_sorted[j]):
-                    # 找到产生违规的 token，禁止它
-                    banned = [t for t in bar_tokens
-                             if tokenizer.decode_token(t).startswith('<Note_ON')
-                             and int(tokenizer.decode_token(t)[len('<Note_ON') + 1:-1]) == cur_sorted[j]]
-                    if banned:
-                        constraints.append(TokenConstraint(
-                            rule='parallel_fifth_octave',
-                            banned_token_ids=banned[-1:],
-                            severity='hard',
-                            description=f'平行{"五度" if interval_cur % 12 == 7 else "八度"}'
-                        ))
-
+            kind = '五度' if iv_prev == 7 else '八度'
+            constraints.append(TokenConstraint(
+                rule='parallel_fifth' if iv_prev == 7 else 'parallel_octave',
+                banned_token_ids=[ca[0][0], cb[0][0]],
+                severity='hard',
+                description=f'V{va}/V{vb} 平行{kind}',
+            ))
     return constraints
 
 
 def check_voice_crossing_tokens(
     bar_tokens: list[int],
-    prev_bar_notes: list[int],
-    tokenizer,
+    prev_bar_notes=None,
+    tokenizer=None,
 ) -> list[TokenConstraint]:
-    """Token 级声部交叉检测。"""
-    cur_notes = []
-    for t in bar_tokens:
-        s = tokenizer.decode_token(t)
-        if s.startswith('<Note_ON'):
-            cur_notes.append(int(s[len('<Note_ON') + 1:-1]))
+    """Token 级声部交叉检测。
 
-    if len(cur_notes) < 2:
+    定义：低编号声部（V0=higner）的音高 **低于** 高编号声部（V3=低音）时，
+    记为声部交叉。原实现的判据「相邻升序音跨度 > 12」既不是声部交叉的
+    定义，又因为返回空禁令而完全无效，本次重写。
+
+    SATB 约定（见 voice_splitting 文档）：V0 最高、V3 最低。
+    因此正常情况下 V0 的 pitch > V1 > V2 > V3（interval 越大音越高）。
+    """
+    if tokenizer is None:
+        return []
+    cur = _extract_voice_notes(bar_tokens, tokenizer)
+    if len(cur) < 2:
         return []
 
-    cur_sorted = sorted(cur_notes)
-    # 简单检查：是否有低音部跳到高音部之上
-    for i in range(len(cur_sorted) - 1):
-        if cur_sorted[i + 1] > cur_sorted[i] + 12:  # 相邻升序音跨度 > 12 半音
-            return [TokenConstraint(
-                rule='voice_crossing',
-                banned_token_ids=[],
-                severity='soft',
-                description='声部交叉'
-            )]
+    # 各声部取首个音
+    first: dict[int, tuple[int, int]] = {}
+    for v, notes in cur.items():
+        if notes:
+            first[v] = notes[0]
+    voices = sorted(first)
+    if len(voices) < 2:
+        return []
 
-    return []
+    constraints: list[TokenConstraint] = []
+    for i in range(len(voices) - 1):
+        hi_v, lo_v = voices[i], voices[i + 1]
+        hi_tid, hi_iv = first[hi_v]
+        lo_tid, lo_iv = first[lo_v]
+        # 高编号 = 低音区，其 interval 不该大于低编号（高音区）
+        if lo_iv > hi_iv:
+            constraints.append(TokenConstraint(
+                rule='voice_crossing',
+                banned_token_ids=[lo_tid],
+                severity='hard',
+                description=f'V{lo_v} 越过 V{hi_v}',
+            ))
+    return constraints
 
 
 def check_extreme_jump_tokens(
     bar_tokens: list[int],
-    prev_bar_last_note: int | None,
+    prev_bar_last_note,
     tokenizer,
     max_jump: int = 24,
 ) -> list[TokenConstraint]:
-    """Token 级极端跳跃检测（> 24 半音 = 两个八度以上）。"""
+    """Token 级极端跳跃检测。
+
+    原实现只生成 description、banned_token_ids 恒为空，等于没有约束力。
+    本次改为返回**真正的禁令**：把超出 max_jump 的那个 Note_ON 禁掉。
+
+    prev_bar_last_note 可以是：
+      - int：上一小节最后一个音（单声部退化用法）
+      - dict：{voice: last_interval}
+    """
     if prev_bar_last_note is None:
         return []
+    cur = _extract_voice_notes(bar_tokens, tokenizer)
 
-    cur_notes = []
-    for t in bar_tokens:
-        s = tokenizer.decode_token(t)
-        if s.startswith('<Note_ON'):
-            cur_notes.append(int(s[len('<Note_ON') + 1:-1]))
+    def _prev_for(v: int):
+        if isinstance(prev_bar_last_note, dict):
+            return prev_bar_last_note.get(v)
+        return prev_bar_last_note
 
-    if not cur_notes:
-        return []
-
-    first_note = cur_notes[0]
-    if abs(first_note - prev_bar_last_note) > max_jump:
-        return [TokenConstraint(
-            rule='extreme_jump',
-            banned_token_ids=[],
-            severity='soft',
-            description=f'极端跳跃 {abs(first_note - prev_bar_last_note)} 半音'
-        )]
-
-    return []
+    constraints: list[TokenConstraint] = []
+    for v, notes in cur.items():
+        prev_iv = _prev_for(v)
+        if prev_iv is None or not notes:
+            continue
+        tid, iv = notes[0]
+        jump = abs(iv - prev_iv)
+        if jump > max_jump:
+            constraints.append(TokenConstraint(
+                rule='extreme_jump',
+                banned_token_ids=[tid],
+                severity='hard',
+                description=f'V{v} 跳跃 {jump} 半音 > {max_jump}',
+            ))
+    return constraints
 
 
 # ═══════════════════════════════════════════════════════════════
