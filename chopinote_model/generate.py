@@ -1629,43 +1629,99 @@ def _stage3_generate_once(
 
         motif_target_tokens: list[int] = []
         motif_position = 0
-        if motif_dna is not None and gen_params.use_motif_transform:
+        _motif_phase_now = 0        # v0.5-c: 当前段内阶段（0首/1中/2末）
+        # v0.5-c: 按段落规划动机变形，而不是整曲只算一次。
+        #
+        # 修复前的三个缺陷：
+        #   1. bar_in_section 写死 0 → select_development_action 恒返回
+        #      transform=None（progress=0 < 0.1 恒选 'statement'），
+        #      DEVELOPMENT_STRATEGIES 那张 5 策略表被完全绕过；
+        #   2. 整首曲子只在开篇算一次，段落切换后不更新；
+        #   3. action.transpose 取到了但从未使用。
+        #
+        # 现在按 A1 的段落规划逐段选策略：每段用它自己的 type / 段内位置 /
+        # 段长度。策略在选择前就要能区分「呈示部保持原形」与「发展部变形」。
+        # v0.5-c: 动机变形按「段 × 段内阶段」规划。
+        #
+        # 修复前的三个缺陷：
+        #   1. bar_in_section 写死 0 → select_development_action 恒返回
+        #      transform=None（progress=0 < 0.1 恒选 'statement'），
+        #      DEVELOPMENT_STRATEGIES 那张策略表被完全绕过；
+        #   2. 整首曲子只在开篇算一次，段落切换后不更新；
+        #   3. action.transpose 取到了但从未使用。
+        #
+        # 现在按 A1 的段落 + 段内阶段（首/中/近尾）逐格选策略：
+        #   段首 → statement（原形呈示）
+        #   段中 → 非发展段 restatement（属调重申）；发展段按权重抽变形算子
+        #   段末 → closing（片段化收束）；发展段在 0.75~0.9 走 climax（扩展）
+        #
+        # 每个格子渲染成一份 Note_ON 引导序列，段内切换时替换。
+        motif_plan: dict[tuple[int, int], list[int]] = {}   # (段,阶段) → tokens
+        motif_phase_schedule: dict[int, list[int]] = {}      # 段 → 阶段边界(bar)
+
+        def _plan_phase(sec_idx, sec, phase_key, bar_in_sec, total_bars):
+            """渲染一个（段, 阶段）格的动机引导序列。"""
             from chopinote_abc.motif import MotifTransform, render_dna_to_tokens
             from chopinote_abc.decision import select_development_action
-            try:
-                # select_development_action picks the transform from the
-                # section type and position; hardcoding inversion would ignore
-                # the strategy table entirely.
-                first_section = a1.sections[0] if a1.sections else None
-                action = select_development_action(
-                    first_section.type if first_section else 'theme1',
-                    phrase_type=None,
-                    bar_in_section=0,
-                    total_bars=first_section.bars if first_section else 32,
-                )
-                transform_name = action.transform or 'inversion'
-                transform = getattr(MotifTransform, transform_name, None)
-                if transform is None:
-                    transform = MotifTransform.inversion
-                transformed = transform(motif_dna)
-                rendered = render_dna_to_tokens(
-                    transformed, tokenizer,
-                    tonic_midi=key_name_to_tonic_midi(
-                        first_section.key if first_section else 'C'),
-                    voice=action.voice if 0 <= action.voice < 4 else 0)
-                # Keep only Note_ON ids: render_dna_to_tokens emits
-                # [Voice, Note_ON, Velocity, Duration] per note, and
-                # apply_motif_guidance boosts only target_tokens[0], so
-                # feeding the raw list would boost Voice and Duration
-                # instead of the pitches.
-                note_prefix = tokenizer.NOTE_ON
-                motif_target_tokens = [
-                    t for t in rendered
-                    if tokenizer.decode_token(t).startswith(note_prefix)
-                ]
-            except Exception as e:  # noqa: BLE001
-                if abc_logger:
-                    abc_logger.warning('SYS', f'motif transform 失败: {e}')
+            action = select_development_action(
+                sec.type, phrase_type=None,
+                bar_in_section=bar_in_sec, total_bars=max(1, total_bars))
+            if action.transform is None:
+                transformed = motif_dna          # 原形（statement/restatement）
+            else:
+                tf = getattr(MotifTransform, action.transform, None)
+                transformed = tf(motif_dna) if tf else motif_dna
+            # v0.5-c: 让 action.transpose 真正生效（此前取到即丢弃）。
+            tonic_midi = key_name_to_tonic_midi(sec.key or 'C')
+            tonic_midi = max(0, min(127, tonic_midi + action.transpose))
+            rendered = render_dna_to_tokens(
+                transformed, tokenizer,
+                tonic_midi=tonic_midi,
+                voice=action.voice if 0 <= action.voice < 4 else 0)
+            # 只保留 Note_ON：apply_motif_guidance 只增强 target_tokens[0]，
+            # 喂原始列表会增强 Voice/Duration 而不是音高。
+            prefix = tokenizer.NOTE_ON
+            motif_plan[(sec_idx, phase_key)] = [
+                t for t in rendered
+                if tokenizer.decode_token(t).startswith(prefix)
+            ]
+
+        if motif_dna is not None and gen_params.use_motif_transform:
+            sections = getattr(a1, 'sections', None) or []
+            # 段内三个阶段：0=首（呈示）1=中（发展/重申）2=末（收束）
+            phase_points = ((0, 0.05), (1, 0.50), (2, 0.95))
+            for sec_idx, sec in enumerate(sections):
+                total = max(1, sec.bars)
+                bounds = []
+                for phase_key, ratio in phase_points:
+                    bar_in_sec = min(total - 1, int(total * ratio))
+                    bounds.append(max(0, bar_in_sec))
+                    try:
+                        _plan_phase(sec_idx, sec, phase_key,
+                                    bar_in_sec, total)
+                    except Exception as e:  # noqa: BLE001
+                        if abc_logger:
+                            abc_logger.warning(
+                                'SYS',
+                                f'motif transform 失败(段{sec_idx}'
+                                f'/阶段{phase_key}): {e}')
+                motif_phase_schedule[sec_idx] = bounds
+            # 开篇用第 0 段的首阶段
+            motif_target_tokens = motif_plan.get((0, 0), [])
+
+        def _motif_for(sec_idx: int, bar_in_sec: int) -> list[int]:
+            """取 (段, 段内 bar) 对应的动机引导 token。
+
+            按段内阶段边界选择：越过某阶段起点就用该阶段的规划。
+            """
+            bounds = motif_phase_schedule.get(sec_idx)
+            if not bounds:
+                return motif_plan.get((sec_idx, 0), [])
+            phase_key = 0
+            for k, start in enumerate(bounds):
+                if bar_in_sec >= start:
+                    phase_key = k
+            return motif_plan.get((sec_idx, phase_key), [])
 
         kv_caches = [[None, None] for _ in range(model.config.n_layers)]
         uncached_tokens = list(seed_tokens)
@@ -1799,6 +1855,15 @@ def _stage3_generate_once(
                         b_feedback.reset_per_section()
                         b_feedback.innovations_used = 0
                         temperature = gen_params.temperature
+                        # v0.5-c: 段落切换时换用该段的动机变形规划。
+                        # 修复「整曲只算一次」——段落之间本就该用不同的
+                        # 发展策略（呈示原形 / 发展变形 / 再现回归）。
+                        if motif_plan:
+                            _sec_tokens = _motif_for(section_idx, 0)
+                            if _sec_tokens:
+                                motif_target_tokens = _sec_tokens
+                                motif_position = 0
+                        _motif_phase_now = 0
 
                     if aborted:
                         break
@@ -1811,6 +1876,22 @@ def _stage3_generate_once(
                 bar_in_section += 1
                 bar_cum_dur = [0, 0, 0, 0]
                 current_position_value = 0
+
+                # v0.5-c: 段内阶段切换（呈示 → 发展/重申 → 收束）时替换
+                # 动机引导序列。这修掉了「整曲只算一次」的第二层含义——
+                # 不仅段落之间要变，段内推进到发展/收束阶段也该换策略。
+                if motif_plan and current_section is not None:
+                    _bounds = motif_phase_schedule.get(section_idx, [])
+                    _new_phase = 0
+                    for _k, _start in enumerate(_bounds):
+                        if bar_in_section - 1 >= _start:
+                            _new_phase = _k
+                    if _new_phase != _motif_phase_now:
+                        _toks = _motif_for(section_idx, bar_in_section - 1)
+                        if _toks:
+                            motif_target_tokens = _toks
+                            motif_position = 0
+                        _motif_phase_now = _new_phase
 
                 temperature = apply_zone_temperature(
                     current_section, bar_in_section - 1, gen_params.temperature

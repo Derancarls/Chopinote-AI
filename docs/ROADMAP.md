@@ -1336,6 +1336,60 @@ A/B 测试，负收益的调小或关闭。这需要训练好的模型。
 ---
 
 
+### v0.5-c — 动机变形按「段 × 段内阶段」规划（已实施）
+
+动机变形原本在开篇算一次就固定，存在三个缺陷：
+
+1. **`bar_in_section` 写死 0** —— `select_development_action` 在
+   `progress = 0/total < 0.1` 时恒选 `statement`，返回 `transform=None`，
+   代码再 fallback 到 `inversion`。于是 `DEVELOPMENT_STRATEGIES` 那张
+   5 策略表（fragment/sequence/inversion/diminution/interval_expand/
+   retrograde 加权随机 + 移调范围）被**完全绕过**，全曲恒定倒影。
+2. **整曲只算一次** —— 段落切换后不更新，段落之间本该用不同策略
+   （呈示原形 / 发展变形 / 再现回归）。
+3. **`action.transpose` 取到了但从未使用** —— `restatement` 策略的
+   属调重申（+7 半音）永远不生效。
+
+修复为按「段 × 段内阶段」规划：
+
+| 阶段 | 位置 | theme/recap/coda | development |
+|------|------|------------------|-------------|
+| 0 呈示 | 段首 5% | statement（原形） | statement（原形） |
+| 1 发展 | 段中 50% | restatement（原形 + 属调 +7） | 加权抽变形算子 |
+| 2 收束 | 段末 95% | closing（fragment） | climax / closing |
+
+实测（16 小节段）：
+
+```
+theme1        bar 0  transform=None        transpose=0   guide=0.6
+              bar 8  transform=None        transpose=7   guide=0.4
+              bar15  transform=fragment    transpose=0   guide=0.15
+
+development   bar 0  transform=None        transpose=0   guide=0.6
+              bar 8  transform=sequence    transpose=0   guide=0.35
+              bar15  transform=fragment    transpose=0   guide=0.15
+```
+
+引导强度随阶段推进衰减（呈示 0.6 → 收束 0.15），符合「先确立、后自由」的直觉。
+
+测试 10 项（tests/test_motif_planning.py）：
+- 根因回归：`bar_in_section=0` 恒选 statement（钉住解释为什么修前只有 inversion）
+- 发展段能产出策略表定义的全部 6 种变形算子
+- 非发展段中段正确走 restatement 属调 +7
+- 段末正确 fragment
+- **同段三阶段选择必须不同**（修前完全相同）
+- 引导强度随阶段衰减
+- 源码级断言：无写死 `bar_in_section=0`、`transpose` 被实际使用、
+  存在 `motif_plan` / `motif_phase_schedule` / `_motif_for()`
+- 段落切换与段内阶段切换都替换动机引导
+
+变异检验：`bar_in_section` 退回写死 0 → 源码断言立即失败。
+
+验证：386 passed / 45 skipped（较上一提交 +10）。
+
+**待验证**：策略表的权重（fragment 0.25 / sequence 0.25 / …）是设计值，
+未经实验校准。修复让功能可用，但「哪种变形更好」需训练后的模型验证。
+
 ## 待实施
 
 ### Voice 槽由模型自主生成（方向 A，未排期）
