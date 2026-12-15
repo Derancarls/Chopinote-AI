@@ -256,3 +256,72 @@ def test_sustained_note_counted_on_both_sides_of_barline(ssf_mod, tk):
     beat_seg = ssf[target][24:36]
     assert beat_seg[0] > 0.0, '延音在小节线另一侧仍应算在响'
     assert beat_seg[4] > 0.0, '本拍新起的音也该计入'
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  接线：dataset → model 端到端（v0.5 接线验证）
+# ═══════════════════════════════════════════════════════════════════
+
+def test_dataset_builds_36_dim_ssf(ssf_mod, tk):
+    """TokenDataset._build_ssf_causal 返回 (T, 36)，且与直接调用一致。"""
+    pytest.importorskip('torch')
+    import torch
+    from chopinote_model.dataset import TokenDataset
+
+    class _Fake:
+        tokenizer = tk
+        _build_ssf_causal = TokenDataset._build_ssf_causal
+
+    toks = _seq(tk, [[(0, 0, 4), (4, 4, 4)]])
+    out = _Fake()._build_ssf_causal(toks)
+    assert out.shape == (len(toks), 36)
+    assert out.dtype == torch.float32
+
+    direct = ssf_mod.compute_ssf_causal(toks, time_signature='4/4',
+                                        grid_size=tk.grid_size)
+    assert torch.allclose(out, torch.tensor(direct))
+
+
+def test_dataset_ssf_cache_returns_same_object(ssf_mod, tk):
+    """同一序列重复调用应命中缓存（避免每个 sample 重算 O(T·N)）。"""
+    pytest.importorskip('torch')
+    from chopinote_model.dataset import TokenDataset
+
+    class _Fake:
+        tokenizer = tk
+        _build_ssf_causal = TokenDataset._build_ssf_causal
+
+    ds = _Fake()
+    toks = _seq(tk, [[(0, 0, 4)]])
+    assert ds._build_ssf_causal(toks) is ds._build_ssf_causal(toks)
+
+
+def test_model_ssf_proj_matches_config_dim(ssf_mod, tk):
+    """模型侧 ssf_proj 的输入维度必须等于 config.ssf_dim（v0.5 为 36）。"""
+    pytest.importorskip('torch')
+    from chopinote_model.config import ModelConfig
+    from chopinote_model.model import MusicTransformer
+
+    cfg = ModelConfig(vocab_size=606, d_model=64, n_layers=1, n_heads=4,
+                      d_ff=128, max_seq_len=128, dropout=0.0)
+    assert cfg.ssf_dim == 36, 'v0.5 起 SSF 是三粒度 × 12 半音'
+    model = MusicTransformer(cfg)
+    assert model.ssf_proj.in_features == 36
+
+
+def test_model_forward_accepts_36_dim_ssf(ssf_mod, tk):
+    """forward 能吃下 dataset 产出的 36 维 SSF。"""
+    pytest.importorskip('torch')
+    import torch
+    from chopinote_model.config import ModelConfig
+    from chopinote_model.model import MusicTransformer
+
+    toks = _seq(tk, [[(0, 0, 4), (4, 4, 4)]])
+    ssf = torch.tensor([ssf_mod.compute_ssf_causal(toks)], dtype=torch.float)
+    assert ssf.shape[-1] == 36
+
+    cfg = ModelConfig(vocab_size=606, d_model=64, n_layers=1, n_heads=4,
+                      d_ff=128, max_seq_len=128, dropout=0.0)
+    model = MusicTransformer(cfg)
+    out = model(torch.tensor([toks]), ssf_fields=ssf)
+    assert out.shape == (1, len(toks), 606)

@@ -614,6 +614,47 @@ class TokenDataset(Dataset):
                 self._cache_cadence.popitem(last=False)
         return data
 
+    def _build_ssf_causal(self, tokens: list[int]) -> torch.Tensor:
+        """计算整个 token 序列的因果三粒度 SSF（带文件级缓存）。
+
+        Returns:
+            (len(tokens), 36) 的 float 张量。
+        """
+        from scripts.generate_ssf import compute_ssf_causal
+
+        cache = getattr(self, '_ssf_causal_cache', None)
+        if cache is None:
+            cache = self._ssf_causal_cache = {}
+        # 用内容哈希而不是 id(tokens)：id 在对象释放后会被复用，可能命中
+        # 到另一份序列的缓存。长度先做快速筛，再算哈希。
+        key = (len(tokens), hash(tuple(tokens[:16] + tokens[-16:])))
+        cached = cache.get(key)
+        if cached is not None and cached.shape[0] == len(tokens):
+            return cached
+
+        grid = getattr(getattr(self, 'tokenizer', None), 'grid_size', 32)
+        timesig = '4/4'
+        tk = getattr(self, 'tokenizer', None)
+        ts_prefix = getattr(tk, 'TIMESIG', '<TimeSig')
+        for tid in tokens[:64]:          # 拍号只在头部，扫前 64 个足够
+            try:
+                name = tk.decode_token(tid)
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(name, str) and name.startswith(ts_prefix):
+                timesig = name[len(ts_prefix):].strip().rstrip('>').strip()
+                break
+
+        rows = compute_ssf_causal(
+            tokens,
+            section_start_bars=None,
+            time_signature=timesig,
+            grid_size=grid,
+        )
+        tensor = torch.tensor(rows, dtype=torch.float)
+        cache[key] = tensor
+        return tensor
+
     def __getitem__(self, idx: int) -> dict:
         file_idx = self.valid_indices[idx % len(self.valid_indices)]
         tokens = self._load_tokens(file_idx)
@@ -777,11 +818,16 @@ class TokenDataset(Dataset):
             func_bar_ids = torch.zeros(T, dtype=torch.long)
             func_beat_ids = torch.zeros(T, dtype=torch.long)
 
-        # ── SSF conditioning: derive only from the harmonic plan ──
-        # The function labels are the same 5-way conditions supplied by A1
-        # at inference. Do not build model inputs from a full target-note
-        # histogram, which would reveal future notes within the bar/section.
-        ssf_full = _build_ssf_from_func_ids(func_bar_full)
+        # ── SSF conditioning: causal sliding field (v0.5) ────────
+        #
+        # 旧实现用 _build_ssf_from_func_ids(func_bar_full)：把 5 类功能标签
+        # 查模板展开后平铺。它虽然不漏未来，但把 12 维连续场压成了 5 个固定
+        # 向量，且只有 1 路（丢掉 Local/Beat 两种粒度）。
+        #
+        # v0.5 改为真正的因果滑动场：从 token 序列现场累积三粒度
+        # （Tonic/Local/Beat × 12 = 36 维），位置 t 只依赖 x[0..t]。
+        # 训练与推理调用同一个 compute_ssf_causal，保证口径一致。
+        ssf_full = self._build_ssf_causal(tokens)
         if start > 0:
             ssf_fields = ssf_full[start:start + T + 1][:-1]
         else:
