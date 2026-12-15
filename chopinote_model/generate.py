@@ -1613,6 +1613,7 @@ def _stage3_generate_once(
                 dramatic_curve = build_dramatic_curve(a1.sections, template)
 
         affect_target = None
+        affect_bias_obj = None      # v0.5-b: 12 参数接线用
         if gen_params.use_affect_bias:
             from chopinote_abc.affect import AffectVector
             affect_target = AffectVector.neutral()
@@ -1858,12 +1859,16 @@ def _stage3_generate_once(
                         intervals, positions, durations = pitch_tracker.bar_summary()
                         if intervals:
                             from chopinote_abc.affect import AffectCalculator
-                            tonic_field = [0.5] * 12
+                            # v0.5-b: tonic_field 不再硬编码 [0.5]*12。
+                            # stability 维度依赖它，传中性值会让该维度恒定。
+                            # 用本 bar 的音级直方图作为真实调性场。
+                            tonic_field = _tonic_field_from_intervals(
+                                intervals, 12)
                             vec = AffectCalculator.compute(
                                 intervals, positions, durations, tonic_field)
                             affect_target = vec
-                        bias = apply_affect_bias(affect_target)
-                        temperature *= max(0.5, min(2.0, bias.temperature))
+                        affect_bias_obj = apply_affect_bias(affect_target)
+                        temperature *= max(0.5, min(2.0, affect_bias_obj.temperature))
                     except Exception as e:  # noqa: BLE001
                         if abc_logger:
                             abc_logger.warning('SYS', f'affect bias 失败: {e}')
@@ -2014,6 +2019,29 @@ def _stage3_generate_once(
                             if 0 <= did < logits.size(-1):
                                 logits[0, did] += _long_dur_bias
 
+                    # ── v0.5-b: AffectBias 12 参数接线 ────────────
+                    # 这些参数此前算完就扔（13 个里只有 temperature 生效）。
+                    # 只在 start / note_pending 注入：其余状态的合法集合不含
+                    # Note_ON，而大部分参数作用于 Note_ON。
+                    if (affect_bias_obj is not None
+                            and state in ('start', 'note_pending')):
+                        from chopinote_abc.affect_wiring import (
+                            apply_affect_to_logits)
+                        _prev_iv = pitch_tracker.prev_notes().get(
+                            current_voice)
+                        apply_affect_to_logits(
+                            logits,
+                            affect_bias_obj,
+                            tokenizer,
+                            current_interval=_prev_iv,
+                            notes_in_bar=sum(
+                                1 for _t in current_bar_tokens
+                                if tokenizer.decode_token(_t).startswith(
+                                    tokenizer.NOTE_ON)),
+                            bar_capacity=bar_capacity,
+                            in_cadence_zone=in_cadence,
+                        )
+
                     if top_k > 0:
                         vals, _ = torch.topk(logits, min(top_k, logits.size(-1)))
                         logits[logits < vals[:, -1:]] = float('-inf')
@@ -2151,6 +2179,27 @@ def _all_note_on_ids(tokenizer) -> set[int]:
             ids.add(tokenizer.encode_token(f'<Note_ON {interval}>'))
         _all_note_on_ids._cache = ids
     return _all_note_on_ids._cache
+
+
+def _tonic_field_from_intervals(intervals: list[int],
+                                dim: int = 12) -> list[float]:
+    """把当前 bar 的音级直方图转成 SSF 风格的 12 维调性场。
+
+    v0.5-b: 之前 AffectCalculator.compute 收到的是硬编码 [0.5]*12，
+    导致 stability 维度恒定不变、信息为零。这里用真实音级分布替代。
+
+    归一化与 scripts/generate_ssf.py 保持一致：max 归一化（不是概率分布），
+    因为 AffectCalculator._compute_stability 的语义是按「相对强度」比较
+    各音级，而非概率质量。
+    """
+    counts = [0.0] * dim
+    for iv in intervals:
+        if isinstance(iv, int):
+            counts[iv % dim] += 1.0
+    peak = max(counts) if counts else 0.0
+    if peak <= 0:
+        return [0.5] * dim
+    return [c / peak for c in counts]
 
 
 def _content_ids_for_state(tokenizer, state: str) -> set[int]:

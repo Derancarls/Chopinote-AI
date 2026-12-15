@@ -844,11 +844,14 @@ def prompt_params(max_bars_cli: Optional[int] = None,
                   tempo_mode_cli: Optional[bool] = None,
                   meta: Optional[dict] = None,
                   seed_bars: int = 0,
-                  model_vocab_size: Optional[int] = None):
+                  model_vocab_size: Optional[int] = None,
+                  affect_bias: bool = False):
     """交互式收集生成参数。
     已通过 CLI 提供的参数不再询问，返回参数字典。
     """
     params = {}
+    # v0.5-b: 情感色彩接线开关，透传给 GenerationParams
+    params['affect_bias'] = bool(affect_bias)
 
     min_new = max(1, max(4, seed_bars * 2) - seed_bars)
 
@@ -1223,6 +1226,14 @@ def generate_section_aware_once(
             torch.cuda.manual_seed_all(_seed)
 
     start_time = time.time()
+    # v0.5-b: 传入 GenerationParams，否则 v0.4.1 的 ABC 开关与新加的
+    # --affect-bias 从命令行永远不生效。
+    from chopinote_model.generate import GenerationParams
+    _gp = GenerationParams(
+        temperature=params.get('temperature', 1.0),
+        top_k=params.get('top_k', 20),
+        use_affect_bias=params.get('affect_bias', False),
+    )
     full_tokens, report = stage3_iterative_generate(
         model, tokenizer, list(seed_tokens),
         max_bars=params.get('max_bars', 64),
@@ -1230,6 +1241,7 @@ def generate_section_aware_once(
         max_retries=params.get('max_retries', 1),
         base_temperature=params.get('temperature', 1.0),
         top_k=params.get('top_k', 20),
+        gen_params=_gp,
     )
 
     elapsed = time.time() - start_time
@@ -1347,6 +1359,10 @@ def main():
     parser.add_argument('--evaluate', action='store_true',
                         help='评价模式：对输入的乐谱打分')
     # ── 反馈模式（默认启用） ─────────────────────────────
+    parser.add_argument('--affect-bias', action='store_true', default=False,
+                        help='启用 AffectCalculator 八维情感色彩 → 12 个采样参数'
+                             '（默认关闭）。此前这 12 个参数算完即弃，只有 '
+                             'temperature 生效；v0.5-b 补齐接线。')
     parser.add_argument('--no-feedback', action='store_true',
                         help='禁用评价反馈，纯推理模式（最快速度）')
     parser.add_argument('--feedback-level',
@@ -1528,6 +1544,7 @@ def main():
         tempo_mode_cli=_tempo_mode,
         seed_bars=seed_bars_count,
         model_vocab_size=model_vocab_size,
+        affect_bias=bool(getattr(args, 'affect_bias', False)),
     )
     # ── 随机种子（优先级: --seed > --random-seed > config.random_seed > 无） ──
     if args.seed is not None:
@@ -1651,6 +1668,12 @@ def main():
                 torch.cuda.manual_seed_all(_seed)
             print(f'  [Seed] 固定随机种子: {_seed}')
         print('[ABC] 开始三阶段逐段迭代生成...')
+        from chopinote_model.generate import GenerationParams
+        _gp2 = GenerationParams(
+            temperature=params.get('temperature', 1.0),
+            top_k=params.get('top_k', 20),
+            use_affect_bias=params.get('affect_bias', False),
+        )
         all_tokens, abc_report = stage3_iterative_generate(
             model, tokenizer, seed_tokens,
             max_bars=params['max_bars'],
@@ -1658,6 +1681,7 @@ def main():
             max_retries=max_retries,
             base_temperature=params.get('temperature', 1.0),
             top_k=params.get('top_k', 20),
+            gen_params=_gp2,
         )
 
         # 保存 MusicXML

@@ -1216,6 +1216,53 @@ Tonic 的 Δ 可省略 → 建议形态 36 + 24 = 60 维。
 样本仅 2 个真实 4 小节 + 1 个合成序列（936 token），结论为方向性参考，
 重标注后应用真实语料复验。详见 ARCHITECTURE.md 附录 E。
 
+### v0.5-b — AffectCalculator 12 个死参数接线（已实施）
+
+`AffectCalculator` 算出每小节 8 维情感色彩，`apply_affect_bias()` 映射成
+13 个生成参数。但实测 **13 个里只有 `temperature` 真正生效**（generate.py
+引用 54 次），其余 12 个零引用——算完就扔，8 维分析做了约 95% 的计算只用
+到 1/13 输出。
+
+新增 `chopinote_abc/affect_wiring.py`（约 300 行），把 12 个参数接到 logits：
+
+| 参数 | 来源维度 | 接法 |
+|------|---------|------|
+| major_key_bias | brightness | 大调音级的 Note_ON 加分 |
+| dissonance_tolerance | tension | 不协和音程的惩罚强度 |
+| tonic_field_strength | stability | 偏离主音的惩罚 |
+| modulation_allowance | stability | `<Tonic>` 变更偏置 |
+| density_ceiling | energy | 音符数接近上限时压制 Note_ON |
+| rest_penalty | energy | `<Rest>` 偏置 |
+| register_bias_low/high | warmth | 低/高音区倾向 |
+| harmonic_rhythm | depth | 和声变化频率约束 |
+| step_bonus / leap_penalty | motion | 级进加分 / 大跳惩罚 |
+| cadence_strength | closure | 终止区收束 |
+
+**实现中发现的关键问题**：`AffectBias` 的字段是**绝对参数值**
+（如 `rest_penalty=1.25`、`density_ceiling=10.0`），不是偏置增量。第一版
+直接当增量用，导致中性情感也产生非零影响、改变默认生成行为。修正为
+「当前值 − 中性基准值」的偏离量，并把这条不变量写成测试。
+
+同时修复两处连带缺陷：
+- `tonic_field = [0.5]*12` 硬编码（generate.py）→ 改为从本 bar 音级直方图
+  真实计算。此前 stability 维度恒定不变、信息为零。
+- CLI 两个 stage3 调用点**均不传 `gen_params`**，导致 v0.4.1 的 7 个 ABC
+  开关从命令行永远走默认值（全关）。现补 `--affect-bias` 开关并传参。
+
+测试 17 项（tests/test_affect_wiring.py）：
+- **中性情感零影响**（最重要的不变量，接入前后默认行为必须一致）
+- 逐参数断言「真的改变了 logits」（防"接了但没生效"）
+- 方向正确性（warmth↑ → 低音区 > 高音区；brightness↑ → 大三度 > 小三度）
+- 偏置有界（单参数不能主导采样）
+- CLI 链路完整（开关存在 + prompt_params 转发 + stage3 传 gen_params）
+
+变异检验：让 major_key_bias 失效 → 2 项立即失败。
+
+验证：376 passed / 45 skipped（较上一提交 +17）。
+
+**待验证**：12 个参数的映射公式是设计值，未经实验校准。接线后需逐参数
+A/B 测试，负收益的调小或关闭。这需要训练好的模型。
+
 ## 第五阶段：训练 (v0.3.5+)
 
 ### v0.3.5-train — 课程训练
