@@ -818,13 +818,13 @@ class TokenDataset(Dataset):
             func_bar_ids = torch.zeros(T, dtype=torch.long)
             func_beat_ids = torch.zeros(T, dtype=torch.long)
 
-        # ── SSF conditioning: causal sliding field (v0.5) ────────
+        # ── SSF conditioning: causal sliding field (v0.4.2-fix9~fix11) ────────
         #
         # 旧实现用 _build_ssf_from_func_ids(func_bar_full)：把 5 类功能标签
         # 查模板展开后平铺。它虽然不漏未来，但把 12 维连续场压成了 5 个固定
         # 向量，且只有 1 路（丢掉 Local/Beat 两种粒度）。
         #
-        # v0.5 改为真正的因果滑动场：从 token 序列现场累积三粒度
+        # v0.4.2-fix9 改为真正的因果滑动场：从 token 序列现场累积三粒度
         # （Tonic/Local/Beat × 12 = 36 维），位置 t 只依赖 x[0..t]。
         # 训练与推理调用同一个 compute_ssf_causal，保证口径一致。
         ssf_full = self._build_ssf_causal(tokens)

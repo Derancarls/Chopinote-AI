@@ -1,10 +1,10 @@
-"""因果 SSF（滑动音阶场）的规格测试 v0.5。
+"""因果 SSF（滑动音阶场）的规格测试（v0.4.2-fix9）。
 
 背景：旧实现的 SSF 是「整段/整小节音符直方图，然后平铺给段内每个 token」，
 所以位置 t 的输入包含 t 之后才出现的音符——对自回归 LM 是训练期信息泄露：
 loss 虚低、学不到和声规律，推理时没有"未来音符"可统计则分布完全失配。
 
-v0.5 重写为三粒度累积滑动：
+v0.4.2-fix9 重写为三粒度累积滑动：
 
     SSF[t] ∈ R^36 = concat(Tonic[t], Local[t], Beat[t])
 
@@ -259,7 +259,7 @@ def test_sustained_note_counted_on_both_sides_of_barline(ssf_mod, tk):
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  接线：dataset → model 端到端（v0.5 接线验证）
+#  接线：dataset → model 端到端（v0.4.2-fix10 接线验证）
 # ═══════════════════════════════════════════════════════════════════
 
 def test_dataset_builds_36_dim_ssf(ssf_mod, tk):
@@ -297,14 +297,14 @@ def test_dataset_ssf_cache_returns_same_object(ssf_mod, tk):
 
 
 def test_model_ssf_proj_matches_config_dim(ssf_mod, tk):
-    """模型侧 ssf_proj 的输入维度必须等于 config.ssf_dim（v0.5 为 36）。"""
+    """模型侧 ssf_proj 的输入维度必须等于 config.ssf_dim（v0.4.2-fix9 起为 36）。"""
     pytest.importorskip('torch')
     from chopinote_model.config import ModelConfig
     from chopinote_model.model import MusicTransformer
 
     cfg = ModelConfig(vocab_size=606, d_model=64, n_layers=1, n_heads=4,
                       d_ff=128, max_seq_len=128, dropout=0.0)
-    assert cfg.ssf_dim == 36, 'v0.5 起 SSF 是三粒度 × 12 半音'
+    assert cfg.ssf_dim == 36, 'v0.4.2-fix9 起 SSF 是三粒度 × 12 半音'
     model = MusicTransformer(cfg)
     assert model.ssf_proj.in_features == 36
 

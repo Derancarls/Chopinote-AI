@@ -850,7 +850,7 @@ def prompt_params(max_bars_cli: Optional[int] = None,
     已通过 CLI 提供的参数不再询问，返回参数字典。
     """
     params = {}
-    # v0.5-b: 情感色彩接线开关，透传给 GenerationParams
+    # v0.4.2-fix13: 情感色彩接线开关，透传给 GenerationParams
     params['affect_bias'] = bool(affect_bias)
 
     min_new = max(1, max(4, seed_bars * 2) - seed_bars)
@@ -1226,7 +1226,7 @@ def generate_section_aware_once(
             torch.cuda.manual_seed_all(_seed)
 
     start_time = time.time()
-    # v0.5-b: 传入 GenerationParams，否则 v0.4.1 的 ABC 开关与新加的
+    # v0.4.2-fix13: 传入 GenerationParams，否则 v0.4.1 的 ABC 开关与新加的
     # --affect-bias 从命令行永远不生效。
     from chopinote_model.generate import GenerationParams
     _gp = GenerationParams(
@@ -1362,7 +1362,7 @@ def main():
     parser.add_argument('--affect-bias', action='store_true', default=False,
                         help='启用 AffectCalculator 八维情感色彩 → 12 个采样参数'
                              '（默认关闭）。此前这 12 个参数算完即弃，只有 '
-                             'temperature 生效；v0.5-b 补齐接线。')
+                             'temperature 生效；v0.4.2-fix13 补齐接线。')
     parser.add_argument('--no-feedback', action='store_true',
                         help='禁用评价反馈，纯推理模式（最快速度）')
     parser.add_argument('--feedback-level',

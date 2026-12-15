@@ -46,7 +46,7 @@ class ModelConfig:
 
     # --- SSF (Sliding Scale Field) 调性编码 ---
     use_ssf: bool = True
-    # v0.5: 三粒度 × 12 半音 = 36（TonicField / LocalField / BeatField）
+    # v0.4.2-fix9: 三粒度 × 12 半音 = 36（TonicField / LocalField / BeatField）
     # 旧值 12 只承载了一路，且值是 5 个 func 模板查表展开。
     ssf_dim: int = 36
     use_ssf_reconstruction: bool = True

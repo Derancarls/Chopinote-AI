@@ -83,7 +83,7 @@ def compute_ssf_causal(tokens: list[int],
                        ) -> list[list[float]]:
     """计算因果的（滑动）三粒度 SSF —— 每个 token 一个 36 维向量。
 
-    v0.5 重构：取代旧的「整段/整小节直方图铺满」实现。
+    v0.4.2-fix9 重构：取代旧的「整段/整小节直方图铺满」实现。
 
     ## 为什么必须因果
 

@@ -49,9 +49,9 @@ python scripts/train/run_curriculum_training.py \
 
 **SSF (Sliding Scale Field)**: 三粒度 × 12 = **36-dim** tonic-anchored chroma field
 (TonicField 段级 / LocalField 小节级 / BeatField 拍级)，取代离散 key/chord token。
-v0.5 起为**因果累积滑动场**：位置 t 只依赖 x[0..t]。
+v0.4.2-fix9 起为**因果累积滑动场**：位置 t 只依赖 x[0..t]。
 - Position 0 = tonic, position i = i semitones from tonic (equivalence classes mod 12)
-- TonicField 段级 / LocalField 小节级 / BeatField 拍级，三路均为「从本级边界累积到当前光标」的时值加权概率分布（v0.5）
+- TonicField 段级 / LocalField 小节级 / BeatField 拍级，三路均为「从本级边界累积到当前光标」的时值加权概率分布（v0.4.2-fix9）
 - Injected via `ssf_proj: nn.Linear(36, d_model)` into hidden state
 - `SSFReconstructionHead`: d_model → 36 MSE regression (auxiliary task)
 - chord_bias (γ/ε/ζ) removed — SSF field carries chroma information

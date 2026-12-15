@@ -73,9 +73,9 @@ python scripts/train/run_curriculum_training.py \
 ### v0.3.3 Core Design
 
 **SSF (Sliding Scale Field)**: 三粒度 × 12 = **36-dim** tonic-anchored chroma field.
-v0.5 起改为**因果累积滑动场**（位置 t 只依赖 x[0..t]），见 docs/ARCHITECTURE.md。
-- **TonicField**: 段首→当前光标的累积概率分布（v0.5 起时值加权、概率归一化）
-- **LocalField**: 小节首→当前光标的累积概率分布（v0.5 起为绝对值，非 delta）
+v0.4.2-fix9 起改为**因果累积滑动场**（位置 t 只依赖 x[0..t]），见 docs/ARCHITECTURE.md。
+- **TonicField**: 段首→当前光标的累积概率分布（v0.4.2-fix9 起时值加权、概率归一化）
+- **LocalField**: 小节首→当前光标的累积概率分布（v0.4.2-fix9 起为绝对值，非 delta）
 - **BeatField**: 拍首→当前光标的累积概率分布（v0.3.3 新增）
 - Position 0 = tonic, position i = i semitones from tonic (equivalence classes mod 12)
 - Stored in LMDB as `v4:<file_id>:ssf` (key-mapped JSON, no sidecar files)

@@ -1,4 +1,4 @@
-"""把 AffectBias 的 12 个参数接到采样 logits 上（v0.5-b）。
+"""把 AffectBias 的 12 个参数接到采样 logits 上（v0.4.2-fix13）。
 
 ## 为什么需要这个模块
 

@@ -730,10 +730,10 @@ def _build_inference_conditioning(
                 if i < len(values):
                     target[i] = values[i]
 
-    # ── SSF: causal sliding field (v0.5) ──────────────────────
+    # ── SSF: causal sliding field (v0.4.2-fix9~fix11) ──────────────────────
     #
     # 旧实现按小节平铺（`ssf_by_bar[bar_ids[i]]`），与本轮修掉的训练侧
-    # 泄露同源：整小节一个值。v0.5 改为对当前完整前缀调用与训练完全相同的
+    # 泄露同源：整小节一个值。v0.4.2-fix11 改为对当前完整前缀调用与训练完全相同的
     # compute_ssf_causal，保证训练/推理口径一致。
     #
     # 推理侧天然的因果性：all_tokens 就是 x[0..t]，所以现场累积必然只看
@@ -1620,7 +1620,7 @@ def _stage3_generate_once(
                 dramatic_curve = build_dramatic_curve(a1.sections, template)
 
         affect_target = None
-        affect_bias_obj = None      # v0.5-b: 12 参数接线用
+        affect_bias_obj = None      # v0.4.2-fix13: 12 参数接线用
         if gen_params.use_affect_bias:
             from chopinote_abc.affect import AffectVector
             affect_target = AffectVector.neutral()
@@ -1636,8 +1636,8 @@ def _stage3_generate_once(
 
         motif_target_tokens: list[int] = []
         motif_position = 0
-        _motif_phase_now = 0        # v0.5-c: 当前段内阶段（0首/1中/2末）
-        # v0.5-c: 按段落规划动机变形，而不是整曲只算一次。
+        _motif_phase_now = 0        # v0.4.2-fix14: 当前段内阶段（0首/1中/2末）
+        # v0.4.2-fix14: 按段落规划动机变形，而不是整曲只算一次。
         #
         # 修复前的三个缺陷：
         #   1. bar_in_section 写死 0 → select_development_action 恒返回
@@ -1648,7 +1648,7 @@ def _stage3_generate_once(
         #
         # 现在按 A1 的段落规划逐段选策略：每段用它自己的 type / 段内位置 /
         # 段长度。策略在选择前就要能区分「呈示部保持原形」与「发展部变形」。
-        # v0.5-c: 动机变形按「段 × 段内阶段」规划。
+        # v0.4.2-fix14: 动机变形按「段 × 段内阶段」规划。
         #
         # 修复前的三个缺陷：
         #   1. bar_in_section 写死 0 → select_development_action 恒返回
@@ -1678,7 +1678,7 @@ def _stage3_generate_once(
             else:
                 tf = getattr(MotifTransform, action.transform, None)
                 transformed = tf(motif_dna) if tf else motif_dna
-            # v0.5-c: 让 action.transpose 真正生效（此前取到即丢弃）。
+            # v0.4.2-fix14: 让 action.transpose 真正生效（此前取到即丢弃）。
             tonic_midi = key_name_to_tonic_midi(sec.key or 'C')
             tonic_midi = max(0, min(127, tonic_midi + action.transpose))
             rendered = render_dna_to_tokens(
@@ -1862,7 +1862,7 @@ def _stage3_generate_once(
                         b_feedback.reset_per_section()
                         b_feedback.innovations_used = 0
                         temperature = gen_params.temperature
-                        # v0.5-c: 段落切换时换用该段的动机变形规划。
+                        # v0.4.2-fix14: 段落切换时换用该段的动机变形规划。
                         # 修复「整曲只算一次」——段落之间本就该用不同的
                         # 发展策略（呈示原形 / 发展变形 / 再现回归）。
                         if motif_plan:
@@ -1884,7 +1884,7 @@ def _stage3_generate_once(
                 bar_cum_dur = [0, 0, 0, 0]
                 current_position_value = 0
 
-                # v0.5-c: 段内阶段切换（呈示 → 发展/重申 → 收束）时替换
+                # v0.4.2-fix14: 段内阶段切换（呈示 → 发展/重申 → 收束）时替换
                 # 动机引导序列。这修掉了「整曲只算一次」的第二层含义——
                 # 不仅段落之间要变，段内推进到发展/收束阶段也该换策略。
                 if motif_plan and current_section is not None:
@@ -1947,7 +1947,7 @@ def _stage3_generate_once(
                         intervals, positions, durations = pitch_tracker.bar_summary()
                         if intervals:
                             from chopinote_abc.affect import AffectCalculator
-                            # v0.5-b: tonic_field 不再硬编码 [0.5]*12。
+                            # v0.4.2-fix13: tonic_field 不再硬编码 [0.5]*12。
                             # stability 维度依赖它，传中性值会让该维度恒定。
                             # 用本 bar 的音级直方图作为真实调性场。
                             tonic_field = _tonic_field_from_intervals(
@@ -2107,7 +2107,7 @@ def _stage3_generate_once(
                             if 0 <= did < logits.size(-1):
                                 logits[0, did] += _long_dur_bias
 
-                    # ── v0.5-b: AffectBias 12 参数接线 ────────────
+                    # ── v0.4.2-fix13: AffectBias 12 参数接线 ────────────
                     # 这些参数此前算完就扔（13 个里只有 temperature 生效）。
                     # 只在 start / note_pending 注入：其余状态的合法集合不含
                     # Note_ON，而大部分参数作用于 Note_ON。
@@ -2273,7 +2273,7 @@ def _tonic_field_from_intervals(intervals: list[int],
                                 dim: int = 12) -> list[float]:
     """把当前 bar 的音级直方图转成 SSF 风格的 12 维调性场。
 
-    v0.5-b: 之前 AffectCalculator.compute 收到的是硬编码 [0.5]*12，
+    v0.4.2-fix13: 之前 AffectCalculator.compute 收到的是硬编码 [0.5]*12，
     导致 stability 维度恒定不变、信息为零。这里用真实音级分布替代。
 
     归一化与 scripts/generate_ssf.py 保持一致：max 归一化（不是概率分布），

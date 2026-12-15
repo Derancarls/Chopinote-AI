@@ -1,10 +1,10 @@
-"""AffectBias 12 参数接线的回归测试（v0.5-b）。
+"""AffectBias 12 参数接线的回归测试（v0.4.2-fix13）。
 
 背景：`AffectCalculator` 会算出 8 维情感色彩，`apply_affect_bias()` 把它映射
 成 13 个生成参数。但实测 13 个里**只有 `temperature` 真正生效**，其余 12 个
 在 generate.py 里零引用——算完就扔，8 维分析做了 95% 的计算只用 1/13 输出。
 
-v0.5-b 补齐这条接线，本文件验证：
+v0.4.2-fix13 补齐这条接线，本文件验证：
 
 1. **中性情感零影响** —— 默认行为不能变（`AffectVector.neutral()` 时所有偏置
    必须为 0，接入前后采样分布一致）。
@@ -239,7 +239,7 @@ def test_stage3_calls_pass_gen_params():
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  tonic_field 构造（v0.5-b 修掉硬编码 [0.5]*12 的配套函数）
+#  tonic_field 构造（v0.4.2-fix13 修掉硬编码 [0.5]*12 的配套函数）
 # ═══════════════════════════════════════════════════════════════════
 
 def test_tonic_field_from_intervals_uses_real_histogram():
