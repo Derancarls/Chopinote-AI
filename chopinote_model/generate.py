@@ -730,11 +730,41 @@ def _build_inference_conditioning(
                 if i < len(values):
                     target[i] = values[i]
 
-    ssf_fields = torch.tensor(
-        [ssf_by_bar[bar_ids[i]] for i in range(n)],
-        dtype=torch.float32,
-        device=device,
-    )
+    # ── SSF: causal sliding field (v0.5) ──────────────────────
+    #
+    # 旧实现按小节平铺（`ssf_by_bar[bar_ids[i]]`），与本轮修掉的训练侧
+    # 泄露同源：整小节一个值。v0.5 改为对当前完整前缀调用与训练完全相同的
+    # compute_ssf_causal，保证训练/推理口径一致。
+    #
+    # 推理侧天然的因果性：all_tokens 就是 x[0..t]，所以现场累积必然只看
+    # 过去，不需要额外做 mask。
+    if model.config.ssf_dim == 36:
+        try:
+            from scripts.generate_ssf import compute_ssf_causal
+            _ts = '4/4'
+            try:
+                for _i, _tid in enumerate(all_tokens[:64]):
+                    _nm = tokenizer.decode_token(_tid)
+                    if isinstance(_nm, str) and _nm.startswith(tokenizer.TIMESIG):
+                        _ts = _nm[len(tokenizer.TIMESIG):].strip().rstrip('>').strip()
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+            _rows = compute_ssf_causal(
+                all_tokens, time_signature=_ts,
+                grid_size=getattr(tokenizer, 'grid_size', 32))
+            ssf_fields = torch.tensor(
+                _rows[-n:], dtype=torch.float32, device=device)
+        except Exception:  # noqa: BLE001
+            # 兜底：退回旧路径，保证生成不中断
+            ssf_fields = torch.tensor(
+                [ssf_by_bar[bar_ids[i]] for i in range(n)],
+                dtype=torch.float32, device=device)
+    else:
+        ssf_fields = torch.tensor(
+            [ssf_by_bar[bar_ids[i]] for i in range(n)],
+            dtype=torch.float32, device=device,
+        )
 
     return {
         'measure_ids': torch.tensor(bar_ids, dtype=torch.long, device=device),

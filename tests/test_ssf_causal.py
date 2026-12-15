@@ -325,3 +325,29 @@ def test_model_forward_accepts_36_dim_ssf(ssf_mod, tk):
     model = MusicTransformer(cfg)
     out = model(torch.tensor([toks]), ssf_fields=ssf)
     assert out.shape == (1, len(toks), 606)
+
+
+def test_inference_and_training_ssf_agree(ssf_mod, tk):
+    """训练侧（整序列）与推理侧（前缀取尾段）必须算出相同的 SSF。
+
+    这是 train/inference parity 的硬性要求：两侧若不一致，模型在训练时
+    学到的条件分布和生成时看到的不一样，等于白训。推理侧的实现是"对当前
+    完整前缀调用 compute_ssf_causal，取最后 n 个"，这里模拟该路径。
+    """
+    pytest.importorskip('torch')
+    import torch
+    from chopinote_model.dataset import TokenDataset
+
+    class _Fake:
+        tokenizer = tk
+        _build_ssf_causal = TokenDataset._build_ssf_causal
+
+    toks = _seq(tk, [[(0, 0, 4), (4, 4, 4), (8, 7, 4)], [(0, 2, 4)]])
+    training_side = _Fake()._build_ssf_causal(toks)
+
+    for n in (1, 3, 8):
+        rows = ssf_mod.compute_ssf_causal(toks, time_signature='4/4',
+                                          grid_size=tk.grid_size)
+        inference_side = torch.tensor(rows[-n:], dtype=torch.float32)
+        assert torch.allclose(inference_side, training_side[-n:]), (
+            f'取尾 {n} 个时训练/推理 SSF 不一致 —— parity 被破坏')
