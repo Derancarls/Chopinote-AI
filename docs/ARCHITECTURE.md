@@ -2050,6 +2050,83 @@ quarter"使长拍号无论 grid 多大都截断；该误判曾导致一次回滚
 | DPO | `scripts/train/dpo_train.py` | `compute_log_probs`, LoRA |
 | 消融 | `experiments/tools/` | `run.py`, `summarize.py` |
 
+## 附录 D 和声色彩空间（预留接口，未实现）
+
+**状态**：结构性预留已完成，**数据生产端与训练接线均未实现**。
+默认 `harmony_color_dim = 0` → 不创建任何模块、参数量为 0、旧 checkpoint 完全兼容。
+
+### 设计定位
+
+三层和声表示，自下而上：
+
+| 层 | 名称 | 职责 | 状态 |
+|----|------|------|------|
+| 1 | **SSF 滑动半音阶场** | 最基础的调性观测，控制和声进行 | 待重构（见 §8.2） |
+| 2 | **func 功能标签** | 规划层（T/SD/D/SDom） | 已接线 |
+| 3 | **和声色彩空间** | 和弦自身的色彩坐标 + 动态进行 | **仅预留** |
+
+SSF 是最底层的地基，不承载全部和声语义；色彩空间是叠在其上的更高层表示。
+
+### 理论来源
+
+参考 `colorharmony.cn`（B站「色彩和声工作室」）的框架，其站点元描述称：
+
+> 把每个和弦抽象为**三维色彩空间中的坐标点**，用「**张力**」与「**温度**」
+> 分析静态与动态和声色彩。
+
+该站数据结构中出现的和弦字段（**仅记录观察到的事实，公式未确认**）：
+
+```
+consonance    协和度
+direction     和弦方向（单位 _rad，弧度）
+temperature   静态温度
+staticTension 静态张力
+lowerPole     下极点音
+upperPole     上极点音
+tensionGrade  张力等级
+tempGrade     温度等级
+```
+
+**未确认的推断**：`direction` 单位为弧度，暗示温度可能作半径、方向作极角、
+张力作高度，即柱坐标 $(r,	heta,z)$。**这只是从字段名推测，未经证实**——
+实现前必须先向理论原作者或有相关资料的人确认轴定义。
+
+### 预留的接口形状
+
+```python
+# config.py
+use_harmony_color: bool = False        # 总开关
+harmony_color_dim: int = 0             # 0=未启用；预计 3
+harmony_color_loss_weight: float = 0.1 # 未来辅助 loss 权重
+
+# model.py —— dim>0 且开关打开时才创建
+self.harmony_color_proj = nn.Linear(harmony_color_dim, d_model, bias=False)
+
+# forward(..., harmony_color: Optional[Tensor] = None)
+x = x + self.harmony_color_proj(harmony_color[:, -T:])
+```
+
+**未来启用只需三步**：
+1. 把 `harmony_color_dim` 设为目标维数（预计 3）
+2. 在 `dataset.py` 补一路 per-token 浮点向量（数据生产端）
+3. `forward` 传入 `harmony_color` —— **模型结构无需再改**
+
+### 与 SSF 的区别（为什么不是冗余）
+
+| | SSF | 和声色彩空间 |
+|---|---|---|
+| 粒度 | 帧（十六分音符） | 和弦事件 |
+| 内容 | 在响音符的 12 维音级分布 | 和弦的三维色彩坐标 |
+| 来源 | 从 token 流统计 | 从和弦结构映射 |
+| 变化方式 | 逐帧累积滑动 | 和弦切换时跳变 |
+| 作用 | 告诉模型"现在偏到哪儿了" | 告诉模型"这个和弦是什么色彩" |
+
+### 契约测试
+
+`tests/test_defaults_contract.py` 锁定两个不变量：
+1. 默认配置下**不存在** `harmony_color_proj`，参数量增量为 0
+2. 启用后参数量恰好增加 `dim × d_model`，且传/不传输入都不会崩
+
 ## 参考文献
 
 1. **REMI**（符号音乐表示）：Hsiao et al., *Compound Word Transformer: Learning to Compose Full-Song Music over Dynamic Directed Hypergraphs*, AAAI 2021.（REMI 表示的后续发展；本系统词表为其变体）

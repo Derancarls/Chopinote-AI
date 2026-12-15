@@ -73,6 +73,184 @@ def compute_beat_field(note_intervals: list[int], tonic_name: str) -> list[float
     return compute_tonic_field(note_intervals, tonic_name)
 
 
+def compute_ssf_causal(tokens: list[int],
+                       section_start_bars: list[int] | None = None,
+                       time_signature: str = '4/4',
+                       grid_size: int = 32,
+                       quarter_per_position: float = 0.25,
+                       tonic_ids: dict | None = None,
+                       position_ids: dict | None = None
+                       ) -> list[list[float]]:
+    """计算因果的（滑动）三粒度 SSF —— 每个 token 一个 36 维向量。
+
+    v0.5 重构：取代旧的「整段/整小节直方图铺满」实现。
+
+    ## 为什么必须因果
+
+    旧实现先统计**整段**（或整小节）的音符直方图，再用 `fields[start:end] = value`
+    平铺给该段内**每一个 token**。于是位置 t 的输入包含了 t 之后才出现的音符。
+    对自回归 LM 这等于把答案贴在题目旁边：训练 loss 虚低、模型学不到和声规律，
+    而推理时没有"未来音符"可统计，分布与训练完全不同。
+
+    ## 三粒度（3 × 12 = 36 维）
+
+    每个粒度 = **从本级边界到当前光标**之间「在响」音符的时值加权概率分布：
+
+      TonicField[t]  段首   → t，段末归零
+      LocalField[t]  小节首 → t，小节末归零（绝对值，非 delta）
+      BeatField[t]   拍首   → t，拍末归零
+
+    ## 窗口（乙方案：右端闭区间）
+
+    窗口 = [边界, t]。统计「在响」的音符：
+
+        onset <= t  且  onset + dur > 边界  且  onset <= t
+
+    含 t 的理由：位置 t 的 SSF 描述"t 生成完之后的和声状态"，配合
+    `labels = seq[1:]` 的 shift 用于预测 t+1，因果干净。不含 t 的话
+    每个音符在自己的起音帧反而被漏掉（行首音永远缺席）。
+
+    ## 延音跨边界
+
+    converter 会在小节线处把延音切成两条 token，SSF 统计时**两边都算在响**；
+    权重按「在该窗口内的实际响时长」计，即切开后各段算各自时长。
+
+    Args:
+        tokens: token ID 序列
+        section_start_bars: 段落起始小节号（升序，含 0）；None 视为整曲一段
+        time_signature: 拍号，用于算每拍帧数
+        grid_size: Position/Duration 词表上界
+        quarter_per_position: 每帧 quarter 数（v0.4.2 固定 0.25）
+        tonic_ids: {token_id: tonic_name}；None 时自动构造
+        position_ids: {token_id: position_value}；None 时自动构造
+
+    Returns:
+        长度 = len(tokens)，每项 36 个 float（Tonic 12 + Local 12 + Beat 12）
+    """
+    from chopinote_dataset.tokenizer import REMITokenizer
+
+    tk = REMITokenizer(grid_size=grid_size)
+    tonic_map = tonic_ids if tonic_ids else {
+        tk.encode_token(f'<Tonic {n}>'): n for n in tk.TONIC_NAMES}
+    pos_map = position_ids if position_ids else {
+        tk.encode_token(f'<Position {i}>'): i for i in range(grid_size)}
+    bar_tid = tk.tokenizer_bar_tid = tk.bar_token_id
+    note_min = tk.encode_token('<Note_ON -60>')
+    note_max = tk.encode_token('<Note_ON 60>')
+    note_zero = tk.encode_token('<Note_ON 0>')
+    dur_ids = {tk.encode_token(f'<Duration {d}>'): d
+               for d in range(1, grid_size + 1)}
+
+    bar_cap = max(1, tk.bar_capacity(time_signature))
+
+    # 每拍帧数：一拍 = 4/den 个 quarter，帧 = quarter_per_position
+    try:
+        _num, _den = (int(v) for v in time_signature.split('/', 1))
+        beat_frames = max(1, int(round((4.0 / _den) / quarter_per_position)))
+    except (ValueError, ZeroDivisionError):
+        beat_frames = 4
+
+    sec_starts = sorted({0} | {
+        max(0, int(b)) for b in (section_start_bars or [0])})
+
+    # ── 第一遍：解出音符事件与每个 token 的 (frame, bar, section, tonic) ──
+    #
+    # 全局帧 = 已过小节的帧数之和 + 当前 bar 内的 position。
+    # 每小节帧数固定为 bar_cap（同一拍号下），所以直接乘即可。
+    # (onset_frame, dur, interval, tok_index)
+    # tok_index 必须记录：同一全局帧里可能有多个 token（BOS / <Bar> /
+    # <Position 0> / <Note_ON 0> 全映射到帧 0）。只靠帧号无法区分先后，
+    # BOS 会"看到"自己之后才出现的音符 —— 这是必须用序位堵住的泄露口。
+    notes: list[tuple[int, int, int, int]] = []
+    tok_frame: list[int] = []
+    tok_bar: list[int] = []
+    tok_sec: list[int] = []
+
+    cur_tonic_pc = tonic_name_to_pc('C')
+    bar = -1
+    pos_in_bar = 0
+    pending: tuple[int, int, int] | None = None   # (onset, interval, tonic_pc)
+
+    def _sec_of(b: int) -> int:
+        idx = 0
+        for i, sb in enumerate(sec_starts):
+            if b >= sb:
+                idx = i
+        return idx
+
+    def _frame(bar_i: int, pos_i: int) -> int:
+        return max(0, bar_i) * bar_cap + pos_i
+
+    for tok_i, tid in enumerate(tokens):
+        if tid in tonic_map:
+            cur_tonic_pc = tonic_name_to_pc(tonic_map[tid])
+            pending = None
+        elif tid == bar_tid:
+            bar += 1
+            pos_in_bar = 0
+            pending = None
+        elif tid in pos_map:
+            pos_in_bar = pos_map[tid]
+        elif note_min <= tid <= note_max:
+            pending = (_frame(bar, pos_in_bar), tid - note_zero, tok_i)
+        elif tid in dur_ids and pending is not None:
+            onset, iv, note_tok_i = pending
+            notes.append((onset, dur_ids[tid], iv, note_tok_i))
+            pending = None
+
+        b = max(0, bar)
+        tok_frame.append(_frame(bar, pos_in_bar))
+        tok_bar.append(b)
+        tok_sec.append(_sec_of(b))
+
+    # 流结束时若还挂着未收尾的音符（有 <Note_ON> 但还没 <Duration>），
+    # 也要按「至少响 1 帧」计入。否则同一前缀在不同长度的序列里会算出不同
+    # 的 SSF —— 那本身就是一种对未来的依赖。
+    if pending is not None:
+        onset, iv, note_tok_i = pending
+        notes.append((onset, 1, iv, note_tok_i))
+
+    # ── 第二遍：逐 token 算三粒度累积 ──
+    def _hist(win_start: int, t: int, tok_limit: int) -> list[float]:
+        """[win_start, t] 内「在响」音符的时值加权概率分布（主音锚定）。
+
+        tok_limit 是当前 token 的序位：起音 token 序位 **严格大于** tok_limit
+        的音符排除（同一帧内区分先后的唯一可靠判据）。用严格大于是因为
+        「含 t」语义要求音符在自己的起音 token 处就可见。
+        """
+        counts = [0.0] * 12
+        for onset, dur, iv, note_tok_i in notes:
+            if note_tok_i > tok_limit:
+                continue                       # 本 token 之后才起音 —— 绝不看
+            if onset > t:
+                continue                       # 未来起音 —— 绝不看
+            end = onset + max(1, dur)
+            lo = max(onset, win_start)
+            hi = min(end, t + 1)
+            if hi > lo:
+                counts[(iv % 12)] += (hi - lo)
+        total = sum(counts)
+        if total <= 0:
+            return [1.0 / 12.0] * 12           # 空窗口 → 均匀先验
+        return [c / total for c in counts]
+
+    out: list[list[float]] = []
+    for i in range(len(tokens)):
+        t = tok_frame[i]
+        b = tok_bar[i]
+        sec = tok_sec[i]
+        sec_first_frame = sec_starts[sec] * bar_cap
+        bar_first_frame = b * bar_cap
+        beat_first_frame = t - (t % beat_frames)
+
+        tonic_field = _hist(sec_first_frame, t, i)
+        local_field = _hist(bar_first_frame, t, i)
+        beat_field = _hist(beat_first_frame, t, i)
+        out.append(tonic_field + local_field + beat_field)
+
+    return out
+
+
 def compute_ssf_from_tokens(ids: list[int], sec_data: dict | None,
                              TONIC_IDS: dict, POSITION_IDS: dict) -> dict:
     """从 token ID 列表计算 SSF 三粒度场。纯计算，不涉及 I/O。"""

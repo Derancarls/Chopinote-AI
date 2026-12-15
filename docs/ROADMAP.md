@@ -1165,6 +1165,27 @@ SSF 训练目标塌缩为 5 个 func 模板（12 维连续表示名存实亡）�
 
 验证：340 passed / 45 skipped（较修复前 +18）。
 
+### v0.4.2-fix8 — 预留和声色彩空间接口（只预留，未实现）
+
+用户规划的三层和声表示中，第二层「和声色彩空间」（参考 colorharmony.cn /
+B站「色彩和声工作室」：把和弦映射到三维色彩空间，用张力与温度描述）目前
+只需预留结构，不在本轮实现。
+
+预留内容：
+- `ModelConfig`: `use_harmony_color=False` / `harmony_color_dim=0` /
+  `harmony_color_loss_weight=0.1`
+- `model.py`: `dim>0` 时才创建 `harmony_color_proj = Linear(dim, d_model)`；
+  `forward` 新增 `harmony_color` 参数并注入
+- 契约测试 2 项：默认配置下模块不存在且参数量增量为 0；启用后增量恰为
+  `dim × d_model`，传/不传输入都不崩
+
+**关键不变量**：默认 `dim=0` → 零参数、零行为变化、旧 checkpoint 完全兼容。
+
+未确认项：该理论的三维轴定义（张力/温度/方向的确切公式）。站点数据里有
+`consonance`/`direction(rad)`/`temperature`/`staticTension`/`lowerPole`/
+`upperPole` 等字段，暗示可能是柱坐标，但**未经证实**，实现前需确认。
+详见 ARCHITECTURE.md 附录 D。
+
 ## 第五阶段：训练 (v0.3.5+)
 
 ### v0.3.5-train — 课程训练
