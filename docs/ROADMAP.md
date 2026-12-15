@@ -10,6 +10,27 @@
 
 ---
 
+---
+
+## 目录
+
+- [版本历史](#版本历史)
+  - [初始阶段](#初始阶段未标记版本)
+  - [v0.1.x 系列](#v010-系列--基础能力建设)
+  - [v0.2.x 系列](#v020-系列--渲染器与-dpo)
+  - [v0.3.x 系列](#v031-系列--声部拆分--dursat--cadence-感知)
+  - [v0.3.4 系列](#v034-系列--数据预处理--渲染器--优化)
+  - [v0.4.x 系列](#v04x-系列--推理链路与-abc-闭环修复)
+  - [v0.5 系列](#v05-系列--因果滑动-ssf-与和声色彩)
+- [待实施](#待实施)
+- [附录](#附录)
+
+---
+
+## 版本历史
+
+---
+
 ## 初始阶段（未标记版本）
 
 ### 初始提交
@@ -26,6 +47,8 @@
 
 ---
 
+---
+
 ## v0.1.0 系列 — 基础能力建设
 
 ### v0.1.0-Beta5 — 乐谱标记系统
@@ -35,6 +58,8 @@
 
 ### 修复批次
 - 因果掩码修复、train.py 三项 bug、Loss NaN、KV cache 正确性等
+
+---
 
 ---
 
@@ -60,6 +85,8 @@
 - PDMX 离线移调增强、TensorBoard 监控
 - Octave/Arpeggio 标记，词表 831→837
 - 乐器级复音上限、subtrack 级音域
+
+---
 
 ---
 
@@ -96,6 +123,8 @@
 
 ---
 
+---
+
 ## v0.1.3 系列 — ABC Engine 前身
 
 ### v0.1.3 — Bug 修复
@@ -114,12 +143,16 @@
 
 ---
 
+---
+
 ## v0.2.0 系列 — 渲染器与 DPO
 
 ### v0.2.1 — 渲染器 + 反馈训练
 - **完整 REMI→MusicXML 渲染器**：13 维同度测试（v0.2.1）
 - **DPO 偏好微调** + 退回重写机制
 - 上下文传播机制
+
+---
 
 ---
 
@@ -133,6 +166,8 @@
 
 ### v0.2.2-dev2 — tokenizer 扩展 + 渲染器重构
 - tokenizer 微调、渲染器 bug 修复
+
+---
 
 ---
 
@@ -271,6 +306,8 @@
 - P2：手动 attention 性能损失（15-22x）— 需 PyTorch 原生 custom bias SDPA 支持
 - P3：标注质量未经评估
 - P4：训练效果验证中（当前训练从零开始）
+
+---
 
 ---
 
@@ -431,6 +468,8 @@ chopin best.pt input.musicxml --random-seed            # 随机种子
 
 ---
 
+---
+
 ## v0.2.5 系列 — 模型优化 + ABC Engine v2 设计
 
 ### v0.2.5-dev1 — Effective Batch 64 + DPO 自动微调 + 评估优化（2026-05-28）
@@ -461,6 +500,8 @@ chopin best.pt input.musicxml --random-seed            # 随机种子
 **训练**：从 step_47000.pt 恢复，bs=8, grad_accum=2, effective_bs=16
 
 ### v0.2.5 — 合并到 main，正式版（2026-05-30）
+
+---
 
 ---
 
@@ -572,14 +613,9 @@ chopin best.pt input.musicxml --random-seed            # 随机种子
 
 ---
 
-## 规划中
-
-> 以下按依赖顺序排列。**所有设计在训练启动前一次实现到位**，不设中间版本训练。
-> 当前阶段：设计完成 → 代码实现 → 数据重处理 → 从头训练。
-
 ---
 
-### 第一阶段：数据管线 + 模型信号（v0.3.1）
+## v0.3.1 系列 — 声部拆分 + DurSat + Cadence 感知
 
 > 依赖链：Voice Splitting → Data Filtering → Classification → 训练集拆分。
 > 同时补齐模型侧两个新信号注入层（DurSat + Cadence），与数据管线并行。
@@ -655,7 +691,9 @@ chopin best.pt input.musicxml --random-seed            # 随机种子
 
 ---
 
-### 第二阶段：生成引擎（v0.3.2）
+---
+
+## v0.3.2 系列 — 框架-内容分离 + VoicePlan + 乐句层
 
 > 依赖链：Framework-Content Separation → VoicePlan → Cadence Zone → Phrase Layer。
 > 全部在 generate.py / ABC Engine 中实现，不涉及训练。
@@ -723,7 +761,9 @@ chopin best.pt input.musicxml --random-seed            # 随机种子
 
 ---
 
-### 第三阶段：作曲家核心能力（v0.3.3） ✅ 代码全部完成
+---
+
+## v0.3.3 系列 — LMDB 标注管线 + opt1~5 作曲能力
 
 > 从「生成音符」到「作曲」的结构性升级。opt1~opt5 五个方向 + 标注管线全部代码完成，零训练。
 
@@ -807,42 +847,7 @@ chopin best.pt input.musicxml --random-seed            # 随机种子
 
 ---
 
-### 第四阶段：训练（v0.3.4）
-
-> 前面所有阶段的产出汇总后启动训练。不设中间训练版本。
-
-#### v0.3.4-train — 课程训练
-
-> 设计文档: `docs/curriculum_training_v0.3.x.md` (第二~五章)
-
-| # | 内容 | 状态 |
-|---|------|------|
-| 1 | **CurriculumSampler**: 按 phase 从指定 Level 池均匀采样, 数据池叠加不退出 | ❌ |
-| 2 | **CurriculumConfig**: phase1/2/3_steps, min_phase_steps, gate_eval_interval | ❌ |
-| 3 | **Gate 机制**: check_phase_advance() — Phase 1: empty_bar<1%/overflow=0; Phase 2: cadence>0.7/voice_crossing<2% | ❌ |
-| 4 | **三阶段训练**: 语法期 40K(L1+L2 纯钢琴) → 结构期 50K(L1-L4) → 精炼期 30K(L1-L5) | ❌ |
-| 5 | **DPO 闭环**: 每 5000 步 eval generation + C 评分 + DPO 自动触发 | ❌ |
-| 6 | **灾难性遗忘防护**: 简单数据永不退出, Phase 升级时数据池叠加 | ❌ |
-
 ---
-
-### 版本依赖拓扑
-
-```
-v0.3.0 (✅ tag)     v0.3.1 (✅ tag)       v0.3.2 (✅ 已实现)    v0.3.3 (✅ 代码完成)    v0.3.4 (训练)
-─────────────────   ─────────────────    ─────────────────    ───────────────────    ────────
-SSF + Voice + Fig   Voice Splitting ──→ Framework-C.S. ──→ 标注管线 LMDB ✅ ──→ 课程训练
-                        │                    │               opt1 主题发展 ✅
-                        ├→ 数据过滤 F1-F5     VoicePlan ⏳    opt2 功能和声 ✅
-                        ├→ 五级分类            │               opt3 张力曲线 ✅
-                        ├→ DurSat             Cadence Zone ⏳  opt4 对位 ✅
-                        └→ Cadence             │               opt5 情感 ✅
-                        ┌─────────────────────┘
-                        │
-                   v0.3.2-fix1~7 ✅
-                   v0.3.3-annotate1 ✅
-                   标注+作曲能力全完成
-```
 
 ## v0.3.4 系列 — 数据预处理 + 渲染器 + 优化
 
@@ -906,6 +911,8 @@ SSF + Voice + Fig   Voice Splitting ──→ Framework-C.S. ──→ 标注管
 - 钢琴音符保留率: 100% ✅
 - 零空文件/损坏文件 ✅
 
+---
+
 ## v0.4.X 系列 — 推理链路与 ABC 闭环修复
 
 ### v0.4.0-fix1 — 核心推理修复
@@ -962,77 +969,11 @@ position 全部被 `remaining <= 0` 跳过。
 
 ---
 
-## 待评估：Voice 槽由模型自主生成（方向 A，未排期）
-
-> 状态：**已勘查，未实施**。层次 1（上一条）已修掉时值抢占这一正确性缺陷；
-> 本方向解决的是剩余的**序列形态与训练分布不一致**问题。
-
-### 问题
-
-`A1.build_framework()` 的 `for v in voice_plan` 给每个 position 的每个声部
-无条件插入 `<Voice v>`，而 converter 只在声部实际发声处插入。实测
-（48 小节 sonata，4 声部）：
-
-| | Voice token/小节 | 说明 |
-|---|---|---|
-| 生成侧框架 | **59** | 16 position × 4 声部，占框架总量 71% |
-| 训练侧 seed | **7.8** | 只在发声处出现 |
-
-生成侧是训练侧的 **7.6 倍**。空槽留下连续的
-`<Voice 0><Voice 1><Voice 2><Voice 3>`，而训练数据里 `<Voice v>` 后面总是紧跟
-音符——这个形态在训练分布中不存在。
-
-若 Voice 密度降到训练侧水平，48 小节框架从 3951 降到约 1507 tokens。
-
-### 为什么 A1 拍级规划治不了根
-
-训练侧的 `<Voice v>` 是**结果**：converter 先有音符，按音高分配声部，再插标记。
-生成侧是**计划**：框架必须在模型采样**之前**预插入。A1 无法预知采样结果——
-计划 pos 4 让 V0 发声、模型偏要空着，那个标记仍是空槽。所以"给 A1 补拍级声部
-激活计划"只能减少空槽，不能消除。
-
-### 方向 A：把 Voice 交回模型
-
-框架只预插 `<Position>`，把 Voice 加入内容槽合法 token 集合，由模型决定何时
-切换声部——它是唯一知道"这里要不要放音符"的一方。
-
-已核实的前提：
-
-| 事实 | 位置 | 含义 |
-|------|------|------|
-| Voice **不在** `TokenLossMask` | `config.py` | 模型训练时学过预测 Voice |
-| Voice 在 `framework_token_ids`，权重 `frame_weight=0.1` | `train.py:1030` | 学过但降权，可能需要调权重 |
-| 内容槽 4 种状态的合法集合**均不含** Voice | `generate.py` `_content_ids_for_state` | 当前范式禁止模型输出 Voice |
-
-所以模型**有这个能力**，只是生成时被框架接管了。
-
-### 改动面（实施前需逐项确认）
-
-1. `_content_ids_for_state`：`start` 状态加入 Voice ids
-2. `build_framework`：不再预插 Voice，只保留 Position 与其余框架 token
-3. 生成循环：Voice 从"框架 token 直接 append"改为"模型采样结果"
-4. B1 声部约束：`ban_inactive_voices` / `voice_plan` 过滤改为约束模型输出的 Voice
-5. `bar_cum_dur` / `current_voice`：跟随模型输出的 Voice 而非框架给定的
-6. `frame_weight`：Voice 不再是框架 token，需重新评估其 loss 权重
-7. KV cache 一致性：Voice 位置不再可预测，需重新验证侧信道构造
-
-### 风险
-
-- 模型可能生成不平衡的声部分布（例如全挤在 V0），需 B1 兜底
-- Voice 的 loss 权重从 0.1 提到 1.0 会改变训练动态，需消融验证
-  （`experiments/suites/loss.yaml` 的 `frame_weight_1.0` 可复用）
-- 属于生成范式变更，工作量比层次 1 大一个量级
-
-### 替代方案（均已评估，不推荐）
-
-| 方案 | 结论 |
-|------|------|
-| A1 拍级计划 + 容忍偏差 | 治不了根，猜错的槽仍是空标记 |
-| 保持现状 | 层次 1 已修正确性；空标记只是冗余 token，不再破坏节奏 |
-
 ---
 
-## v0.4.2-fix2 — 拍号容量解耦：固定十六分 position（已实施）
+## v0.4.2 系列 — 拍号容量解耦与全局一致性修复
+
+### v0.4.2-fix2 — 拍号容量解耦：固定十六分 position（已实施）
 
 ### 问题（历史记录）
 
@@ -1087,6 +1028,10 @@ bar_capacity = num * 4 / den / 0.25  # 按拍号算：4/4→16, 6/4→24, 4/2→
 - Position/Duration 语义变化，**LMDB 语料需全部重新标注**
 - DurSat embedding 17→33 桶
 
+---
+
+## v0.5 系列 — 因果滑动 SSF 与和声色彩
+
 ### v0.4.2-fix3 — 架构说明书提取中发现的两处回归修复（已实施）
 
 撰写 [`ARCHITECTURE.md`](ARCHITECTURE.md)（论文式系统架构说明书，5 个并行只读提取
@@ -1105,6 +1050,44 @@ clamp 源码断言 + torch 执行级断言（无 torch 环境跳过）。变异�
 提取还发现约 15 处**未修复**的缺陷/死代码（sections_v2 陈旧 token ID、
 VoicePitchTracker 不喂框架 token、adjustments 恒空、diversity 恒 0.3 等），
 完整清单见 ARCHITECTURE.md §8.2，待排期。
+
+### v0.4.2-fix4 — 同步规范文件与测试配置的过时词表（已实施）
+
+v0.4.2 已把 position 固定为十六分音符、grid 16→32、vocab 574→606，但规范
+文件与测试仍停留在旧值。
+
+规范文件：
+- `AGENTS.md` / `CLAUDE.md`：vocab 574→606、grid_size 16→32；补充关键约束
+  「grid_size 只界定 Position/Duration 词表上界，小节容量由 bar_capacity
+  (拍号) 决定」，避免再被误读为"一小节 32 格"。
+- `dataset.py` 描述由 `.sec.json` 改为 LMDB(v5) + sidecar 兼容路径。
+- `renderer` 提速倍数按代码注释改为 ~100x（原 54000x 无代码依据）。
+- ABC 引擎接线状态更新为 v0.4.1 已接入、开关默认 off、CLI 尚未传 gen_params。
+
+测试配置（关键）：
+- `tests/conftest.py` 的 tokenizer fixture 由 grid_size=16 改为 32。原 fixture
+  让测试在验证一套生产已不使用的配置 —— vocab 断言 574 因此"通过"，实际
+  掩盖了与生产配置的偏离。
+- 连带修正 7 处写死的 574→606，以及 `scripts/smoke_test_8192.py` 的期望
+  logits 形状。
+
+验证：把 fixture 改为 32 后，受影响测试由 2 处断言失败变为全部通过。
+
+### v0.4.2-fix5 — 修正 CI 失败的 converter 默认 grid_size 断言（已实施）
+
+CI 的 full job 在 `fedee43` 之后持续失败（约 46s）。根因是该提交把四个
+converter 的默认 grid_size 由 16 改为 32，但测试里的默认值断言未同步：
+
+- `MusicXMLToREMI` / `PDMXToREMI` / `MIDIToREMI` / `FastMIDIToREMI` 现在默认
+  grid_size=32，而 `test_smoke.py` 的 4 处 `conv.grid_size == 16` 与
+  `test_midi_and_loss_mask.py` 的 `PDMXToREMI().grid_size == 16` 仍在断言旧值。
+
+说明：`3a4729e` 时默认值确为 16，断言 16 故通过；改默认值的那次提交未连带
+更新测试，失败自此引入，与后续文档提交无关。
+
+保留未改的 16：`MIDIToREMI(grid_size=16)` 是显式传参，断言 16 正确。
+
+验证：本地装 CPU torch 复现 CI full job，302 passed / 45 skipped。
 
 ### v0.4.2-fix6 — 全局一致性审查修复（已实施）
 
@@ -1186,6 +1169,74 @@ B站「色彩和声工作室」：把和弦映射到三维色彩空间，用张�
 `upperPole` 等字段，暗示可能是柱坐标，但**未经证实**，实现前需确认。
 详见 ARCHITECTURE.md 附录 D。
 
+### v0.5-a1 — 因果滑动 SSF 核心算法（已实施）
+
+旧实现先统计整段/整小节的音符直方图，再 `fields[start:end] = value` 平铺给
+段内每个 token。于是位置 t 的输入包含 t 之后才出现的音符 —— 对自回归 LM
+等于把答案贴在题目旁边：训练 loss 虚低、学不到和声规律，推理时没有"未来
+音符"可统计则分布完全失配。这是训练期信息泄露，不是性能问题。
+
+新增 `scripts/generate_ssf.py::compute_ssf_causal()`，按确认的规格实现：
+
+```
+SSF[t] ∈ R^36 = concat(Tonic[t], Local[t], Beat[t])
+窗口 [边界, t] 闭区间（含 t）
+统计「在响」音符（onset ≤ t 且 onset+dur > 边界）
+权重 = 音符在窗口内的实际响时长（延音跨小节切开，各段各算）
+归一化 = 概率分布，空窗口 → 均匀 1/12
+
+Tonic[t] 段首→t，段末归零
+Local[t] 小节首→t，小节末归零（绝对值，非 delta）
+Beat[t]  拍首→t，拍末归零
+         每拍帧数 = round((4/den)/0.25)：4/4→4, 6/8→2, 4/2→8
+```
+
+实现中修掉两个真实的因果漏洞：
+
+1. **同帧 token 无法区分先后**。BOS / `<Bar>` / `<Position 0>` /
+   `<Note_ON 0>` 全映射到全局帧 0，导致 BOS 能"看到"自己之后出现的音符。
+   解法：引入 token 序位作次序判据（`note_tok_i > tok_limit` 才排除）。
+2. **未完成音符的依赖**。音符要等 `<Duration>` 才能确定时值，序列在此处
+   截断会使该音符消失，同一前缀在不同长度序列里算出不同 SSF —— 本身就是
+   对未来的依赖。解法：对未完成音符按「至少响 1 帧」兜底。
+
+测试 `tests/test_ssf_causal.py`：因果性（截断后半段前缀逐位不变）、随光标
+推进而变化、36 维形状、三段各自为合法概率分布、空窗口均匀分布、三粒度归零
+边界、6/8 每拍 2 帧、延音跨小节两边都算在响。
+
+变异检验：移除 token 序位判据 → 因果性测试立即失败。
+
+### v0.5-a2 — SSF 接线到 dataset 与模型（已实施）
+
+把 v0.5-a1 的因果算法真正接到训练路径上：
+
+1. `dataset.py`：新增 `_build_ssf_causal()`，从 token 序列现场累积计算，
+   取代旧的 `_build_ssf_from_func_ids(func_bar_full)` 查模板展开。为什么现场
+   算而不读标注：保证训练/推理走同一份代码路径，避免两侧实现漂移，也省掉
+   一次 350GB 数据往返。代价由文件级缓存抵消（key 用内容哈希而非 `id()`，
+   避免对象释放后 id 复用导致串味）。
+2. `config.py`：`ssf_dim` 12 → 36。旧值只承载一路，且值是 5 个 func 模板；
+   36 = Tonic / Local / Beat 各 12 半音。
+3. 模型侧 `ssf_proj` / `ssf_reconstruction_head` 随 `ssf_dim` 自动变为 36 维。
+
+新增 4 项接线测试：dataset 返回 (T,36) 且与直接调用一致、缓存命中、
+`ssf_dim==36` 且 `ssf_proj.in_features==36`、`forward` 吃下 36 维 SSF。
+
+### v0.5-a3 — 推理侧改用同一套因果 SSF（已实施）
+
+推理侧原本按小节平铺：`ssf_fields = [ssf_by_bar[bar_ids[i]] ...]`，与本轮
+修掉的训练侧泄露同源——整小节一个值，而不是随光标滑动。
+
+改为对当前完整前缀调用与训练完全相同的 `compute_ssf_causal`，取最后 n 个。
+推理侧天然因果：`all_tokens` 就是 x[0..t]，现场累积必然只看过去。
+
+保留双重兜底保证生成不中断：`ssf_dim != 36`（旧 checkpoint）或算法异常
+→ 退回原 per-bar 路径。
+
+新增 parity 测试：模拟推理路径（前缀取尾段）与训练路径（整序列）对比，
+在 n=1/3/8 三种截断下都必须逐位一致。这是硬性要求——两侧不一致的话，
+模型训练时学到的条件分布与生成时看到的不同，等于白训。
+
 ### v0.5-a4 — SSF 变化率 Δ 的特征验证（无模型分析，未接入）
 
 GPT 建议引入「和声运动轨迹」，落到本项目即 SSF 逐帧差分。在接入模型前，
@@ -1263,7 +1314,101 @@ Tonic 的 Δ 可省略 → 建议形态 36 + 24 = 60 维。
 **待验证**：12 个参数的映射公式是设计值，未经实验校准。接线后需逐参数
 A/B 测试，负收益的调小或关闭。这需要训练好的模型。
 
-## 第五阶段：训练 (v0.3.5+)
+---
+
+### 第四阶段：训练规划（v0.3.4）
+
+> 前面所有阶段的产出汇总后启动训练。不设中间训练版本。
+
+#### v0.3.4-train — 课程训练
+
+> 设计文档: `docs/curriculum_training_v0.3.x.md` (第二~五章)
+
+| # | 内容 | 状态 |
+|---|------|------|
+| 1 | **CurriculumSampler**: 按 phase 从指定 Level 池均匀采样, 数据池叠加不退出 | ❌ |
+| 2 | **CurriculumConfig**: phase1/2/3_steps, min_phase_steps, gate_eval_interval | ❌ |
+| 3 | **Gate 机制**: check_phase_advance() — Phase 1: empty_bar<1%/overflow=0; Phase 2: cadence>0.7/voice_crossing<2% | ❌ |
+| 4 | **三阶段训练**: 语法期 40K(L1+L2 纯钢琴) → 结构期 50K(L1-L4) → 精炼期 30K(L1-L5) | ❌ |
+| 5 | **DPO 闭环**: 每 5000 步 eval generation + C 评分 + DPO 自动触发 | ❌ |
+| 6 | **灾难性遗忘防护**: 简单数据永不退出, Phase 升级时数据池叠加 | ❌ |
+
+---
+
+
+## 待实施
+
+### Voice 槽由模型自主生成（方向 A，未排期）
+
+> 状态：**已勘查，未实施**。层次 1（上一条）已修掉时值抢占这一正确性缺陷；
+> 本方向解决的是剩余的**序列形态与训练分布不一致**问题。
+
+### 问题
+
+`A1.build_framework()` 的 `for v in voice_plan` 给每个 position 的每个声部
+无条件插入 `<Voice v>`，而 converter 只在声部实际发声处插入。实测
+（48 小节 sonata，4 声部）：
+
+| | Voice token/小节 | 说明 |
+|---|---|---|
+| 生成侧框架 | **59** | 16 position × 4 声部，占框架总量 71% |
+| 训练侧 seed | **7.8** | 只在发声处出现 |
+
+生成侧是训练侧的 **7.6 倍**。空槽留下连续的
+`<Voice 0><Voice 1><Voice 2><Voice 3>`，而训练数据里 `<Voice v>` 后面总是紧跟
+音符——这个形态在训练分布中不存在。
+
+若 Voice 密度降到训练侧水平，48 小节框架从 3951 降到约 1507 tokens。
+
+### 为什么 A1 拍级规划治不了根
+
+训练侧的 `<Voice v>` 是**结果**：converter 先有音符，按音高分配声部，再插标记。
+生成侧是**计划**：框架必须在模型采样**之前**预插入。A1 无法预知采样结果——
+计划 pos 4 让 V0 发声、模型偏要空着，那个标记仍是空槽。所以"给 A1 补拍级声部
+激活计划"只能减少空槽，不能消除。
+
+### 方向 A：把 Voice 交回模型
+
+框架只预插 `<Position>`，把 Voice 加入内容槽合法 token 集合，由模型决定何时
+切换声部——它是唯一知道"这里要不要放音符"的一方。
+
+已核实的前提：
+
+| 事实 | 位置 | 含义 |
+|------|------|------|
+| Voice **不在** `TokenLossMask` | `config.py` | 模型训练时学过预测 Voice |
+| Voice 在 `framework_token_ids`，权重 `frame_weight=0.1` | `train.py:1030` | 学过但降权，可能需要调权重 |
+| 内容槽 4 种状态的合法集合**均不含** Voice | `generate.py` `_content_ids_for_state` | 当前范式禁止模型输出 Voice |
+
+所以模型**有这个能力**，只是生成时被框架接管了。
+
+### 改动面（实施前需逐项确认）
+
+1. `_content_ids_for_state`：`start` 状态加入 Voice ids
+2. `build_framework`：不再预插 Voice，只保留 Position 与其余框架 token
+3. 生成循环：Voice 从"框架 token 直接 append"改为"模型采样结果"
+4. B1 声部约束：`ban_inactive_voices` / `voice_plan` 过滤改为约束模型输出的 Voice
+5. `bar_cum_dur` / `current_voice`：跟随模型输出的 Voice 而非框架给定的
+6. `frame_weight`：Voice 不再是框架 token，需重新评估其 loss 权重
+7. KV cache 一致性：Voice 位置不再可预测，需重新验证侧信道构造
+
+### 风险
+
+- 模型可能生成不平衡的声部分布（例如全挤在 V0），需 B1 兜底
+- Voice 的 loss 权重从 0.1 提到 1.0 会改变训练动态，需消融验证
+  （`experiments/suites/loss.yaml` 的 `frame_weight_1.0` 可复用）
+- 属于生成范式变更，工作量比层次 1 大一个量级
+
+### 替代方案（均已评估，不推荐）
+
+| 方案 | 结论 |
+|------|------|
+| A1 拍级计划 + 容忍偏差 | 治不了根，猜错的槽仍是空标记 |
+| 保持现状 | 层次 1 已修正确性；空标记只是冗余 token，不再破坏节奏 |
+
+---
+
+### 正式训练（v0.3.5+）
 
 ### v0.3.5-train — 课程训练
 
@@ -1303,7 +1448,7 @@ A/B 测试，负收益的调小或关闭。这需要训练好的模型。
 
 ---
 
-## 考虑中的优化方向 (2026-07-20)
+### 考虑中的优化方向
 
 > 详见 `docs/optimization_mathematics_v0.3.x.md`
 >
@@ -1345,3 +1490,25 @@ A/B 测试，负收益的调小或关闭。这需要训练好的模型。
 | **B2 蓝图驱动升级** | P2 | A 给完整 blueprint |
 | **Voice-Stream Transformer** | P3 | 声部分流架构 |
 | **MuseScore 插件** | P4 | 轻量版
+
+---
+
+## 附录
+
+### 版本依赖拓扑
+
+```
+v0.3.0 (✅ tag)     v0.3.1 (✅ tag)       v0.3.2 (✅ 已实现)    v0.3.3 (✅ 代码完成)    v0.3.4 (训练)
+─────────────────   ─────────────────    ─────────────────    ───────────────────    ────────
+SSF + Voice + Fig   Voice Splitting ──→ Framework-C.S. ──→ 标注管线 LMDB ✅ ──→ 课程训练
+                        │                    │               opt1 主题发展 ✅
+                        ├→ 数据过滤 F1-F5     VoicePlan ⏳    opt2 功能和声 ✅
+                        ├→ 五级分类            │               opt3 张力曲线 ✅
+                        ├→ DurSat             Cadence Zone ⏳  opt4 对位 ✅
+                        └→ Cadence             │               opt5 情感 ✅
+                        ┌─────────────────────┘
+                        │
+                   v0.3.2-fix1~7 ✅
+                   v0.3.3-annotate1 ✅
+                   标注+作曲能力全完成
+```
