@@ -351,3 +351,51 @@ def test_inference_and_training_ssf_agree(ssf_mod, tk):
         inference_side = torch.tensor(rows[-n:], dtype=torch.float32)
         assert torch.allclose(inference_side, training_side[-n:]), (
             f'取尾 {n} 个时训练/推理 SSF 不一致 —— parity 被破坏')
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  Δ 特征验证脚本的可运行性（防止分析工具随 SSF 改动失效）
+# ═══════════════════════════════════════════════════════════════════
+
+def test_delta_analysis_script_runs(ssf_mod, tk):
+    """scripts/analyze_ssf_delta.py 必须能跑通并给出五项分析。
+
+    这个脚本是「无模型条件下判断 Δ 是否值得接入」的唯一依据，SSF 实现
+    改动后如果它挂了，就没人能重新验证那个结论了。
+    """
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / 'scripts' / 'analyze_ssf_delta.py')],
+        capture_output=True, text=True, timeout=300,
+        env={**__import__('os').environ,
+             'PYTHONPATH': f"{ROOT}:{__import__('os').environ.get('PYTHONPATH', '')}"},
+        cwd=str(ROOT))
+    assert proc.returncode == 0, f'分析脚本失败:\n{proc.stderr[-2000:]}'
+    out = proc.stdout
+    for section in ('① 冗余性', '② 稀疏性', '③ 区分度',
+                    '④ 结构敏感性', '⑤ Δ 定义的 lag 扫描'):
+        assert section in out, f'缺少分析环节: {section}'
+    # t-4 是文档里推荐的定义，脚本必须能跑出这个结论
+    assert 't-4' in out and '推荐' in out
+
+
+def test_delta_at_lag4_is_denser_than_lag1(ssf_mod, tk):
+    """lag=4 的 Δ 必须比 lag=1 有更少的全零帧（这是选 t-4 的核心依据）。"""
+    def zero_ratio(ssf, lag):
+        rows = []
+        for i in range(len(ssf)):
+            j = i - lag
+            if j < 0:
+                rows.append([0.0] * len(ssf[i]))
+            else:
+                rows.append([a - b for a, b in zip(ssf[i], ssf[j])])
+        zero = sum(1 for r in rows if all(abs(v) < 1e-9 for v in r))
+        return zero / len(rows)
+
+    toks = _seq(tk, [[(0, 0, 4), (4, 4, 4), (8, 7, 4), (12, 5, 4)],
+                     [(0, 2, 4), (4, 9, 4), (8, 11, 4), (12, 0, 4)]])
+    ssf = ssf_mod.compute_ssf_causal(toks, time_signature='4/4',
+                                     grid_size=tk.grid_size)
+    r1, r4 = zero_ratio(ssf, 1), zero_ratio(ssf, 4)
+    assert r4 < r1, f'lag=4 的全零比例({r4:.2%})应低于 lag=1({r1:.2%})'
