@@ -53,6 +53,27 @@ class ModelConfig:
     ssf_local_weight: float = 0.5
     use_circular_ssf_loss: bool = False    # SSF dimensions are tonic-anchored; do not rotate targets by default
 
+    # --- 和声色彩空间（Harmony Color Space）预留接口 ---
+    #
+    # 设计意图（colorharmony.cn 理论）：把每个和弦抽象为三维色彩空间里的
+    # 坐标点，用「张力」与「温度」描述静态色彩，用坐标点的移动描述动态进行。
+    # 这是叠在 SSF 之上的更高一层和声表示——SSF 是最基础的滑动半音阶场，
+    # 负责控制和声进行；和声色彩空间负责表达和弦自身的色彩位置。
+    #
+    # 当前状态：**仅预留结构，未实现任何数据生产端**。
+    #   - harmony_color_dim = 0（默认）→ 不创建任何模块，参数量为 0，
+    #     不影响训练/推理，旧 checkpoint 完全兼容。
+    #   - 未来启用时：把 dim 设为 3（或该理论确认的维数），在 dataset 侧
+    #     补一路 per-token 浮点向量，forward 传入 harmony_color 即可，
+    #     模型结构无需再改。
+    #
+    # 已知的三轴字段（来自该站数据结构，尚未确认最终公式）：
+    #   consonance 协和度 / direction 和弦方向(rad) / temperature 静态温度
+    #   staticTension 静态张力 / lowerPole 下极点音 / upperPole 上极点音
+    use_harmony_color: bool = False        # 总开关；dim>0 时才真正生效
+    harmony_color_dim: int = 0             # 0=未启用；预计 3（张力/温度/方向）
+    harmony_color_loss_weight: float = 0.1 # 未来若加辅助 loss 的权重
+
     # --- 声部感知（voice-aware） ---
     use_voice_count: bool = True
     n_voices: int = 16

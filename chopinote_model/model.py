@@ -374,6 +374,13 @@ class MusicTransformer(nn.Module):
             self.ssf_proj = nn.Linear(config.ssf_dim, config.d_model, bias=False)
             self.ssf_reconstruction_head = nn.Linear(config.d_model, config.ssf_dim)
 
+        # ── 和声色彩空间（预留，v0.4.2）─────────────────────────
+        # 只在 dim>0 时创建，默认 0 → 无参数、不影响旧 checkpoint。
+        # 数据生产端尚未实现；未来由 dataset 提供 per-token 浮点向量。
+        if config.use_harmony_color and config.harmony_color_dim > 0:
+            self.harmony_color_proj = nn.Linear(
+                config.harmony_color_dim, config.d_model, bias=False)
+
         # ── 声部感知 (voice identity + bias) ──────────────────
         if config.use_voice_identity:
             self.voice_embedding = nn.Embedding(config.n_voice_ids, config.d_model)
@@ -907,6 +914,7 @@ class MusicTransformer(nn.Module):
                 section_ids: Optional[torch.Tensor] = None,
                 section_types: Optional[torch.Tensor] = None,
                 ssf_fields: Optional[torch.Tensor] = None,
+                harmony_color: Optional[torch.Tensor] = None,
                 voice_count_ids: Optional[torch.Tensor] = None,
                 measure_in_section_ids: Optional[torch.Tensor] = None,
                 dur_sat_ids: Optional[torch.Tensor] = None,
@@ -1000,6 +1008,16 @@ class MusicTransformer(nn.Module):
                 ssf_fields = ssf_fields.unsqueeze(0)
             ssf_emb = self.ssf_proj(ssf_fields[:, -T:].to(x.dtype))
             x = x + ssf_emb
+
+        # ── Harmony color space conditioning (reserved) ─────────
+        if (self.config.use_harmony_color
+                and self.config.harmony_color_dim > 0
+                and harmony_color is not None
+                and hasattr(self, 'harmony_color_proj')):
+            if harmony_color.ndim == 2:
+                harmony_color = harmony_color.unsqueeze(0)
+            x = x + self.harmony_color_proj(
+                harmony_color[:, -T:].to(x.dtype))
 
         # ── Voice identity embedding + voice attention bias ─────
         voice_ids_full = None

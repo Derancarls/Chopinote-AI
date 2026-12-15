@@ -130,6 +130,51 @@ def test_config_yaml_matches_tokenizer_defaults():
     assert remi['velocity_levels'] == VELOCITY
 
 
+def test_harmony_color_reserved_interface_is_inert_by_default():
+    """和声色彩空间是预留接口，默认必须完全不生效。
+
+    colorharmony.cn 的理论把和弦映射到三维色彩空间（张力/温度/方向），
+    将来会作为 SSF 之上的高层和声表示接入。当前只预留结构：
+    harmony_color_dim=0 时必须不创建任何模块、不增加参数量，否则旧
+    checkpoint 会因 state_dict 多键而加载失败。
+    """
+    pytest.importorskip('torch')
+    from chopinote_model.config import ModelConfig
+    from chopinote_model.model import MusicTransformer
+
+    small = dict(vocab_size=606, d_model=64, n_layers=1, n_heads=4,
+                 d_ff=128, max_seq_len=64, dropout=0.0)
+
+    # 默认：不创建模块
+    base = MusicTransformer(ModelConfig(**small))
+    assert not hasattr(base, 'harmony_color_proj')
+
+    # 显式启用：创建模块，参数量恰好增加 dim * d_model
+    on = MusicTransformer(ModelConfig(
+        **small, use_harmony_color=True, harmony_color_dim=3))
+    assert hasattr(on, 'harmony_color_proj')
+    delta = (sum(p.numel() for p in on.parameters())
+             - sum(p.numel() for p in base.parameters()))
+    assert delta == 3 * 64, f'参数量增量应为 3*d_model=192，实际 {delta}'
+
+
+def test_harmony_color_forward_accepts_and_ignores_absent_input():
+    """启用时传或不传 harmony_color 都不能崩（容错，便于渐进接入）。"""
+    pytest.importorskip('torch')
+    import torch
+    from chopinote_model.config import ModelConfig
+    from chopinote_model.model import MusicTransformer
+
+    cfg = ModelConfig(vocab_size=606, d_model=64, n_layers=1, n_heads=4,
+                      d_ff=128, max_seq_len=64, dropout=0.0,
+                      use_harmony_color=True, harmony_color_dim=3)
+    model = MusicTransformer(cfg)
+    ids = torch.randint(0, 606, (2, 16))
+
+    assert model(ids).shape == (2, 16, 606)
+    assert model(ids, harmony_color=torch.rand(2, 16, 3)).shape == (2, 16, 606)
+
+
 def test_no_hardcoded_grid_16_in_production_paths():
     """生产路径里不得残留 grid-16 时代的硬编码默认值。
 
