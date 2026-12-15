@@ -96,15 +96,51 @@ class _BaseREMI:
             pitch = data[0] if kind == 'n' else data[1]
             pos_groups[(_m, _pos)].append((i, _sub, pitch))
 
+        # ── 每个 sub 的整体音区，用于判断它扮演高音手还是低音手 ──
+        #
+        # v0.4.2-fix7: `sub` 是「同一 program 内第几个 part」（见
+        # part_program_map 的构造），对标准钢琴双谱表恰好是 0=右手、
+        # 1=左手，但对单谱表、多轨、单手片段并不成立。所以左右手不能
+        # 由 sub 的编号直接定，要看该 sub 在这场曲子里的整体音区：
+        # 音区更高的 sub 扮演右手，更低的扮演左手。
+        #
+        # 旧实现把「单音位置」一律塞进 V0，导致只有左手低音的位置被标成
+        # 女高音，手信息完全丢失；单 sub 低音和弦也按音高 rank 占满
+        # V0/V1/V2，同样是错的。
+        sub_pitches: dict = defaultdict(list)
+        for notes in pos_groups.values():
+            for _i, sub, pitch in notes:
+                sub_pitches[sub].append(pitch)
+        sub_median = {s: sorted(ps)[len(ps) // 2] for s, ps in sub_pitches.items()}
+        # 只有 1 个 sub 时无所谓手别，按「音区相对中场」判断高低。
+        if len(sub_median) >= 2:
+            hi_sub = max(sub_median, key=lambda s: sub_median[s])
+            lo_sub = min(sub_median, key=lambda s: sub_median[s])
+        else:
+            hi_sub = lo_sub = next(iter(sub_median), 0)
+
+        def _is_high_hand(sub: int, pitch: int) -> bool:
+            """该 (sub, pitch) 是否属于高音手。"""
+            if len(sub_median) >= 2:
+                if sub == hi_sub:
+                    return True
+                if sub == lo_sub:
+                    return False
+                # 中间 sub: 与高音手中位数比较
+                return pitch >= sub_median[hi_sub] - 12
+            # 单 sub: 用绝对音高判断（中央 C 及以上算高音区）
+            return pitch >= 60
+
         # ── 逐位置分配声部 ──
         for (_m, _pos), notes in pos_groups.items():
             n = len(notes)
 
             if n <= 1:
-                # 单音 → V0
+                # 单音：按手别归位，高音手→V0，低音手→V3。
                 i, _sub, pitch = notes[0]
+                voice = 0 if _is_high_hand(_sub, pitch) else 3
                 item = merged[i]
-                merged[i] = (item[0], item[1], item[2], 0, item[4], item[5], item[6])
+                merged[i] = (item[0], item[1], item[2], voice, item[4], item[5], item[6])
                 continue
 
             # 按 sub 分组
@@ -143,13 +179,27 @@ class _BaseREMI:
                         else:
                             _set_voice(merged, idx, 2)
             else:
-                # ── 单 sub: pitch-rank fallback ──
+                # ── 单 sub: pitch-rank，但整体定位到该手的声部区 ──
+                #
+                # v0.4.2-fix7: 旧实现无条件 v = rank，于是一个只出现在
+                # 低音区的左手和弦（C3-E3-G3）会占满 V0/V1/V2，把「女高音」
+                # 「女低音」用在低音上，voice bias 与按声部累计的 DurSat
+                # 都建立在错误归属上。
+                #
+                # 现在按这组音的整体音区决定落在哪一对声部：
+                #   高音手 / 高音区 → V0, V1, 溢出并入 V1
+                #   低音手 / 低音区 → V3, V2, 溢出并入 V2
                 sorted_notes = sorted(notes, key=lambda x: x[2], reverse=True)
+                group_high = _is_high_hand(sorted_notes[0][1], sorted_notes[0][2])
+                if group_high:
+                    slots = (0, 1)     # 顶点给 V0，其余给 V1
+                else:
+                    slots = (3, 2)     # 最低给 V3，其余给 V2
+                # 低音手内部：最低音应拿 V3，所以从低往高排
+                if not group_high:
+                    sorted_notes = list(reversed(sorted_notes))
                 for rank, (i, _sub, pitch) in enumerate(sorted_notes):
-                    if rank >= 4:
-                        v = 3
-                    else:
-                        v = rank
+                    v = slots[0] if rank == 0 else slots[1]
                     _set_voice(merged, i, v)
 
         # v0.3.4: 不填 Rest——声部按需出现，空缺声部不出现在 token 序列
