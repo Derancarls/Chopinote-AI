@@ -128,7 +128,7 @@ def _quantize_position(offset: float, quarter_per_position: float,
     return min(grid_size - 1, max(0, int(round(offset / quarter_per_position))))
 
 
-def extract_all_from_score(score, grid_size: int = 16,
+def extract_all_from_score(score, grid_size: int = 32,
                            musicxml_path: str = '') -> dict:
     """Extract notes, structure, rests, markings, and XML directions.
 
@@ -363,7 +363,7 @@ def compare_all(orig: dict, rt: dict) -> RoundTripReport:
 
 # ── 3. Single-file evaluation ──────────────────────────────────
 
-def evaluate_roundtrip(musicxml_path: str, grid_size: int = 16) -> dict:
+def evaluate_roundtrip(musicxml_path: str, grid_size: int = 32) -> dict:
     """Single-file round-trip evaluation."""
     from chopinote_dataset.converter import MusicXMLToREMI
     from chopinote_dataset.renderer import REMIToMusicXML

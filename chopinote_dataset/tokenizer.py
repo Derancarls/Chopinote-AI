@@ -164,15 +164,31 @@ class REMITokenizer:
     MAX_SUBTRACKS = 4
     MAX_BEATS = 16
 
-    @staticmethod
-    def bar_capacity(time_signature: str, grid_size: int = 32) -> int:
+    def bar_capacity(self, time_signature: str,
+                     grid_size: int | None = None) -> int:
         """Number of sixteenth-note positions a bar of this meter holds.
 
         One position is a fixed 0.25 quarter (v0.4.2), so capacity follows the
         meter, not grid_size: 4/4 → 16, 6/4 → 24, 4/2 → 32. Clamped to
         grid_size, the Position vocabulary bound. Unparseable meters fall back
         to 16 (a 4/4 bar), the historical default.
+
+        v0.4.2-fix6: this used to be a @staticmethod with grid_size defaulting
+        to 32, so `REMITokenizer(grid_size=16).bar_capacity('6/4')` returned 24
+        for an instance that has no <Position 16> at all. It now defaults to the
+        instance's own grid_size; pass grid_size explicitly to override.
         """
+        if grid_size is None:
+            grid_size = getattr(self, 'grid_size', 32)
+        try:
+            num, den = (int(v) for v in time_signature.split('/', 1))
+            return max(1, min(grid_size, int(round(num * 4 / den / 0.25))))
+        except (ValueError, AttributeError, ZeroDivisionError):
+            return min(grid_size, 16)
+
+    @staticmethod
+    def bar_capacity_for(time_signature: str, grid_size: int = 32) -> int:
+        """Static form of bar_capacity for callers with no tokenizer instance."""
         try:
             num, den = (int(v) for v in time_signature.split('/', 1))
             return max(1, min(grid_size, int(round(num * 4 / den / 0.25))))

@@ -2,7 +2,7 @@
 
 > 已实现功能按版本号记录。Y 增量为大版本（架构/能力升级），Z 增量为小版本（优化/修复）。
 >
-> **当前状态 (2026-12-14)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X` 为活动开发分支。v0.4.0-fix1 已修复推理输出契约、KV cache 因果性、Tonic 渲染、生成侧信道、ABC bar 统计与闭环、框架元数据及 checkpoint 安全加载；v0.4.0-fix2 (`3adcf5ae`) 已提交 voice-bias attention 语义恢复与文档同步；第二轮全链路审查修复（KV 滚动、DurSat 声部归属、Stage3 重试隔离、内容语法、C 反馈与 MusicXML 审查）已完成；v0.4.2-fix1 (`233f06f`) 修掉空槽凭空生成 Rest 导致的时值抢占；v0.4.2-fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）。v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
+> **当前状态 (2026-12-15)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X` 为活动开发分支。v0.4.0-fix1 已修复推理输出契约、KV cache 因果性、Tonic 渲染、生成侧信道、ABC bar 统计与闭环、框架元数据及 checkpoint 安全加载；v0.4.0-fix2 (`3adcf5ae`) 已提交 voice-bias attention 语义恢复与文档同步；第二轮全链路审查修复（KV 滚动、DurSat 声部归属、Stage3 重试隔离、内容语法、C 反馈与 MusicXML 审查）已完成；v0.4.2-fix1 (`233f06f`) 修掉空槽凭空生成 Rest 导致的时值抢占；v0.4.2-fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；v0.4.2-fix3 修 position clamp 与 dramatic_curve 作用域；v0.4.2-fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言（CI 转绿）；v0.4.2-fix6 按全局一致性审查修 8 项（含 MIDI 重标注 grid 默认值、dur_sat 桶数耦合等静默缺陷），并新增默认值契约测试与 CI 完善。v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
 >
 > **一个已勘查未实施的方向**：[Voice 槽由模型自主生成](#待评估voice-槽由模型自主生成方向-a未排期)（序列形态与训练分布对齐）。
 >
@@ -1105,6 +1105,38 @@ clamp 源码断言 + torch 执行级断言（无 torch 环境跳过）。变异�
 提取还发现约 15 处**未修复**的缺陷/死代码（sections_v2 陈旧 token ID、
 VoicePitchTracker 不喂框架 token、adjustments 恒空、diversity 恒 0.3 等），
 完整清单见 ARCHITECTURE.md §8.2，待排期。
+
+### v0.4.2-fix6 — 全局一致性审查修复（已实施）
+
+静态全局审查（3 个并行只读代理：一致性 / git 历史与设计理念 / CI 配置）后
+修复的 8 项，按危害排序：
+
+| # | 缺陷 | 后果 | 修复 |
+|---|------|------|------|
+| 1 | **`process_midi_file_fast` 默认 `grid_size=16`**，唯一生产调用方 `run_fast_preprocess.py:227` 不传参 | MIDI 语料（占 85%）按 grid-16 生成，ID 在 grid-32 词表里含义全错（`<Duration 1>`=326 被读成 `<Note_ON 53>`、`<Voice 0>`=193 被读成 `<Program 80>`）；`train.py` 的 `max_id < vocab_size` 断言因 573 < 606 **照样通过**，属静默数据损坏 | 默认改 32 |
+| 2 | `validate_generation._positions_for_time_sig` 用 `num * grid_size // den` 当容量 | grid≥16 后所有拍号都返回 grid_size，4/4 的时值溢出校验**完全失效**；CLI 三个入口调用 | 改用 `bar_capacity_for` |
+| 3 | `roundtrip_test.extract_all_from_score` / `evaluate_roundtrip` 默认 grid=16 | Position≥16 被压到 15，保真度报告失真 | 默认改 32 |
+| 4 | **`bar_capacity` 是 `@staticmethod` 且 `grid_size` 默认 32** | `REMITokenizer(grid_size=16).bar_capacity('6/4')` 返回 24，但该实例没有 `<Position 16>` | 改实例方法，默认取 `self.grid_size`；保留 `bar_capacity_for` 静态版 |
+| 5 | **`dur_sat_buckets` 与 `grid_size` 隐式耦合**：dataset 用 `REMITokenizer().grid_size`，model 用 `ModelConfig.dur_sat_buckets - 1` | 两者只是碰巧相等；加载旧 checkpoint（17 桶）配 grid-32 数据会静默越界 | 三处统一从 `ModelConfig` 推导 + `__post_init__` 断言 `dur_sat_buckets == grid_size + 1` |
+| 6 | `decision.py` 三个 ban 函数 `grid_size: int = 16` 默认值 | 省略参数时 `range(1, grid_size+1)` 只枚举 Duration 1..16，Duration 17-32 **永不进禁集**，可采样出越界时值 | 默认改 `None` → 从 `tokenizer.grid_size` 推导 |
+| 7 | `affect._compute_energy` 用 `p < 16` 硬上界 | Position 16-31 不计入 syncopation，6/4、12/8、4/2 小节后半段统计失真 | 改用 `p % 4 != 0`（拍位与拍号无关） |
+| 8 | `tests/test_time_signature_capacity.py` 的 `importorskip('music21')` 在**文件中间** | 无 music21 时整文件 28 个测试全跳过，含前 22 个纯 Python 契约测试；CI `contracts` job 只有 pytest，这些从不执行 | 改为 `@requires_music21` 标记仅用于 2 个端到端测试 |
+
+**新增 `tests/test_defaults_contract.py`（20 项）** —— 把散落 5 处的默认值
+收敛成单一真值表，任何 grid/vocab/桶数变更都显式失败并指出待改处。
+特别固化了 `dur_sat_buckets == grid_size + 1` 这条此前无人断言的契约。
+变异检验：把 `process_midi_file_fast` 默认改回 16 → 2 项立即失败。
+
+**CI 完善**：`contracts` job 纳入默认值契约测试（+0.6s）；两 job 加 `cache: 'pip'`
+（省 15-20s）；`full` job 末尾显式报告 CUDA-gated 跳过数（39/43 在
+`test_fp8_linear.py`，CI 上 FP8 功能覆盖为零，曾隐在"绿色"里）。
+
+**审查发现但未修复**（记录待排期，详见 ARCHITECTURE.md §8.2）：
+`classify_complexity.py` 仍按 grid-16 建表、`annotate_sections_v2.py` 硬编码
+grid-16 token ID（段落边界实际由力度记号触发）、`scripts/audit_fig_func_sample.py`
+的 `range(16)` 漏修、129 个死 `<Program N_M>` token（占词表 21.3%）、
+SSF 训练目标塌缩为 5 个 func 模板（12 维连续表示名存实亡）、
+48 小节框架在 4/4 就溢出 4096 上下文。
 
 ## 第五阶段：训练 (v0.3.5+)
 

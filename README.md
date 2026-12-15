@@ -214,7 +214,7 @@ Instead of treating all tokens equally, Chopinote-AI injects domain-specific fea
 | **Voice Identity** | Voice token positions | Per-voice embedding (4 SATB + none) |
 | **Figuration** | Figuration token positions | Per-texture embedding (11 piano textures + none) |
 | **Cadence** | Cadence token positions | Per-cadence embedding (5 types + none) |
-| **DurSat** | Position token positions | Per-saturation-bucket embedding (17 buckets) |
+| **DurSat** | Position token positions | Per-saturation-bucket embedding (33 buckets, 0..32) |
 | **Measure Position** | All positions | Position-within-section embedding |
 | **Functional Harmony** | Section/Bar/Beat | Three-granularity parallel embeddings |
 
@@ -554,7 +554,7 @@ flowchart LR
 | **声部身份** | Voice token 位置 | 每声部嵌入（4 SATB + 无） |
 | **织体** | Figuration token 位置 | 每织体嵌入（11 类钢琴织体 + 无） |
 | **终止式** | Cadence token 位置 | 每终止式嵌入（5 类 + 无） |
-| **DurSat** | Position token 位置 | 每饱和度桶嵌入（17 桶） |
+| **DurSat** | Position token 位置 | 每饱和度桶嵌入（33 桶，0..32） |
 | **小节位置** | 所有位置 | 段内小节位置嵌入 |
 | **功能化和声** | 段/小节/节拍 | 三粒度并行嵌入 |
 

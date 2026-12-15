@@ -58,13 +58,19 @@ def _count_token_types(tokens: list[int], tokenizer: REMITokenizer) -> dict:
     return counts
 
 
-def _positions_for_time_sig(time_sig, grid_size: int = 16) -> int:
-    """根据拍号 (num, den) 推算小节总位置数。"""
+def _positions_for_time_sig(time_sig, grid_size: int = 32) -> int:
+    """根据拍号 (num, den) 推算小节总位置数。
+
+    v0.4.2: position is a fixed sixteenth note, so bar capacity comes from
+    REMITokenizer.bar_capacity, NOT from num * grid_size / den. The old
+    formula returned grid_size for every meter once grid grew past the
+    largest capacity, which silently disabled the duration-overflow check.
+    """
     if time_sig is None:
-        return grid_size  # 默认 4/4
+        return grid_size  # 默认 4/4 → 16
     num, den = time_sig
-    positions = num * grid_size // den  # 如 3/4 → 3*16/4 = 12
-    return max(1, min(positions, grid_size))
+    from chopinote_dataset.tokenizer import REMITokenizer
+    return REMITokenizer.bar_capacity_for(f'{num}/{den}', grid_size)
 
 
 def _validate_notation_legality(

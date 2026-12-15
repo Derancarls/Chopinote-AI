@@ -111,6 +111,18 @@ class ModelConfig:
     def __post_init__(self):
         assert self.d_model % self.n_heads == 0, \
             f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})"
+        # v0.4.2-fix6: dur_sat_buckets must be grid_size + 1. The bucket is the
+        # accumulated bar duration clamped to grid_size, so it needs grid_size+1
+        # distinct values (0/32 … 32/32). Both dataset and model derive their
+        # ceiling from this field; nothing tied it to the tokenizer's grid_size,
+        # so the two only agreed by coincidence and a future grid change would
+        # silently index past the embedding.
+        from chopinote_dataset.tokenizer import REMITokenizer
+        _grid = REMITokenizer().grid_size
+        assert self.dur_sat_buckets == _grid + 1, (
+            f'dur_sat_buckets ({self.dur_sat_buckets}) must equal '
+            f'tokenizer grid_size + 1 ({_grid + 1})')
+
 
     @classmethod
     def from_gpu(cls, profile=None) -> 'ModelConfig':

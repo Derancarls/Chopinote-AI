@@ -17,14 +17,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
       - name: Install pytest
         run: |
           python -m pip install --upgrade pip
-          pip install pytest
+          pip install pytest pyyaml
       - name: Byte-compile every module
         run: python -m compileall -q chopinote_model chopinote_dataset chopinote_abc chopinote_cli scripts tests
-      - name: Contract tests
-        run: python -m pytest tests/test_contracts.py -q
+      # Default-value contract: one truth table (tests/test_defaults_contract.py)
+      # so a grid_size / vocab / bucket change fails loudly here instead of
+      # leaving five sources of truth to drift apart by hand. This is the check
+      # that would have collapsed two red builds (aef804b, 8013e18) into one.
+      - name: Contract tests (schema + tokens + defaults)
+        run: |
+          python -m pytest tests/test_contracts.py tests/test_defaults_contract.py -q
 
   # Full suite. CUDA-gated tests skip themselves; nothing here needs a GPU.
   full:
@@ -34,6 +40,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
       - name: Install (CPU torch)
         run: |
           python -m pip install --upgrade pip
@@ -41,3 +48,12 @@ jobs:
           pip install -e ".[dev]"
       - name: Run test suite
         run: python -m pytest tests/ -q
+
+      # Make the skip count explicit. 45 cases are CUDA-gated (39 of them in
+      # test_fp8_linear.py, which has no CPU fallback for torch._scaled_mm), so
+      # a green "full" job does NOT mean FP8 has functional coverage. Printing
+      # the number keeps that honest instead of letting it hide in the summary.
+      - name: Report skipped (CUDA-gated) tests
+        run: |
+          python -m pytest tests/ -q --no-header -m "cuda" --co 2>/dev/null | tail -2 || true
+          echo "::notice::CUDA-gated cases are reported above; they never run on CI."

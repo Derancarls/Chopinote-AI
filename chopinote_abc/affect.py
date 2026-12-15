@@ -240,9 +240,12 @@ class AffectCalculator:
         n_notes: int, beat_positions: list[int], durations: list[int],
     ) -> float:
         density = min(1.0, n_notes / 16.0)
-        # syncopation: off-beat notes (positions not 0,4,8,12)
+        # Syncopation: notes off the quarter-note grid. A position is a fixed
+        # sixteenth (v0.4.2), so the beat is every 4th position regardless of
+        # meter; the old `p < 16` bound silently ignored Position 16-31, i.e.
+        # the second half of every bar in 6/4, 12/8, 4/2.
         off_beat = sum(1 for p in beat_positions
-                       if p % 4 != 0 and p < 16) if beat_positions else 0
+                       if p % 4 != 0) if beat_positions else 0
         sync_ratio = off_beat / max(1, len(beat_positions))
         # dotted: duration values that are uneven (1.5x or 0.75x of standard)
         dotted = sum(1 for d in durations if d % 2 != 0 or d >= 3)

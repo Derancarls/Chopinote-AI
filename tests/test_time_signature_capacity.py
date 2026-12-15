@@ -16,6 +16,15 @@ from pathlib import Path
 
 import pytest
 
+try:  # music21 is only needed by the converter end-to-end section below
+    import music21  # noqa: F401
+    _HAS_MUSIC21 = True
+except ImportError:  # pragma: no cover
+    _HAS_MUSIC21 = False
+
+requires_music21 = pytest.mark.skipif(
+    not _HAS_MUSIC21, reason='requires music21')
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -127,8 +136,10 @@ def test_legacy_call_without_capacity_uses_grid(bans, tokenizer):
 
 
 # ── converter 端到端（需 music21）──────────────────────────────
-
-music21 = pytest.importorskip('music21')
+# NOTE: this used to be a module-level `pytest.importorskip('music21')` placed
+# here, which skipped EVERY test above it too — including the 22 pure-Python
+# bar_capacity / B1-capacity tests that the `contracts` CI job (pytest only,
+# no music21) is meant to run. Use a skipif marker on the music21 tests only.
 
 
 def _write_meter_score(sig: str, n_notes: int, ql: float, path: str):
@@ -154,6 +165,7 @@ def _write_meter_score(sig: str, n_notes: int, ql: float, path: str):
     ('5/4', 5, 1.0, 16),
     ('9/8', 9, 0.5, 16),
 ])
+@requires_music21
 def test_converter_keeps_all_notes_in_long_meters(sig, n_notes, ql, max_pos, tmp_path):
     """长拍号小节的每个音符都必须保留，position 不被截断。"""
     from chopinote_dataset.converter import MusicXMLToREMI
@@ -172,6 +184,7 @@ def test_converter_keeps_all_notes_in_long_meters(sig, n_notes, ql, max_pos, tmp
     assert max(poss) == max_pos, f'{sig}: 最大 position {max(poss)} ≠ {max_pos}'
 
 
+@requires_music21
 def test_roundtrip_preserves_long_meter(tmp_path):
     """6/4 → token → MusicXML：时值与位置不丢失。"""
     from chopinote_dataset.converter import MusicXMLToREMI

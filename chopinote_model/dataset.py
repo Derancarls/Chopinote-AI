@@ -75,10 +75,13 @@ def _compute_dur_sat_ids(tokens: list[int], bar_token_id: int = 4) -> list[int]:
     避免使用上一位置的声部状态。Voice token 也记录该声部自己的 bucket。
     """
     _init_dursat_ids()
-    from chopinote_dataset.tokenizer import REMITokenizer
-    # Bucket ceiling follows grid_size (v0.4.2: 16 → 32); must match
-    # ModelConfig.dur_sat_buckets.
-    max_bucket = REMITokenizer().grid_size
+    from chopinote_model.config import ModelConfig
+    # Bucket ceiling comes from ModelConfig.dur_sat_buckets - 1, the SAME
+    # source model._build_dur_sat_ids uses. Relying on
+    # REMITokenizer().grid_size here was an implicit coupling: the two only
+    # agreed by coincidence, and loading an older checkpoint (17 buckets)
+    # against grid-32 data would index past the embedding.
+    max_bucket = ModelConfig().dur_sat_buckets - 1
     result = [0] * len(tokens)
     cum_dur = [0, 0, 0, 0]
     current_voice = 0
@@ -164,10 +167,13 @@ def _compute_fig_ids(tokens: list[int], fig_data: Optional[dict],
     类 voice_count_ids — 侧信道注入，不走 token stream。
     """
     _init_dursat_ids()
-    from chopinote_dataset.tokenizer import REMITokenizer
-    # Bucket ceiling follows grid_size (v0.4.2: 16 → 32); must match
-    # ModelConfig.dur_sat_buckets.
-    max_bucket = REMITokenizer().grid_size
+    from chopinote_model.config import ModelConfig
+    # Bucket ceiling comes from ModelConfig.dur_sat_buckets - 1, the SAME
+    # source model._build_dur_sat_ids uses. Relying on
+    # REMITokenizer().grid_size here was an implicit coupling: the two only
+    # agreed by coincidence, and loading an older checkpoint (17 buckets)
+    # against grid-32 data would index past the embedding.
+    max_bucket = ModelConfig().dur_sat_buckets - 1
     result = [0] * len(tokens)
     if fig_data is None:
         return result

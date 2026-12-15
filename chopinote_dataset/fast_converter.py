@@ -695,7 +695,7 @@ def generate_file_id(file_path: str) -> str:
 
 
 def process_midi_file_fast(file_path: str, output_dir: str,
-                           grid_size: int = 16, velocity_levels: int = 8,
+                           grid_size: int = 32, velocity_levels: int = 8,
                            min_notes: int = 10, max_notes: int = 50000,
                            min_tokens: int = 50, max_tokens: int = 16384,
                            min_size_kb: int = 1, max_size_mb: int = 50) -> Optional[Dict]:
