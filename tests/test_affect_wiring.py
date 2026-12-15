@@ -236,3 +236,55 @@ def test_stage3_calls_pass_gen_params():
         assert 'gen_params=' in call, (
             f'第 {i+1} 处 stage3 调用未传 gen_params —— '
             f'命令行开关会静默失效')
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  tonic_field 构造（v0.5-b 修掉硬编码 [0.5]*12 的配套函数）
+# ═══════════════════════════════════════════════════════════════════
+
+def test_tonic_field_from_intervals_uses_real_histogram():
+    """从音级列表构造的 tonic_field 必须是真实直方图，而非常数。
+
+    修复前 `AffectCalculator.compute(..., tonic_field=[0.5]*12)` 传的是中性
+    常数，导致 `_compute_stability` 的输入恒定不变、该维度信息为零。
+    """
+    pytest.importorskip('torch')
+    from chopinote_model.generate import _tonic_field_from_intervals
+
+    # C 大三元组 + 一个 F
+    tf = _tonic_field_from_intervals([0, 4, 7, 5], 12)
+    assert len(tf) == 12
+    assert tf[0] == 1.0, '主音（出现 1 次，max 归一化）应为 1.0'
+    assert tf[4] == 1.0 and tf[7] == 1.0
+    assert tf[1] == 0.0, '未出现的音级应为 0'
+    # 关键：不是常数
+    assert len(set(tf)) > 1, 'tonic_field 不该是常数'
+
+
+def test_tonic_field_normalizes_by_peak():
+    """max 归一化：出现最多的音级为 1.0，其余按比例。"""
+    pytest.importorskip('torch')
+    from chopinote_model.generate import _tonic_field_from_intervals
+
+    tf = _tonic_field_from_intervals([0, 0, 0, 4], 12)
+    assert tf[0] == 1.0
+    assert abs(tf[4] - 1 / 3) < 1e-6
+
+
+def test_tonic_field_empty_falls_back_to_neutral():
+    """无音符时返回中性 0.5（与旧硬编码行为一致，保证不崩）。"""
+    pytest.importorskip('torch')
+    from chopinote_model.generate import _tonic_field_from_intervals
+
+    assert _tonic_field_from_intervals([], 12) == [0.5] * 12
+
+
+def test_tonic_field_handles_negative_intervals():
+    """负音程（低音区音符）必须正确取模，不能产生负索引。"""
+    pytest.importorskip('torch')
+    from chopinote_model.generate import _tonic_field_from_intervals
+
+    tf = _tonic_field_from_intervals([-12, -5], 12)
+    assert len(tf) == 12
+    assert tf[0] == 1.0, '-12 % 12 == 0 → 主音'
+    assert tf[7] == 1.0, '-5 % 12 == 7'

@@ -38,6 +38,70 @@ def test_tokenizer_defaults():
     assert tk.vocab_size == VOCAB
 
 
+def _ast_default_grid_size(path: Path, *names: str) -> dict[str, int | None]:
+    """用 AST 静态读取类/函数的 grid_size 默认值，不导入模块。
+
+    为什么不直接 import：`converter.py` 在模块顶层 `from music21 import ...`，
+    而 contracts job 只装 pytest/pyyaml（本文件的设计前提就是「不需要
+    torch / music21」）。曾经这里用真实导入，导致 contracts job 从 v0.4.2-fix6
+    起连续三次 CI 红（e3b5047 / 0ad9c8d / e722853），全败在
+    `ModuleNotFoundError: No module named 'music21'`。
+
+    AST 静态解析既保持了「默认值一旦漂移就失败」的守卫作用，又不需要
+    music21。运行时行为的覆盖由 full job（装齐依赖）负责。
+    """
+    import ast
+
+    tree = ast.parse(path.read_text(encoding='utf-8'))
+    # 先收集所有类的 __init__ 默认值（含基类 _BaseREMI），
+    # 再解析类继承链——grid_size 常常定义在基类而非子类上。
+    init_defaults: dict[str, int | None] = {}
+    bases: dict[str, str] = {}
+    found: dict[str, int | None] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for base in node.bases:
+                if isinstance(base, ast.Name):
+                    bases[node.name] = base.id
+            for sub in node.body:
+                if (isinstance(sub, ast.FunctionDef)
+                        and sub.name == '__init__'):
+                    init_defaults[node.name] = _kw_default(sub, 'grid_size')
+        elif isinstance(node, ast.FunctionDef) and node.name in names:
+            found[node.name] = _kw_default(node, 'grid_size')
+
+    for name in names:
+        if name in found:
+            continue
+        # 沿继承链向上找 __init__ 的 grid_size 默认值
+        cur = name
+        seen = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur in init_defaults:
+                found[name] = init_defaults[cur]
+                break
+            cur = bases.get(cur)
+        else:
+            found.setdefault(name, None)
+    return found
+
+
+def _kw_default(func: 'ast.FunctionDef', name: str) -> int | None:
+    """取函数某关键字参数的常量默认值；不是裸常量则返回 None。"""
+    import ast
+
+    args = func.args
+    pos = list(args.args)
+    defaults = list(args.defaults)
+    offset = len(pos) - len(defaults)
+    for i, arg in enumerate(pos):
+        if arg.arg == name and i >= offset:
+            d = defaults[i - offset]
+            return d.value if isinstance(d, ast.Constant) else None
+    return None
+
+
 def test_converter_defaults_all_match():
     """四个 converter 的默认 grid_size 必须一致。
 
@@ -46,27 +110,35 @@ def test_converter_defaults_all_match():
     词表里含义全错（<Duration 1>=326 会被读成 <Note_ON 53>），而
     train.py 的 `max_id < vocab_size` 断言因为 573 < 606 照样通过。
     """
-    from chopinote_dataset.converter import (
-        MIDIToREMI, MusicXMLToREMI, PDMXToREMI)
-    from chopinote_dataset.fast_converter import (
-        FastMIDIToREMI, process_midi_file_fast)
+    conv = _ast_default_grid_size(
+        ROOT / 'chopinote_dataset' / 'converter.py',
+        'MusicXMLToREMI', 'PDMXToREMI', 'MIDIToREMI')
+    fast = _ast_default_grid_size(
+        ROOT / 'chopinote_dataset' / 'fast_converter.py',
+        'FastMIDIToREMI', 'process_midi_file_fast')
 
-    for cls in (MusicXMLToREMI, PDMXToREMI, MIDIToREMI, FastMIDIToREMI):
-        assert cls().grid_size == GRID, f'{cls.__name__} 默认 grid_size 偏离'
+    found = {**conv, **fast}
+    expected = {'MusicXMLToREMI', 'PDMXToREMI', 'MIDIToREMI',
+                'FastMIDIToREMI', 'process_midi_file_fast'}
+    missing = expected - set(found)
+    assert not missing, f'AST 未找到这些默认值: {missing}'
 
-    # 模块级函数没有 __init__，直接读签名默认值
-    import inspect
+    for name, value in found.items():
+        assert value == GRID, (
+            f'{name} 默认 grid_size={value}，应为 {GRID}')
 
-    sig = inspect.signature(process_midi_file_fast)
-    assert sig.parameters['grid_size'].default == GRID, (
+    assert found['process_midi_file_fast'] == GRID, (
         'process_midi_file_fast 默认 grid_size 偏离——'
         'scripts/preprocess/run_fast_preprocess.py 调用时不传该参数')
 
 
 def test_renderer_default():
-    from chopinote_dataset.renderer import REMIToMusicXML
-
-    assert REMIToMusicXML().grid_size == GRID
+    """renderer 的默认 grid_size 同样用 AST 读取（它 import music21）。"""
+    found = _ast_default_grid_size(
+        ROOT / 'chopinote_dataset' / 'renderer.py', 'REMIToMusicXML')
+    assert found.get('REMIToMusicXML') == GRID, (
+        f"REMIToMusicXML 默认 grid_size={found.get('REMIToMusicXML')}，"
+        f'应为 {GRID}')
 
 
 def test_model_config_defaults():
@@ -196,3 +268,64 @@ def test_no_hardcoded_grid_16_in_production_paths():
         elif re.search(pat, src):
             offenders.append(rel)
     assert not offenders, f'仍残留 grid_size=16 默认值: {offenders}'
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  contracts job 的轻量性契约（防 CI 再次因缺 music21 变红）
+# ═══════════════════════════════════════════════════════════════════
+#
+# 历史事故：v0.4.2-fix6 给 contracts job 加了本文件，但本文件导入
+# chopinote_dataset.converter，而该模块顶层 `from music21 import ...`。
+# contracts job 只装 pytest/pyyaml（设计上不装 torch/music21），于是
+# e3b5047 / 0ad9c8d / e722853 连续三次 CI 红，全部死在
+# `ModuleNotFoundError: No module named 'music21'`，而 full job 是绿的，
+# 很容易被误认为「只是网络抖动」。
+#
+# 下面两条把「contracts 层必须零重依赖」变成可执行断言。
+
+_HEAVY_TOP_LEVEL_IMPORTS = ('music21', 'torch', 'numpy', 'lmdb', 'yaml')
+
+
+def test_tokenizer_importable_without_heavy_deps():
+    """`from chopinote_dataset.tokenizer import REMITokenizer` 不得拉起重依赖。
+
+    包 `__init__.py` 曾直接 `from .converter import ...`，导致只要导入包里
+    任何模块就会连带拉起 music21。现改为 PEP 562 惰性导入。
+    """
+    import subprocess
+    import sys
+
+    code = (
+        'import sys\n'
+        'from chopinote_dataset.tokenizer import REMITokenizer\n'
+        'tk = REMITokenizer()\n'
+        'heavy = [m for m in '
+        f'{list(_HEAVY_TOP_LEVEL_IMPORTS)!r} '
+        'if m in sys.modules]\n'
+        'print("HEAVY:", heavy)\n'
+    )
+    proc = subprocess.run([sys.executable, '-c', code],
+                          capture_output=True, text=True, timeout=120,
+                          cwd=str(ROOT),
+                          env={**__import__('os').environ, 'PYTHONPATH': str(ROOT)})
+    assert proc.returncode == 0, (
+        f'无重依赖时导入 tokenizer 失败:\n{proc.stderr[-1500:]}')
+    # yaml 是 contracts job 明确安装的，不算违规
+    line = [l for l in proc.stdout.splitlines() if l.startswith('HEAVY:')][0]
+    heavy = eval(line.split('HEAVY:', 1)[1].strip())
+    forbidden = [m for m in heavy if m not in ('yaml',)]
+    assert not forbidden, (
+        f'导入 tokenizer 连带拉起了重依赖 {forbidden} —— '
+        f'contracts job 只装 pytest/pyyaml，会 ModuleNotFoundError 变红')
+
+
+def test_dataset_package_init_does_not_eagerly_import_converter():
+    """`chopinote_dataset/__init__.py` 不得在顶层 import converter/processor。"""
+    src = (ROOT / 'chopinote_dataset' / '__init__.py').read_text(encoding='utf-8')
+    for mod in ('converter', 'processor'):
+        for line in src.splitlines():
+            stripped = line.strip()
+            if stripped.startswith(('from .' + mod, 'import .' + mod)):
+                raise AssertionError(
+                    f'__init__.py 顶层导入了 {mod}（会连带拉起 music21）；'
+                    f'应改为 __getattr__ 惰性导入')

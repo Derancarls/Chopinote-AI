@@ -756,9 +756,16 @@ def _build_inference_conditioning(
             ssf_fields = torch.tensor(
                 _rows[-n:], dtype=torch.float32, device=device)
         except Exception:  # noqa: BLE001
-            # 兜底：退回旧路径，保证生成不中断
+            # 兜底：退化为「中性均匀分布」，保证生成不中断。
+            #
+            # 不能用旧的 ssf_by_bar 兜底：那是 12 维 func 模板，而
+            # ssf_dim=36 时 _ssf_from_func_id 会在尾部补 24 个 0.5，于是
+            # Local/Beat 两路永远是常数 0.5 —— 训练时模型看到的是三个真实
+            # 概率分布，推理时看到两个常数通道，条件分布完全错配。
+            # 均匀分布 [1/12]*12 × 3 至少与「空窗口」的语义一致。
+            _uniform = [1.0 / 12.0] * 12
             ssf_fields = torch.tensor(
-                [ssf_by_bar[bar_ids[i]] for i in range(n)],
+                [_uniform + _uniform + _uniform for _ in range(n)],
                 dtype=torch.float32, device=device)
     else:
         ssf_fields = torch.tensor(

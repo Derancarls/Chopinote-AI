@@ -2,13 +2,17 @@
 
 > 已实现功能按版本号记录。Y 增量为大版本（架构/能力升级），Z 增量为小版本（优化/修复）。
 >
-> **当前状态 (2026-12-15)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X` 为活动开发分支。v0.4.0-fix1 已修复推理输出契约、KV cache 因果性、Tonic 渲染、生成侧信道、ABC bar 统计与闭环、框架元数据及 checkpoint 安全加载；v0.4.0-fix2 (`3adcf5ae`) 已提交 voice-bias attention 语义恢复与文档同步；第二轮全链路审查修复（KV 滚动、DurSat 声部归属、Stage3 重试隔离、内容语法、C 反馈与 MusicXML 审查）已完成；v0.4.2-fix1 (`233f06f`) 修掉空槽凭空生成 Rest 导致的时值抢占；v0.4.2-fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；v0.4.2-fix3 修 position clamp 与 dramatic_curve 作用域；v0.4.2-fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言（CI 转绿）；v0.4.2-fix6 按全局一致性审查修 8 项（含 MIDI 重标注 grid 默认值、dur_sat 桶数耦合等静默缺陷），并新增默认值契约测试与 CI 完善；v0.4.2-fix7 修四声部拆分的手别归属（单音不再一律 V0）。v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
+> **当前状态 (2026-12-15)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X`/`v0.5` 为活动开发分支。
 >
-> **一个已勘查未实施的方向**：[Voice 槽由模型自主生成](#待评估voice-槽由模型自主生成方向-a未排期)（序列形态与训练分布对齐）。
+> **v0.4.2 系列**（已完成）：fix1 修空槽凭空生成 Rest 的时值抢占；fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；fix3 修 position clamp 与 dramatic_curve 作用域；fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言；fix6 按全局一致性审查修 8 项并新增默认值契约测试；fix7 修四声部拆分的手别归属（单音不再一律 V0）；**fix8 预留和声色彩空间接口（零参数增量，旧 checkpoint 兼容）**。
+>
+> **v0.5 系列**（已完成）：**a1-a3 把 SSF 改为因果累积滑动场**（三粒度 × 12 = 36 维，消除训练期信息泄露，训练/推理 parity 已验证）；a4 完成 SSF 变化率 Δ 的无模型特征验证（推荐 lag=4）；**b 打通 AffectCalculator 的 12 个死参数**（此前 13 个里只有 temperature 生效）；**c 修动机变形按「段 × 段内阶段」规划**（此前 bar_in_section 写死 0 导致 5 策略表被完全绕过）。
+>
+> v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
+>
+> **一个已勘查未实施的方向**：[Voice 槽由模型自主生成](#voice-槽由模型自主生成方向-a未排期)（序列形态与训练分布对齐）。
 >
 > 当前已知问题见 [`known_issues_v0.4.0.md`](known_issues_v0.4.0.md)。
-
----
 
 ---
 
@@ -1389,6 +1393,80 @@ development   bar 0  transform=None        transpose=0   guide=0.6
 
 **待验证**：策略表的权重（fragment 0.25 / sequence 0.25 / …）是设计值，
 未经实验校准。修复让功能可用，但「哪种变形更好」需训练后的模型验证。
+
+### v0.5-d — 全局一致性审查 + 修复 CI 连续红（已实施）
+
+#### 一、CI 为什么连续三次失败（重要）
+
+`contracts` job 从 `v0.4.2-fix6` 引入起就一直红，三次提交
+（`e3b5047` / `0ad9c8d` / `e722853`）死在同一处：
+
+```
+ModuleNotFoundError: No module named 'music21'
+```
+
+**根因链**：
+1. `chopinote_dataset/converter.py` 顶层 `from music21 import (...)`；
+2. `chopinote_dataset/__init__.py` 顶层 `from .converter import ...`，
+   于是**导入包里任何模块都会连带拉起 music21**；
+3. `test_defaults_contract.py` 为了读四个 converter 的默认 grid_size 做了
+   真实导入 → 触发 2；
+4. `contracts` job 只装 `pytest pyyaml`（设计上就是"轻量、秒级"）→ 失败。
+
+而 `full` job 装齐依赖，一直是绿的——所以很容易被误认为"网络抖动"。
+这个文件的设计注释本身就写着「不需要 torch / music21」，实现却违背了它。
+
+**修复（三处）**：
+- `chopinote_dataset/__init__.py` 改为 PEP 562 惰性导入：只急切导入
+  `tokenizer`，`converter`/`processor` 通过 `__getattr__` 按需加载。
+- `test_defaults_contract.py` 的 converter/renderer 默认值检查改为
+  **AST 静态解析**（含继承链，因为 `grid_size` 定义在基类 `_BaseREMI`），
+  既保住「默认值漂移就失败」的守卫作用，又不需要 music21。
+- 新增 2 条轻量性契约测试：导入 tokenizer 不得拉起重依赖、
+  `__init__.py` 不得顶层导入 converter/processor。
+
+验证：模拟 CI contracts 环境（无 torch/music21）从 **16 failed → 22 passed**。
+
+#### 二、审查发现并修复的代码缺陷
+
+**1. 推理侧 SSF fallback 语义错配（真实缺陷）**
+
+`generate.py` 在 `compute_ssf_causal` 抛异常时退回旧路径
+`ssf_by_bar`。但那是 12 维 func 模板，而 `ssf_dim=36` 时
+`_ssf_from_func_id` 会在尾部补 **24 个 0.5** —— 于是 Local/Beat 两路
+永远是常数通道。训练时模型看到三个真实概率分布，推理时看到两个常数，
+条件分布完全错配。改为退化为 `[1/12]*12 × 3` 的中性均匀分布
+（与「空窗口」语义一致）。
+
+**2. 文档与代码不一致（多处）**
+
+| 文件 | 曾写 | 实际 |
+|------|------|------|
+| `AGENTS.md` / `CLAUDE.md` | `ssf_dim=12`、`nn.Linear(12, d_model)`、`12 MSE` | 36 |
+| 同上 | SSF 是 "12-dim chroma field" | 三粒度 × 12 = 36 维因果累积场 |
+| 同上 | LocalField 是 "sparse delta (threshold 0.15)" | 绝对值累积分布（v0.5） |
+| `ROADMAP.md` 顶部状态行 | 只写到 fix7 | 补 fix8 与 v0.5 a/b/c |
+
+#### 三、审查确认无问题的项
+
+- `stability` 用当前 bar 的音级直方图：符合 `_compute_stability` 的语义
+  （主音锚定度 + 分布集中度），不是缺陷。
+- `_ssf_from_func_id` 系列的 `ssf_dim=12` 默认值：作为模板定义仍正确，
+  36 维由调用方传入。
+- `harmony_to_ssf()` 返回 12 维：生产代码无调用点（仅定义 + 废弃提示），
+  属死代码，不影响一致性。
+- 版本号：最新 tag `v0.3.4`，`pyproject.toml` 为 `0.4.0`，符合开发分支状态。
+
+#### 四、测试
+
+- `tests/test_affect_wiring.py` 补 4 项：`_tonic_field_from_intervals`
+  的真实直方图、max 归一化、空输入中性回退、负音程取模（此前零覆盖）。
+- `tests/test_defaults_contract.py` 补 2 项轻量性契约 + 2 项 AST 解析改造。
+
+变异检验：`__init__.py` 退回顶层导入 converter → 2 项测试立即失败。
+
+验证：**392 passed / 45 skipped**（+6）；CI contracts 环境 22 passed；
+`compileall` 全通过。6 个失败仍仅因本地缺 `tensorboard`。
 
 ## 待实施
 

@@ -72,14 +72,15 @@ python scripts/train/run_curriculum_training.py \
 
 ### v0.3.3 Core Design
 
-**SSF (Sliding Scale Field)**: 12-dim tonic-anchored chroma field — three granularities (v0.3.3).
-- **TonicField**: section-level PC histogram (归一化, max=1.0)
-- **LocalField**: bar-level sparse delta from TonicField (threshold 0.15)
-- **BeatField**: beat-level SSF per Position token (v0.3.3 新增)
+**SSF (Sliding Scale Field)**: 三粒度 × 12 = **36-dim** tonic-anchored chroma field.
+v0.5 起改为**因果累积滑动场**（位置 t 只依赖 x[0..t]），见 docs/ARCHITECTURE.md。
+- **TonicField**: 段首→当前光标的累积概率分布（v0.5 起时值加权、概率归一化）
+- **LocalField**: 小节首→当前光标的累积概率分布（v0.5 起为绝对值，非 delta）
+- **BeatField**: 拍首→当前光标的累积概率分布（v0.3.3 新增）
 - Position 0 = tonic, position i = i semitones from tonic (equivalence classes mod 12)
 - Stored in LMDB as `v4:<file_id>:ssf` (key-mapped JSON, no sidecar files)
-- Injected via `ssf_proj: nn.Linear(12, d_model)` into hidden state
-- `SSFReconstructionHead`: d_model → 12 MSE regression (auxiliary task)
+- Injected via `ssf_proj: nn.Linear(36, d_model)` into hidden state
+- `SSFReconstructionHead`: d_model → 36 MSE regression (auxiliary task)
 
 **Func v3 (Functional Harmony)**: Sharp chord-tone templates + ratio test.
 - Templates: T(I)=pos[0,4,7], SD(IV)=pos[5,9,0], D(V)=pos[7,11,2], SDom(iv)=pos[5,8,0]
@@ -133,7 +134,7 @@ A1 (框架记忆) → A2 (动机提取) → A3 (统计画像) → B1 (硬约束)
 
 - **`chopinote_model/`** — Decoder-only Transformer:
   - `model.py` — MusicTransformer, 24 layers, 1.21B params, RoPE, **QK-Norm**, per-head scaling, **SSF field injection** (ssf_proj), **voice_embedding** (per-voice identity), **voice_bias** (same-voice/same-pos), **fig_embedding**, **cadence_embedding**, sec_bias (α/β/γ/δ), voice_count_embedding, measure_in_section_embedding, SectionPredictionHead, SSFReconstructionHead, weight tying, FP8 Linear, logit soft-capping.
-  - `config.py` — ModelConfig (vocab_size=606, use_ssf, ssf_dim=12, n_voice_ids=5, n_fig_types=12, n_cadence_types=6), TrainingConfig (FP8, Z-loss, EMA, dropout schedule, SSF loss weight)
+  - `config.py` — ModelConfig (vocab_size=606, use_ssf, ssf_dim=36, n_voice_ids=5, n_fig_types=12, n_cadence_types=6), TrainingConfig (FP8, Z-loss, EMA, dropout schedule, SSF loss weight)
   - `train.py` — Trainer: next_token + sec_type(CE) + key_head(MSE) + SSF_recon(MSE) + Z-loss. No chord loss.
   - `dataset.py` — TokenDataset, supports LMDB mode (`use_lmdb=True`) with numpy→torch fast path. Auto-loads sec/ssf/fig/func from LMDB. Lengths from LMDB (8 bytes per lookup).
   - `generate.py` — **UNCHANGED from v0.2.x** (待 v0.3.4 框架-内容分离重写).

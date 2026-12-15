@@ -47,11 +47,13 @@ python scripts/train/run_curriculum_training.py \
 
 ### v0.3.0 Core Design
 
-**SSF (Sliding Scale Field)**: 12-dim tonic-anchored chroma field replaces discrete key/chord tokens.
+**SSF (Sliding Scale Field)**: 三粒度 × 12 = **36-dim** tonic-anchored chroma field
+(TonicField 段级 / LocalField 小节级 / BeatField 拍级)，取代离散 key/chord token。
+v0.5 起为**因果累积滑动场**：位置 t 只依赖 x[0..t]。
 - Position 0 = tonic, position i = i semitones from tonic (equivalence classes mod 12)
-- TonicField (section-level) + LocalField (bar-level sparse delta)
-- Injected via `ssf_proj: nn.Linear(12, d_model)` into hidden state
-- `SSFReconstructionHead`: d_model → 12 MSE regression (auxiliary task)
+- TonicField 段级 / LocalField 小节级 / BeatField 拍级，三路均为「从本级边界累积到当前光标」的时值加权概率分布（v0.5）
+- Injected via `ssf_proj: nn.Linear(36, d_model)` into hidden state
+- `SSFReconstructionHead`: d_model → 36 MSE regression (auxiliary task)
 - chord_bias (γ/ε/ζ) removed — SSF field carries chroma information
 
 **Four-Voice Time Slicing**: SATB via `<Voice 0>~<Voice 3>` tokens.
@@ -85,7 +87,7 @@ A1 (框架记忆) → A2 (动机提取) → A3 (统计画像) → B1 (硬约束)
 - **`chopinote_model/`** — Decoder-only Transformer:
   - `model.py` — MusicTransformer, 24 layers, 1.21B params, RoPE, **QK-Norm**, per-head scaling, **SSF field injection** (ssf_proj), **voice_embedding** (per-voice identity), **voice_bias** (same-voice/same-pos), **fig_embedding**, **cadence_embedding**, sec_bias (α/β/γ/δ), voice_count_embedding, measure_in_section_embedding, SectionPredictionHead (key: 12-dim regression, type: 23-class), SSFReconstructionHead, weight tying, FP8 Linear, logit soft-capping.
     - **Removed** (v0.3.0): chord_embedding, chord_bias (γ/ε/ζ), ChordPredictionHead, `_compute_chord_bias`
-  - `config.py` — ModelConfig (vocab_size=606, use_ssf, ssf_dim=12, n_voice_ids=5, n_fig_types=12, n_cadence_types=6, n_func_types=5), TrainingConfig (FP8, Z-loss, EMA, dropout schedule, SSF loss weight)
+  - `config.py` — ModelConfig (vocab_size=606, use_ssf, ssf_dim=36, n_voice_ids=5, n_fig_types=12, n_cadence_types=6, n_func_types=5), TrainingConfig (FP8, Z-loss, EMA, dropout schedule, SSF loss weight)
   - `train.py` — Trainer: next_token + sec_type(CE) + key_head(MSE) + SSF_recon(MSE) + Z-loss. No chord loss.
   - `dataset.py` — TokenDataset, reads LMDB (v5) with `.sec.json`/`.ssf.json` sidecars as legacy fallback, collate_fn pads ssf_fields
   - `generate.py` — maintained Stage3 framework/content engine. It preserves full framework KV context and supplies SSF/function/section/voice/fig/cadence/duration side channels during decoding. Legacy `<Key>` and Chord/Inv generation APIs are removed or explicitly deprecated.
