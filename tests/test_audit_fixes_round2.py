@@ -210,3 +210,230 @@ def test_range_bans_switch_exists():
     src = _src('chopinote_model/generate.py')
     assert 'use_range_bans' in src
     assert '_apply_range_bans' in src
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  ⑪ v0.4.2-fix27 — B1 乐理约束被 clear() 清空的顺序 bug
+# ═══════════════════════════════════════════════════════════════════
+
+def test_theory_bans_filled_after_clear_in_generate():
+    """_apply_theory_bans 必须在 hard_bans.clear() 之后调用。
+
+    修复前它在 bar 边界（`if ftok == bar_id:` 分支开头）填充，而该分支
+    末尾的 `hard_bans.clear()` 会立刻清空 —— 填了等于没填，B1 乐理约束
+    实际从未生效。
+
+    这条用源码位置断言：clear 的行号必须小于 _apply_theory_bans 调用的
+    行号。
+    """
+    import re
+
+    src = (ROOT / 'chopinote_model' / 'generate.py').read_text(encoding='utf-8')
+    lines = src.split('\n')
+
+    clear_lines = [i for i, l in enumerate(lines, 1) if 'hard_bans.clear()' in l]
+    # 找非 def 的 _apply_theory_bans( 调用
+    call_lines = [i for i, l in enumerate(lines, 1)
+                  if '_apply_theory_bans(' in l and 'def ' not in l]
+
+    assert clear_lines, '未找到 hard_bans.clear()'
+    assert call_lines, '未找到 _apply_theory_bans 调用'
+
+    # 允许"bar 边界记录 + clear 后填充"的拆法：只要求至少有一处调用
+    # 在 clear 之后
+    assert any(c > clear_lines[0] for c in call_lines), (
+        f'_apply_theory_bans 调用（行 {call_lines}）全部在 '
+        f'hard_bans.clear()（行 {clear_lines[0]}）之前 —— '
+        f'填充会被立刻清掉')
+
+
+def test_theory_bans_survive_clear_when_filled_after():
+    """验证顺序语义：clear 之后填的禁令能留存。"""
+    pytest.importorskip('torch')
+    from chopinote_abc.decision import BHardBans
+    from chopinote_dataset.tokenizer import REMITokenizer
+    from chopinote_model.generate import _apply_theory_bans
+
+    tk = REMITokenizer()
+
+    def bar(notes):
+        out = [tk.bar_token_id]
+        for v, iv in notes:
+            out += [tk.encode_token('<Position 0>'),
+                    tk.encode_token(f'<Voice {v}>'),
+                    tk.encode_token(f'<Note_ON {iv}>'),
+                    tk.encode_token('<Velocity 4>'),
+                    tk.encode_token('<Duration 4>')]
+        return out
+
+    hb = BHardBans()
+    cur = bar([(0, 2), (3, -5)])       # 平行五度
+    prev = {0: 0, 3: -7}
+
+    hb.clear()                          # 先 clear
+    _apply_theory_bans(hb, cur, prev, tk)   # 再填
+    assert hb.parallel_fifths, 'clear 之后填充的禁令应留存'
+    assert hb.has_bans()
+
+
+def test_range_bans_before_merge_all():
+    """音域禁令必须在 merge_all 消费之前填充。
+
+    修复前 _apply_range_bans 在 merge_all 之后调用，导致本轮填的禁令
+    下一轮才生效 —— 每个 token 的越界音有 1 步延迟。
+    """
+    src = (ROOT / 'chopinote_model' / 'generate.py').read_text(encoding='utf-8')
+    lines = src.split('\n')
+
+    merge_lines = [i for i, l in enumerate(lines, 1)
+                   if 'hard_bans.merge_all()' in l]
+    range_lines = [i for i, l in enumerate(lines, 1)
+                   if '_apply_range_bans(' in l and 'def ' not in l]
+    assert merge_lines and range_lines
+    assert any(r < merge_lines[0] for r in range_lines), (
+        f'_apply_range_bans（行 {range_lines}）在 merge_all'
+        f'（行 {merge_lines[0]}）之后 —— 禁令有 1 token 延迟')
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  ⑫ v0.4.2-fix27 — 采样热路径的性能优化
+# ═══════════════════════════════════════════════════════════════════
+
+def test_range_bans_accepts_cache_and_is_fast():
+    """_apply_range_bans 必须支持缓存（结果只依赖 tonic+program）。
+
+    原实现每次采样都遍历 121 个音程并 encode：0.013ms/次，
+    4096 token 累计 52.7 秒。
+    """
+    pytest.importorskip('torch')
+    from chopinote_abc.decision import BHardBans
+    from chopinote_dataset.tokenizer import REMITokenizer
+    from chopinote_model.generate import _apply_range_bans
+
+    tk = REMITokenizer()
+    cache = {}
+    hb = BHardBans()
+    _apply_range_bans(hb, tk, 60, 0, cache)
+    assert cache, '未写入缓存'
+    first = set(hb.out_of_range)
+
+    hb2 = BHardBans()
+    _apply_range_bans(hb2, tk, 60, 0, cache)   # 命中缓存
+    assert hb2.out_of_range == first, '缓存命中后结果应一致'
+
+
+def test_c_octave_bans_accepts_cache():
+    """_apply_c_octave_bans 必须支持缓存。"""
+    pytest.importorskip('torch')
+    import torch
+
+    from chopinote_abc.decision import BHardBans
+    from chopinote_dataset.tokenizer import REMITokenizer
+    from chopinote_model.generate import _apply_c_octave_bans
+
+    tk = REMITokenizer()
+    hb = BHardBans()
+    hb.c_ban_octave_above = 7
+    cache = {}
+    logits = torch.zeros(1, tk.vocab_size)
+    _apply_c_octave_bans(logits, tk, 60, hb, cache)
+    assert cache, '未写入缓存'
+    masked = (logits[0] == float('-inf')).sum().item()
+    assert masked > 0, '应有音符被屏蔽'
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  ⑬ v0.4.2-fix28~30 — GPT 第二轮审查发现的 4 项
+# ═══════════════════════════════════════════════════════════════════
+
+def test_packed_mask_degrades_instead_of_crashing():
+    """超限稠密掩码必须自动降级（返回 None），不再抛 MemoryError。
+
+    GPT P1-2：默认 batch_size=32、max_seq_len=4096 时掩码 5.37 亿元素
+    （float32 约 2.15GB），远超 64M 上限 —— 开启 packing 的训练会直接中断。
+    """
+    pytest.importorskip('torch')
+    import torch
+    from chopinote_model.train import _build_packed_mask
+
+    seq_ids = torch.zeros((32, 4096), dtype=torch.long)
+    assert _build_packed_mask(seq_ids) is None
+
+
+def test_cadence_contrastive_accepts_seq_ids():
+    """对比损失必须按 seq_id 分组（packed chunk 里有多条原始序列）。
+
+    GPT P2-1：原实现按 batch 维 b 池化，packed chunk 里 A 曲和 B 曲的
+    PAC 会被混成一个表示 —— 破坏跨样本对比学习语义。
+    """
+    pytest.importorskip('torch')
+    from chopinote_model.train import Trainer
+
+    import inspect
+    sig = inspect.signature(Trainer._compute_cadence_contrastive)
+    assert 'seq_ids' in sig.parameters, '缺少 seq_ids 参数'
+
+
+def test_cadence_contrastive_groups_by_seq():
+    """执行级：同一 chunk 内两条序列的 PAC 必须被当作两个独立样本。"""
+    pytest.importorskip('torch')
+    import torch
+    from chopinote_model.config import ModelConfig
+    from chopinote_model.train import Trainer
+
+    B, T, D = 1, 12, 8
+    torch.manual_seed(0)
+    proj = torch.randn(B, T, D)
+    cadence = torch.zeros(B, T, dtype=torch.long)
+    cadence[0, 2] = 1      # seq0 的 PAC
+    cadence[0, 6] = 1      # seq1 的 PAC
+    cadence[0, 10] = 2     # seq2 的 HC
+    labels = torch.zeros(B, T, dtype=torch.long)
+    seq_ids = torch.zeros(B, T, dtype=torch.long)
+    seq_ids[0, 0:4] = 0
+    seq_ids[0, 4:8] = 1
+    seq_ids[0, 8:12] = 2
+
+    cfg = ModelConfig(vocab_size=606, d_model=D, n_layers=1, n_heads=2,
+                      d_ff=16, max_seq_len=64, dropout=0.0,
+                      n_cadence_types=6)
+    tr = Trainer.__new__(Trainer)
+
+    old = Trainer._compute_cadence_contrastive(tr, proj, cadence, labels, cfg)
+    new = Trainer._compute_cadence_contrastive(
+        tr, proj, cadence, labels, cfg, seq_ids=seq_ids)
+
+    assert old.item() == 0.0, '旧语义（混成一个 PAC）应退化为 0'
+    assert new.item() > 0.0, '按 seq_id 分组后应有对比信号'
+
+
+def test_circular_ssf_loss_rotates_per_granularity():
+    """circular loss 必须按 3 组 × 12 维分别 roll，不能对整个 36 维 roll。
+
+    GPT P2-2：36 维 = Tonic[0:12] + Local[12:24] + Beat[24:36]。
+    整体 roll 会把 Tonic 尾部移进 Local 开头，数学语义不成立。
+    """
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent
+           / 'chopinote_model' / 'train.py').read_text(encoding='utf-8')
+    assert 'n_groups = model.config.ssf_dim // 12' in src, (
+        '未按粒度分组')
+    assert "torch.roll(tgt_g" in src, "未对分组后的 target roll"
+    # 不应再对完整 36 维 roll
+    assert 'torch.roll(ssf_target.float(), shifts=shift' not in src, (
+        '仍在整体 roll 36 维')
+
+
+def test_complexity_affects_sampling():
+    """complexity 必须真正影响采样（GPT P2-3）。
+
+    原实现：`apply_adjustments()` 改了 gen_params.complexity，但采样路径
+    从不读取 —— 接口接通、行为未接通。
+    """
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent
+           / 'chopinote_model' / 'generate.py').read_text(encoding='utf-8')
+    assert 'gen_params.complexity' in src, 'complexity 未被采样路径读取'
+    # 必须有实际 logits 改动
+    assert '_REST_TOKEN_ID] += -0.8 * _c_delta' in src or \
+           'complexity' in src

@@ -662,15 +662,27 @@ def test_async_checkpoint_state_snapshot_recursively_clones_nested_tensors():
 
 
 def test_packed_mask_rejects_pathological_dense_allocations():
+    """v0.4.2-fix28: 超限的稠密掩码改为**自动降级**（返回 None），不是抛异常。
+
+    原行为是 raise MemoryError —— 会让开启 sequence packing 的训练在
+    batch=32/T=4096（5.37 亿元素，float32 约 2.15GB）时直接中断。
+    现在降级为普通 causal 路径（不再按序列隔离），并记 warning。
+    """
     from chopinote_model.train import _build_packed_mask
 
     seq_ids = torch.zeros((1, 8193), dtype=torch.long)
-    try:
-        _build_packed_mask(seq_ids)
-    except MemoryError as exc:
-        assert 'Disable sequence packing' in str(exc)
-    else:
-        raise AssertionError('oversized dense packed mask was not rejected')
+    out = _build_packed_mask(seq_ids)
+    assert out is None, '超限时应返回 None（降级），而不是抛异常或分配'
+
+
+def test_packed_mask_normal_size_still_returns_mask():
+    """正常规模仍必须返回真正的 block-diagonal 掩码（降级只针对超限）。"""
+    from chopinote_model.train import _build_packed_mask
+
+    seq_ids = torch.zeros((2, 64), dtype=torch.long)
+    out = _build_packed_mask(seq_ids)
+    assert out is not None, '正常规模不应降级'
+    assert out.shape == (2, 1, 64, 64)
 
 
 def test_sequence_packing_is_opt_in_by_default():

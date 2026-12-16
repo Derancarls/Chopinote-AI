@@ -4,7 +4,7 @@
 >
 > **当前状态 (2026-12-15)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X` 为活动开发分支。
 >
-> **v0.4.2 系列**（已完成，fix1~fix15）：fix1 修空槽凭空生成 Rest 的时值抢占；fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；fix3 修 position clamp 与 dramatic_curve 作用域；fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言；fix6 按全局一致性审查修 8 项并新增默认值契约测试；fix7 修四声部拆分的手别归属（单音不再一律 V0）；**fix8 预留和声色彩空间接口（零参数增量，旧 checkpoint 兼容）**；**fix9~fix11 把 SSF 改为因果累积滑动场**（三粒度 × 12 = 36 维，消除训练期信息泄露，训练/推理 parity 已验证）；fix12 完成 SSF 变化率 Δ 的无模型特征验证（推荐 lag=4）；**fix13 打通 AffectCalculator 的 12 个死参数**（此前 13 个里只有 temperature 生效）；**fix14 修动机变形按「段 × 段内阶段」规划**（此前 bar_in_section 写死 0 导致 5 策略表被完全绕过）；fix15 修掉 CI 连续三次红的 music21 依赖并完成全局一致性审查；**fix17 接上 B1 乐理硬约束**（此前 7 个字段填充点全为 0，平行五度/声部交叉/极端跳跃形同虚设）；**fix18 修 B2 自适应调节链路**（adjustments 恒为空）；**fix19 修 diversity 恒为 0.3**；**fix20 修两个数据标注脚本的 grid 16→32 遗留**（Position 只覆盖一半、把力度记号当成反复/跳转记号）；**fix21 修 SSF 三个缺陷**（转调后主音未换算、TonicField 不按段重置、缓存 key 只取头尾导致碰撞）；**fix22 补齐 SSF 测试盲区并把 O(T·N) 遍历优化为二分查找**（64 小节 2.51s → 1.03s）；**fix23 新增增量式 SSF 计算**（2048 token 逐步生成 203s → 0.61s，331x，但真实复杂度是 O(T·N) 而非 O(T)，已诚实标注）；**fix25/26 修 GPT 审查发现的 7 项**（段落侧信道未接、消融开关全失效、GPU-CPU 同步、缓存无界、变拍号、评分失败伪装、B1 音域死字段）。
+> **v0.4.2 系列**（已完成，fix1~fix15）：fix1 修空槽凭空生成 Rest 的时值抢占；fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；fix3 修 position clamp 与 dramatic_curve 作用域；fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言；fix6 按全局一致性审查修 8 项并新增默认值契约测试；fix7 修四声部拆分的手别归属（单音不再一律 V0）；**fix8 预留和声色彩空间接口（零参数增量，旧 checkpoint 兼容）**；**fix9~fix11 把 SSF 改为因果累积滑动场**（三粒度 × 12 = 36 维，消除训练期信息泄露，训练/推理 parity 已验证）；fix12 完成 SSF 变化率 Δ 的无模型特征验证（推荐 lag=4）；**fix13 打通 AffectCalculator 的 12 个死参数**（此前 13 个里只有 temperature 生效）；**fix14 修动机变形按「段 × 段内阶段」规划**（此前 bar_in_section 写死 0 导致 5 策略表被完全绕过）；fix15 修掉 CI 连续三次红的 music21 依赖并完成全局一致性审查；**fix17 接上 B1 乐理硬约束**（此前 7 个字段填充点全为 0，平行五度/声部交叉/极端跳跃形同虚设）；**fix18 修 B2 自适应调节链路**（adjustments 恒为空）；**fix19 修 diversity 恒为 0.3**；**fix20 修两个数据标注脚本的 grid 16→32 遗留**（Position 只覆盖一半、把力度记号当成反复/跳转记号）；**fix21 修 SSF 三个缺陷**（转调后主音未换算、TonicField 不按段重置、缓存 key 只取头尾导致碰撞）；**fix22 补齐 SSF 测试盲区并把 O(T·N) 遍历优化为二分查找**（64 小节 2.51s → 1.03s）；**fix23 新增增量式 SSF 计算**（2048 token 逐步生成 203s → 0.61s，331x，但真实复杂度是 O(T·N) 而非 O(T)，已诚实标注）；**fix25/26 修 GPT 审查发现的 7 项**（段落侧信道未接、消融开关全失效、GPU-CPU 同步、缓存无界、变拍号、评分失败伪装、B1 音域死字段）；**fix27 深度审查修 3 个顺序 bug + 2 个热路径性能问题**（乐理约束被 clear 清空→从未生效、音域约束有 1 token 延迟、program 不更新、热路径 121 次 encode→缓存+索引赋值）。
 >
 > v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
 >
@@ -1461,6 +1461,179 @@ TonicField 窗口覆盖全曲，所以仍随曲长超线性增长，但常数显
 新增 6 项测试（共 14 项）。变异检验：移除主音换算后，
 `test_cross_tonic_pitch_class_mapping_exact` 立即失败（原弱测试不会）。
 
+### v0.4.2-fix24 — 修复 CI 的 5 个失败（误用不存在的 self.tokenizer，已实施）
+
+上一次推送后 CI 的 full job 失败，5 个测试报
+`AttributeError: 'TokenDataset' object has no attribute 'tokenizer'`。
+
+根因：`TokenDataset` 从未在 `__init__` 里设置 `self.tokenizer`（各处都是
+临时创建 `REMITokenizer` 实例），而 fix21/fix23 想当然用了它。
+
+| 位置 | 后果 |
+|------|------|
+| `_section_start_bars_for` | 直接抛 `AttributeError` |
+| `_build_ssf_causal` | `getattr(...,None)` **静默退化**成默认值（grid=32、拍号 4/4）——`<TimeSig>` 识别实际从未生效 |
+
+修复：两处改为方法内部显式创建 tokenizer；补 3 个 `_Fake` 类缺失的方法。
+新增 2 条回归测试（AST 禁止运行时 `self.tokenizer`；裸对象上也能工作）。
+
+### v0.4.2-fix28~30 — GPT 第二轮审查：4 项（已实施）
+
+GPT 第二轮审查提出 5 条。逐条核实：**4 条成立**，1 条（P1-1 乐理禁令被
+clear 清空）已在 fix27 修复。
+
+#### ① P1-2 Sequence Packing 稠密掩码必然 OOM（已修）
+
+默认 `batch_size=32`、`max_seq_len=4096` 时，`_build_packed_mask` 构造的
+`B×T×T` 掩码是 **5.37 亿元素**（float32 约 2.15 GB），远超 64M 上限：
+
+| B | T | 元素数 | float32 |
+|---|---|--------|---------|
+| 8 | 4096 | 134.2M | 0.54 GB |
+| 16 | 4096 | 268.4M | 1.07 GB |
+| 32 | 4096 | 536.9M | 2.15 GB |
+
+原实现超限就 `raise MemoryError` —— 开启 packing 的训练直接中断。
+
+修复：**自动降级**（GPT 建议的方案）。超限时记 warning 并返回 `None`，
+调用方退回普通 causal 路径（`attention_mask=None`，模型走 `use_causal`
+的常规掩码）。代价是不再按序列隔离，日志中明确告知。
+
+真正的高效解法需要 varlen/block-sparse attention，但当前 attention 是
+加性稠密掩码实现的，那是一次大改，不在本轮范围。
+
+#### ② P2-1 Cadence 对比损失不按 seq 分组（已修）
+
+`_compute_cadence_contrastive` 按 batch 维 `b` 池化：
+
+```python
+for b in range(B):
+    for ctype in ...:
+        mask = valid[b] & (cadence_ids[b] == ctype)
+```
+
+packed chunk 里同一行含多条原始序列（seq_ids 0/1/2）→ A 曲的 PAC 和
+B 曲的 PAC 被混成一个表示，破坏跨样本对比学习语义。
+
+修复：加 `seq_ids` 参数，按 `(seq_id, ctype)` 分组池化；无 `seq_ids`
+时退化为原行为。实测：同一 chunk 两条序列的 PAC —— 旧实现 B=1 时只有
+1 个 PAC 表示、损失退化为 0；新实现分出 2 个 PAC + 1 个 HC，损失 0.79。
+
+#### ③ P2-2 Circular SSF Loss 循环维度错误（已修）
+
+36 维 = `TonicField[0:12] + LocalField[12:24] + BeatField[24:36]`。
+原实现对整个 36 维 `torch.roll` —— 会把 Tonic 尾部的音级移进 Local 开头。
+
+修复：**按 3 组 × 12 维分别 roll**，取各组内误差最小的 shift 再平均。
+实测：只有 Tonic 组转调 1 个半音时，分组 roll 得 0（正确识别为等价），
+整体 roll 得 0.0556（错误当成不同）。
+
+该开关默认 `False`，但启用前必须修对。
+
+#### ④ P2-3 complexity 参数无实际效果（已修）
+
+`GenerationParams.complexity` 只被 `apply_adjustments()` 修改，采样路径
+**从不读取** —— BFeedback 的 `adjustments['complexity'] = -0.2` 改了参数
+值但没有任何行为改变。这是典型的「接口接通、行为未接通」。
+
+修复：在 logits 偏置处接入。语义 `complexity ∈ [1,10]`、5 为中性：
+- 高（密集）→ 压低 Rest 与长时值（`<Duration 8/12/16>`）
+- 低（稀疏）→ 抬高 Rest 与长时值
+
+实测：`complexity=1` 时 Rest +0.64、长时值 +0.40；`complexity=10` 时
+Rest -0.80、长时值 -0.50；`5.0` 中性。只作用于 `state == 'start'`。
+
+#### 附带发现：GenerationParams 多个字段是死参数
+
+追查 complexity 时顺带统计了 `gen_params.<字段>` 在 `generate.py` 里的
+读取次数：
+
+| 字段 | 实际被读 |
+|------|---------|
+| `temperature` | 5 次 |
+| `top_k` | 0（走显式参数 `top_k`，但 `apply_adjustments` 改的是 `gen_params.top_k`，改了没人用）|
+| `rest_penalty` / `key_bias_strength` / `max_polyphony` / `complexity` / `lock_*` / `prog_switch_*` | 0 |
+
+即 `apply_adjustments()` 的 6 个 CLAMP 字段里，只有 `temperature` 真正
+生效。`complexity` 本轮已修，其余待定。
+
+#### 验证
+
+新增 6 项测试（`test_audit_fixes_round2.py` 22 项）+ 更新 1 项旧测试
+（`test_packed_mask_rejects_pathological_dense_allocations` 改为断言降级
+行为）。**486 passed / 45 skipped / 0 failed**。
+
+### v0.4.2-fix27 — 全局深度审查：3 个顺序 bug + 2 个热路径性能问题（已实施）
+
+不依赖测试、直接读代码路径挖出的问题。**之前所有测试都通过，但这些 bug
+真实存在**。
+
+#### ① B1 乐理约束被 clear() 清空 —— fix17 实际从未生效 ⚠️
+
+`fix17` 把 `_apply_theory_bans` 放在 bar 边界（`if ftok == bar_id:` 分支
+开头，行 1880），但**同一分支末尾**的 `hard_bans.clear()`（行 2054）会立刻
+把它清空：
+
+```
+bar 分支开始 → 填 parallel_fifths=2 → ... → clear() 清空 → continue
+                                                  ↑ 填了等于没填
+```
+
+实测验证：填充后 `parallel_fifths=2`、`has_bans()=True`；`clear()` 之后
+变回 0。**B1 乐理约束（平行五/八度、声部交叉、极端跳跃）从头到尾没生效过。**
+
+修复：bar 边界只记录 `_pending_theory = (tokens, prev_note_map)`，真正的
+填充移到 `clear()` 之后（行 2057）。
+
+#### ② 音域约束有 1 token 延迟
+
+`fix26` 加的 `_apply_range_bans` 在 `merge_all()` **之后**调用（行 2155 vs
+2136），而 `merge_all()` 才是消费禁令的地方。所以本轮填的禁令下一轮才生效
+—— 每个 token 的越界音有一步延迟，**约束实际失效**。
+
+修复：移到 `merge_all()` 之前。
+
+#### ③ `_current_program` 生成中不更新
+
+`fix26` 里我写的注释说「遇到新的 `<Program>` 会更新」，但实际只在循环外
+初始化一次。生成中换音色后，音域约束仍按初始音色算。
+
+修复：框架路径的 `PROGRAM` 分支里更新 `_current_program`。
+
+#### ④ 采样热路径的两个性能 bug
+
+| 函数 | 原耗时 | 问题 |
+|------|--------|------|
+| `_apply_range_bans` | 0.013ms/次 | 每次遍历 121 个音程并 encode |
+| `_apply_c_octave_bans` | **0.090ms/次** | 同上，且只在 C 层设了八度禁令时才走 |
+
+后者的量级：**4096 token 累计 370 秒（6 分钟）**。两者结果都只依赖
+`(tonic_midi, program/octave)`，完全可以缓存。
+
+修复：
+- 加 `(key) → set/token list` 缓存（前者 18x）
+- `_apply_c_octave_bans` 改用**索引赋值** `logits[0, tids] = -inf`
+  替代逐元素（实测 100 个 token：25.3ms → 2.6ms，10x）
+
+合计 `_apply_c_octave_bans` 从 0.090ms → 0.010ms（**9x**）。
+
+#### ⑤ 文档版本号缺口
+
+ROADMAP 缺 `v0.4.2-fix16` 和 `v0.4.2-fix24` 两个章节（git 里有、文档没有）。
+已补齐。**补文档时曾尝试整体重排 fix 章节顺序，结果误删了 fix2 的子章节
+（问题/解法/验证/代价）与「第四阶段」段** —— 已回退，改用「只插入不改动」
+的安全方式，并核对标题集合确认零丢失。
+
+#### 验证
+
+新增 4 项测试（`test_audit_fixes_round2.py` 17 项）：
+- `_apply_theory_bans` 必须在 `clear()` 之后调用（源码行号断言）
+- `clear()` 之后填充的禁令能留存（执行级验证）
+- `_apply_range_bans` 必须在 `merge_all()` 之前调用（源码行号断言）
+- 两个 ban 函数都支持缓存
+
+**480 passed / 45 skipped / 0 failed**。
+
 ### v0.4.2-fix25/26 — GPT 全局审查发现的 7 项问题（已实施）
 
 GPT 独立审查后提出 7 条，逐条实测核实，**全部成立**，且有 4 条是我此前
@@ -1812,6 +1985,24 @@ names}`，不存在的记号会全部塌缩成 `{3}`，比原来的硬编码更�
 - 端到端验证解析结果是 418~426 且解码回 `<Repeat ...>` / `<Jump ...>`
 - 固化「386..394 是 Dynamic」这一历史事实，防止被改回去
 - Position 覆盖完整 32 个
+
+### v0.4.2-fix16 — 版本号规范修正（已实施）
+
+分支上曾出现 `v0.5-a1/a2/a3/a4/b/c/d` 这组编号，违反 AGENTS.md 的版本号
+规范。映射（内容零改动，仅换标签）：
+
+| 原 | 现 |
+|----|----|
+| v0.5-a1 | v0.4.2-fix9 |
+| v0.5-a2 | v0.4.2-fix10 |
+| v0.5-a3 | v0.4.2-fix11 |
+| v0.5-a4 | v0.4.2-fix12 |
+| v0.5-b | v0.4.2-fix13 |
+| v0.5-c | v0.4.2-fix14 |
+| v0.5-d | v0.4.2-fix15 |
+
+同时把 docs/V0.5_PLAN.md 改名为 docs/OPTIMIZATION_PLAN.md，并对 8 个提交
+的提交信息做历史重写（tree 哈希前后一致，证明只改信息没改内容）。
 
 ### v0.4.2-fix17 — B1 乐理硬约束接线（此前完全空转，已实施）
 

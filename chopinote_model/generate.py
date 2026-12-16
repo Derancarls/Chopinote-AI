@@ -1852,6 +1852,12 @@ def _stage3_generate_once(
         # 取 seed 里出现的第一个音色；生成过程中遇到新的 <Program> 会更新。
         _current_program: int | None = (
             seed_programs[0] if seed_programs else None)
+        # v0.4.2-fix27: 音域禁令缓存 {(tonic_midi, program): set[int]}
+        _range_ban_cache: dict = {}
+        # v0.4.2-fix27: 待填的乐理禁令（bar 边界记录，clear() 之后填充）
+        _pending_theory = None
+        # v0.4.2-fix27: _apply_c_octave_bans 的缓存
+        _c_octave_cache: dict = {}
 
         fw_idx = 0
         total_fw = len(framework_tokens)
@@ -1861,19 +1867,20 @@ def _stage3_generate_once(
             fw_ts = tokenizer.decode_token(ftok)
 
             if ftok == bar_id:
-                # ── v0.4.2-fix17: B1 乐理硬约束（跨小节）────────────
-                # 此前 HardBans 的 7 个乐理字段（parallel_fifths /
-                # parallel_octaves / voice_crossing / extreme_leap /
-                # out_of_range / unresolved_leading_tone / contour_violation）
-                # 全部只有定义、没有任何填充点，merge_all() 遍历它们是空转。
-                # constraints.py 里早已实现这些检查且文档写明"B1 层使用"，
-                # 但生产代码从未调用——本次接上。
-                if (gen_params.use_theory_bans
-                        and prev_bar_note_map is not None
-                        and current_bar_tokens):
-                    _apply_theory_bans(
-                        hard_bans, current_bar_tokens,
-                        prev_bar_note_map, tokenizer, abc_logger)
+                # ── v0.4.2-fix27: 乐理约束改到 clear() 之后填充 ──────
+                #
+                # fix17 把 _apply_theory_bans 放在这里（bar 边界），但 bar 分支
+                # 末尾的 `hard_bans.clear()` 会立刻把它清空 —— 填了等于没填。
+                # 实测：填充后 parallel_fifths=2、has_bans()=True；clear() 之后
+                # 变回 0。B1 乐理约束因此**实际从未生效**。
+                #
+                # 现在这里只记录本小节的声部音符，真正的填充放到 clear()
+                # 之后（下面 `_pending_theory` 变量携带）。
+                if prev_bar_note_map is not None and current_bar_tokens:
+                    _pending_theory = (list(current_bar_tokens),
+                                       prev_bar_note_map)
+                else:
+                    _pending_theory = None
                 # 记录本小节的声部音符，供下一小节做跨小节检查
                 prev_bar_note_map = _extract_voice_last_notes(
                     current_bar_tokens, tokenizer)
@@ -2046,6 +2053,11 @@ def _stage3_generate_once(
                 pitch_tracker.feed(ftok)
                 hard_bans.clear()
                 hard_bans.ban_inactive_voices(voice_plan, tokenizer)
+                # v0.4.2-fix27: clear() 之后再填乐理禁令，否则立刻被清掉。
+                if (gen_params.use_theory_bans and _pending_theory):
+                    _tb_toks, _tb_prev = _pending_theory
+                    _apply_theory_bans(
+                        hard_bans, _tb_toks, _tb_prev, tokenizer, abc_logger)
 
                 fw_idx += 1
                 continue
@@ -2063,6 +2075,14 @@ def _stage3_generate_once(
                 uncached_tokens.append(ftok)
                 current_bar_tokens.append(ftok)
                 section_token_buffer.append(ftok)
+                # v0.4.2-fix27: 遇到新的 <Program> 时更新音域约束用的音色。
+                # 此前 _current_program 只在循环外初始化一次，生成过程中
+                # 换音色不会更新 —— 音域约束会一直按初始音色算。
+                if fw_ts.startswith(tokenizer.PROGRAM):
+                    try:
+                        _current_program = _parse_program(fw_ts)
+                    except Exception:  # noqa: BLE001
+                        pass
                 if fw_ts.startswith(tokenizer.POSITION):
                     try:
                         current_position_value = int(fw_ts.split(' ')[1].rstrip('>'))
@@ -2132,6 +2152,15 @@ def _stage3_generate_once(
                         content_mask[:, ids_tensor] = 0.0
                     logits = logits + content_mask
 
+                    # ── v0.4.2-fix27: 音域约束必须在 merge_all 之前填充 ──
+                    # 修复前这段代码在 merge_all 之后，导致本轮填充的禁令
+                    # 要到下一轮才被消费 —— 每个 token 的越界音有 1 步延迟，
+                    # 约束实际失效。
+                    if gen_params.use_range_bans:
+                        _apply_range_bans(
+                            hard_bans, tokenizer, current_tonic_midi,
+                            _current_program, _range_ban_cache)
+
                     if hard_bans.has_bans():
                         for bid in hard_bans.merge_all():
                             if 0 <= bid < logits.size(-1):
@@ -2143,17 +2172,8 @@ def _stage3_generate_once(
                                 logits[0, nid] = float('-inf')
 
                     _apply_c_octave_bans(
-                        logits, tokenizer, current_tonic_midi, hard_bans)
-
-                    # ── v0.4.2-fix26: B1 音域硬约束 ──────────────
-                    # HardBans.out_of_range 此前是死字段（有 setter 无调用），
-                    # 导致 B1 层可以自由生成超出乐器音域的音符，而
-                    # AGENTS.md 声称 B1 负责「声部音域」。
-                    # 用 GM_INSTRUMENT_RANGES + 当前主音换算成相对音程区间。
-                    if gen_params.use_range_bans:
-                        _apply_range_bans(
-                            hard_bans, tokenizer, current_tonic_midi,
-                            _current_program)
+                        logits, tokenizer, current_tonic_midi, hard_bans,
+                        _c_octave_cache)
 
                     # ── v0.4.1: ABC 模块 logits 偏置（默认 off）──────
                     # 只在 start / note_pending 状态注入：其余状态的合法
@@ -2197,6 +2217,29 @@ def _stage3_generate_once(
                         for did in _LONG_DUR_IDS:
                             if 0 <= did < logits.size(-1):
                                 logits[0, did] += _long_dur_bias
+
+                    # ── v0.4.2-fix30: complexity 参数接线 ─────────────
+                    #
+                    # `GenerationParams.complexity` 此前只被
+                    # `apply_adjustments()` 修改、**从未被采样路径读取**
+                    # —— BFeedback 的 `adjustments['complexity'] = -0.2`
+                    # 改了参数值但没有任何效果（GPT 审查发现）。
+                    #
+                    # 语义：complexity ∈ [1, 10]，5 为中性。
+                    #   - 高 → 更密集：降低 Rest 概率、偏好短时值
+                    #   - 低 → 更稀疏：提高 Rest 概率、偏好长时值
+                    # 只作用于 start 状态（合法集合含 Rest/Duration）。
+                    if gen_params.complexity != 5.0 and state == 'start':
+                        _c = max(1.0, min(10.0, float(gen_params.complexity)))
+                        _c_delta = (_c - 5.0) / 5.0        # [-0.8, 1.0]
+                        if 0 <= _REST_TOKEN_ID < logits.size(-1):
+                            # 高复杂度 → 压低 Rest（负偏置），低复杂度 → 抬高
+                            logits[0, _REST_TOKEN_ID] += -0.8 * _c_delta
+                        if _LONG_DUR_IDS:
+                            # 高复杂度 → 压低长时值，低复杂度 → 抬高
+                            for did in _LONG_DUR_IDS:
+                                if 0 <= did < logits.size(-1):
+                                    logits[0, did] += -0.5 * _c_delta
 
                     # ── v0.4.2-fix13: AffectBias 12 参数接线 ────────────
                     # 这些参数此前算完就扔（13 个里只有 temperature 生效）。
@@ -2438,24 +2481,41 @@ def _content_ids_for_state(tokenizer, state: str) -> set[int]:
     return set()
 
 
-def _apply_c_octave_bans(logits, tokenizer, tonic_midi: int, hard_bans):
-    """Mask Note_ON intervals outside persistent C-layer octave limits."""
+def _apply_c_octave_bans(logits, tokenizer, tonic_midi: int, hard_bans,
+                         cache: dict | None = None):
+    """Mask Note_ON intervals outside persistent C-layer octave limits.
+
+    v0.4.2-fix27: 加缓存。原实现每次采样都遍历 121 个音程并 encode ——
+    实测 0.090ms/次，4096 token 累计 370 秒。结果只依赖
+    (tonic_midi, high, low)，可以缓存。
+    """
     high = getattr(hard_bans, 'c_ban_octave_above', None)
     low = getattr(hard_bans, 'c_ban_octave_below', None)
     if high is None and low is None:
         return
-    for interval in range(-60, 61):
-        midi = tonic_midi + interval
-        octave = midi // 12 - 1
-        banned = (
-            (high is not None and octave >= high)
-            or (low is not None and octave <= low)
-        )
-        if not banned:
-            continue
-        tid = tokenizer.encode_token(f'<Note_ON {interval}>')
-        if 0 <= tid < logits.size(-1):
-            logits[0, tid] = float('-inf')
+
+    ck = (tonic_midi, high, low)
+    banned_tids = cache.get(ck) if cache is not None else None
+    if banned_tids is None:
+        banned_tids = []
+        for interval in range(-60, 61):
+            midi = tonic_midi + interval
+            octave = midi // 12 - 1
+            banned = (
+                (high is not None and octave >= high)
+                or (low is not None and octave <= low)
+            )
+            if not banned:
+                continue
+            tid = tokenizer.encode_token(f'<Note_ON {interval}>')
+            if 0 <= tid < logits.size(-1):
+                banned_tids.append(tid)
+        if cache is not None:
+            cache[ck] = banned_tids
+
+    # 索引赋值比逐元素快 ~10x（实测 100 个 token：25.3ms → 2.6ms）
+    if banned_tids:
+        logits[0, banned_tids] = float('-inf')
 
 
 def _extract_current_contour(tokens: list[int], tokenizer) -> list[int] | None:
@@ -2502,7 +2562,8 @@ def _extract_voice_last_notes(bar_tokens: list[int],
 
 
 def _apply_range_bans(hard_bans, tokenizer, tonic_midi: int = 60,
-                      program: int | None = None) -> None:
+                      program: int | None = None,
+                      cache: dict | None = None) -> None:
     """把超出乐器音域的 Note_ON 加进 HardBans.out_of_range（v0.4.2-fix26）。
 
     `HardBans.out_of_range` 之前一直是死字段：字段声明了、`add_out_of_range()`
@@ -2523,17 +2584,24 @@ def _apply_range_bans(hard_bans, tokenizer, tonic_midi: int = 60,
     if rmin <= 0 and rmax >= 127:
         return                              # 无约束
 
-    # 允许的相对音程区间 = [rmin - tonic, rmax - tonic]，再与词表范围求交
-    lo_iv = max(-60, rmin - tonic_midi)
-    hi_iv = min(60, rmax - tonic_midi)
-
-    banned = set()
-    for iv in range(-60, 61):
-        if iv < lo_iv or iv > hi_iv:
-            try:
-                banned.add(tokenizer.encode_token(f'<Note_ON {iv}>'))
-            except Exception:  # noqa: BLE001
-                continue
+    # v0.4.2-fix27: 结果只依赖 (tonic_midi, program)，缓存起来。
+    # 此前每次采样都重新遍历 121 个音程并 encode —— 实测 0.013ms/次，
+    # 4096 token 的曲子累计 52.7 秒，纯浪费。
+    ck = (tonic_midi, prog)
+    banned = cache.get(ck) if cache is not None else None
+    if banned is None:
+        # 允许的相对音程区间 = [rmin - tonic, rmax - tonic]，再与词表求交
+        lo_iv = max(-60, rmin - tonic_midi)
+        hi_iv = min(60, rmax - tonic_midi)
+        banned = set()
+        for iv in range(-60, 61):
+            if iv < lo_iv or iv > hi_iv:
+                try:
+                    banned.add(tokenizer.encode_token(f'<Note_ON {iv}>'))
+                except Exception:  # noqa: BLE001
+                    continue
+        if cache is not None:
+            cache[ck] = banned
     if banned:
         hard_bans.add_out_of_range(banned)
 

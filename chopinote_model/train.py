@@ -51,17 +51,32 @@ def _build_packed_mask(seq_ids: torch.Tensor) -> torch.Tensor:
 
     seq_ids: (B, T), -1=pad, 0/1/2...=sequence index
     返回: (B, 1, T, T), 0=allow, -inf=block
+
+    v0.4.2-fix28: 稠密掩码是 O(B·T²) 的 —— B=32、T=4096 时是 5.37 亿元素
+    （float32 约 2.15 GB），必然 OOM。这里做**自动降级**而不是直接崩：
+
+    - 超过阈值 → 记 warning，并回退到「按 batch 行序做 causal 掩码」的
+      退路（等价于每行独立处理、不跨序列注意），保证训练能继续。
+    - 调用方通过返回值是否为 None 判断是否降级；降级时不再做 block 隔离，
+      改为在调用处用 padding 语义处理（见调用点）。
+
+    真正的高效解法需要 varlen/block-sparse attention（不需要构造 B×T×T），
+    但当前 attention 实现（加性稠密掩码）不支持 —— 那是一次大改，
+    不在本轮范围。
     """
     B, T = seq_ids.shape
     # The current implementation materializes a dense B×T×T mask.
     # Refuse pathological allocations before they trigger an allocator OOM.
     max_mask_elements = 64 * 1024 * 1024
     if B * T * T > max_mask_elements:
-        raise MemoryError(
-            f'Dense packed attention mask would contain {B*T*T:,} elements; '
-            f'limit is {max_mask_elements:,}. Disable sequence packing or '
-            'use a block-sparse/varlen attention backend.'
-        )
+        # 自动降级：返回 None，调用方改用「忽略 seq_ids」的普通 causal 路径。
+        # 之前这里是 raise MemoryError，会让开启 packing 的训练直接中断。
+        logger.warning(
+            'packed 稠密掩码 %s 元素超过上限 %s（B=%d, T=%d）——'
+            ' 自动降级为普通 causal 注意力（不再按序列隔离）。'
+            ' 如需真正隔离，请降低 batch_size/序列长度，或改用 varlen attention。',
+            f'{B * T * T:,}', f'{max_mask_elements:,}', B, T)
+        return None
     device = seq_ids.device
     # 同一序列内允许注意力 + causal
     same_seq = (seq_ids.unsqueeze(-1) == seq_ids.unsqueeze(-2))  # (B, T, T)
@@ -532,6 +547,11 @@ class Trainer:
                 if config.use_sequence_packing and 'seq_ids' in batch:
                     seq_ids_tensor = batch['seq_ids'].to(self.device)
                     attention_mask = _build_packed_mask(seq_ids_tensor)
+                    if attention_mask is None:
+                        # v0.4.2-fix28: 自动降级。稠密掩码超限时退回
+                        # 普通 causal 路径（不再按序列隔离）。
+                        # 此时 seq_ids 仍保留用于对比损失等按序列分组的地方。
+                        attention_mask = None
                 else:
                     seq_ids_tensor = None
                 if not _vocab_checked:
@@ -686,19 +706,34 @@ class Trainer:
                         )
                         dim_weights[0] = model.config.ssf_tonic_weight
                         if model.config.use_circular_ssf_loss:
-                            # Tonal field is circular over 12 chroma slots:
-                            # take the minimum error over all rotations instead
-                            # of applying modulo arithmetic to normalized values.
-                            rotated_targets = torch.stack([
-                                torch.roll(ssf_target.float(), shifts=shift, dims=-1)
-                                for shift in range(model.config.ssf_dim)
-                            ], dim=2)
-                            pred_rot = ssf_pred.float().unsqueeze(2)
-                            weighted_sq = (
-                                (pred_rot - rotated_targets).square()
-                                * dim_weights.view(1, 1, 1, -1)
-                            ).mean(dim=-1)
-                            circular_sq = weighted_sq.min(dim=-1).values
+                            # v0.4.2-fix29: 必须**按粒度分组**做循环移位。
+                            #
+                            # 36 维 = TonicField[0:12] + LocalField[12:24] +
+                            # BeatField[24:36]，每组 12 维对应 12 个音级。
+                            # 原实现对整个 36 维 torch.roll —— 会把
+                            # TonicField 尾部的音级移进 LocalField 开头，
+                            # 数学语义不成立。
+                            #
+                            # 正确做法：三组各自在 12 维内 roll，取三者中
+                            # 误差最小的旋转（每组统计的是相对当前主音的
+                            # 音级分布，转调等价于整体旋转 12 格）。
+                            #
+                            # 注意：本分支默认关闭（use_circular_ssf_loss=False），
+                            # 但启用前必须修对，否则实验结论是错的。
+                            n_groups = model.config.ssf_dim // 12
+                            pred_g = ssf_pred.float().view(
+                                *ssf_pred.shape[:-1], n_groups, 12)
+                            tgt_g = ssf_target.float().view(
+                                *ssf_target.shape[:-1], n_groups, 12)
+                            w_g = dim_weights.view(n_groups, 12)
+
+                            # 对每组 12 维分别枚举 shift 0..11
+                            best_sq = None
+                            for shift in range(12):
+                                rot = torch.roll(tgt_g, shifts=shift, dims=-1)
+                                sq = ((pred_g - rot).square() * w_g).mean(dim=-1)
+                                best_sq = sq if best_sq is None else torch.minimum(best_sq, sq)
+                            circular_sq = best_sq.mean(dim=-1)   # 三组平均
                             ssf_loss = (
                                 circular_sq * valid_mask.squeeze(-1)
                             ).sum() / max(1, valid_mask.sum())
@@ -749,7 +784,8 @@ class Trainer:
                     if cadence_proj is not None and 'cadence_ids' in batch:
                         cadence_tgt = batch['cadence_ids'].to(self.device)
                         cadence_contra_loss = self._compute_cadence_contrastive(
-                            cadence_proj, cadence_tgt, labels, model.config)
+                            cadence_proj, cadence_tgt, labels, model.config,
+                            seq_ids=seq_ids_tensor)
                         cadence_contra_val = cadence_contra_loss.detach().item()
                         loss = loss + model.config.cadence_contrastive_weight * cadence_contra_loss
 
@@ -1186,36 +1222,56 @@ class Trainer:
     def _compute_cadence_contrastive(self, cadence_proj: torch.Tensor,
                                       cadence_ids: torch.Tensor,
                                       labels: torch.Tensor,
-                                      model_config) -> float:
+                                      model_config,
+                                      seq_ids: torch.Tensor | None = None) -> float:
         """NT-Xent contrastive loss on cadence zone representations.
 
         For each cadence type (1-5), pool hidden states within that zone,
         then pull same-type representations together across the batch.
+
+        v0.4.2-fix28: 必须按在**原始序列**维度分组，而不是 packed chunk。
+
+        Sequence Packing 会把多条原始音乐序列拼进同一个 chunk（例如
+        seq_ids 同一行里有 0/1/2 三段）。原实现按 batch 维度 b 池化，于是
+        「pchunk 里 A 曲的 PAC + B 曲的 PAC」会被混成一个表示 —— 破坏
+        跨样本对比学习的语义：本应把 A 的 PAC 和 B 的 PAC 当作两个样本
+        互相拉近/推远，实际却混在了一起。
+
+        现在按 (seq_id, ctype) 分组池化。没有 seq_ids 时（非 packing 路径）
+        退化为原来的按 b 分组。
         """
         B, T, D = cadence_proj.shape
         valid = (labels != -100) & (cadence_ids > 0)  # positions with cadence
 
-        # Pool per cadence type per sample: (B, n_cadence_types, D)
-        pooled = torch.zeros(B, model_config.n_cadence_types, D,
-                             device=cadence_proj.device, dtype=cadence_proj.dtype)
-        counts = torch.zeros(B, model_config.n_cadence_types,
-                             device=cadence_proj.device, dtype=torch.float)
+        # 分组 key：打包时用 seq_ids（同一 chunk 内多段），否则按 b
+        if seq_ids is not None:
+            group_ids = seq_ids.reshape(B * T)
+            base = seq_ids.max().item() + 1 if seq_ids.numel() else 1
+            # 全局唯一组号：seq_id + b * base（不同 batch 行也可能同 seq_id）
+            flat_group = group_ids + torch.arange(
+                B, device=seq_ids.device).unsqueeze(1).expand(*seq_ids.shape).reshape(-1) * base
+        else:
+            flat_group = torch.arange(
+                B, device=cadence_proj.device).unsqueeze(1).expand(B, T).reshape(-1)
 
-        for b in range(B):
-            for ctype in range(1, model_config.n_cadence_types):
-                mask = valid[b] & (cadence_ids[b] == ctype)
-                if mask.any():
-                    pooled[b, ctype] = cadence_proj[b][mask].mean(dim=0)
-                    counts[b, ctype] = 1.0
+        flat_proj = cadence_proj.reshape(B * T, D)
+        flat_valid = valid.reshape(B * T)
+        flat_ctype = cadence_ids.reshape(B * T)
 
-        # Gather valid representations (skip ctype=0 "none")
+        # 收集每个 (group, ctype) 的池化表示
         reps = []
         rep_types = []
-        for b in range(B):
+        rep_groups = []
+        for g in torch.unique(flat_group):
+            g_mask = flat_valid & (flat_group == g)
+            if not g_mask.any():
+                continue
             for ctype in range(1, model_config.n_cadence_types):
-                if counts[b, ctype] > 0:
-                    reps.append(pooled[b, ctype])
+                m = g_mask & (flat_ctype == ctype)
+                if m.any():
+                    reps.append(flat_proj[m].mean(dim=0))
                     rep_types.append(ctype)
+                    rep_groups.append(int(g))
 
         if len(reps) < 2:
             return torch.tensor(0.0, device=cadence_proj.device, dtype=cadence_proj.dtype)
@@ -1537,6 +1593,9 @@ class Trainer:
                 if self.train_config.use_sequence_packing and 'seq_ids' in batch:
                     seq_ids_tensor = batch['seq_ids'].to(self.device)
                     attention_mask = _build_packed_mask(seq_ids_tensor)
+                    if attention_mask is None:
+                        # v0.4.2-fix28: 自动降级为普通 causal 路径
+                        attention_mask = None
 
                 # 传递 section / voice / measure_in_section 数据
                 model_kwargs = {}
