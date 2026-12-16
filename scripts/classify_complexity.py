@@ -39,7 +39,15 @@ TONIC_PC = {
     'Ab': 8, 'A': 9, 'A#': 10, 'Bb': 10, 'B': 11, 'Cb': 11,
 }
 
-GRID_SIZE = 16
+# grid_size 只界定 Position/Duration 的词表上界（v0.4.2 起为 32）。
+# 它**不是**小节容量——每小节实际多少帧由拍号决定
+# (REMITokenizer.bar_capacity)。这里曾硬编码 16，导致 grid 扩到 32 之后：
+#   - Position 区间只覆盖 0..15，第 16 帧之后的音全部丢失
+#   - Duration 桶只有 16 个，实际有 32
+#   - 溢出判断拿 16 当小节容量，对 4/4 恰好对、对其他拍号全错
+# 现在统一从 tokenizer 取，不再有第二份事实源。
+GRID_SIZE = REMITokenizer().grid_size          # 词表上界（Position/Duration）
+MAX_BAR_CAPACITY = 32                          # 最长拍号（4/2）的小节帧数
 
 # ── 全局 Token ID 范围 (在 _init_lookups 中初始化) ──
 _BAR_ID = 4  # 固定: PAD=0, BOS=1, EOS=2, MASK=3, Bar=4
@@ -52,12 +60,15 @@ _DUR_VALUES = None     # tid → int duration value
 _VOICE_MIN = _VOICE_MAX = 0
 _VOICE_VALUES = None   # tid → int voice index
 _TONIC_IDS = None      # set of tonic token IDs
+_bar_capacity_limit = MAX_BAR_CAPACITY   # 当前曲目的单小节帧上限（按拍号更新）
+_TIMESIG_VALUES = None   # tid → 小节帧数（十六分音符格数）
 _TONIC_NAME = None     # tid → str tonic name
 _PROG_MIN = _PROG_MAX = 0
 
 
 def _init_lookups():
     """预计算 token ID 范围，加速扫描。"""
+    global _TIMESIG_VALUES
     global _POS_MIN, _POS_MAX, _POS_VALUES
     global _NOTE_ON_MIN, _NOTE_ON_MAX, _NOTE_ON_VALUES
     global _DUR_MIN, _DUR_MAX, _DUR_VALUES
@@ -65,15 +76,29 @@ def _init_lookups():
     global _TONIC_IDS, _TONIC_NAME
     global _PROG_MIN, _PROG_MAX
 
-    t = REMITokenizer(GRID_SIZE, 8)
+    t = REMITokenizer(GRID_SIZE, 8)   # GRID_SIZE 已取自 tokenizer 默认值
     vocab_size = t.vocab_size
 
-    # Position: <Position 0> .. <Position 15>
+    # Position: <Position 0> .. <Position GRID_SIZE-1>
     _POS_VALUES = [-1] * vocab_size
     pos_ids = [t.encode_token(f'<Position {i}>') for i in range(GRID_SIZE)]
     _POS_MIN, _POS_MAX = min(pos_ids), max(pos_ids)
     for i, tid in enumerate(pos_ids):
         _POS_VALUES[tid] = i
+
+    # TimeSig: <TimeSig N/D> → 该拍号下的小节帧数。
+    # 用于把「本小节时值是否溢出」判断做准：4/4 是 16、6/4 是 24、4/2 是 32。
+    # 找不到拍号时退回 MAX_BAR_CAPACITY（不会低估任何拍号）。
+    _TIMESIG_VALUES = {}
+    for sig in ('4/4','3/4','2/4','6/8','9/8','12/8','5/4','6/4',
+                '4/2','3/8','7/8','3/2','2/2','12/16'):
+        try:
+            tid = t.encode_token(f'<TimeSig {sig}>')
+            cap = t.bar_capacity(sig)
+            if tid is not None and tid != t.encode_token('<MASK>'):
+                _TIMESIG_VALUES[tid] = cap
+        except Exception:  # noqa: BLE001
+            continue
 
     # Note_ON: <Note_ON -60> .. <Note_ON +60>
     _NOTE_ON_VALUES = [0] * vocab_size
@@ -82,7 +107,7 @@ def _init_lookups():
     for i, tid in enumerate(note_ids):
         _NOTE_ON_VALUES[tid] = i - 60  # interval value
 
-    # Duration: <Duration 1> .. <Duration 16>
+    # Duration: <Duration 1> .. <Duration GRID_SIZE>
     _DUR_VALUES = [-1] * vocab_size
     dur_ids = [t.encode_token(f'<Duration {d}>') for d in range(1, GRID_SIZE + 1)]
     _DUR_MIN, _DUR_MAX = min(dur_ids), max(dur_ids)
@@ -319,6 +344,10 @@ def process_file(fpath: str) -> dict:
 
     # 扫描
     for tid in ids:
+        # ── TimeSig：按拍号更新本曲的小节帧上限 ──
+        if _TIMESIG_VALUES and tid in _TIMESIG_VALUES:
+            _bar_capacity_limit = _TIMESIG_VALUES[tid]
+
         # ── Bar ──
         if tid == _BAR_ID:
             n_bars += 1
@@ -343,7 +372,10 @@ def process_file(fpath: str) -> dict:
             n_dur_events += 1
             dur_val = _DUR_VALUES[tid]
             total_durations += 1
-            if cum_dur + dur_val > GRID_SIZE + 2:
+            # v0.4.2-fix20: 溢出判断必须用小节容量，不是词表上界。
+            # 4/4 恰好是 16、6/4 是 24、4/2 是 32 —— 拿 grid_size 当容量
+            # 只有在 4/4 上碰巧正确。
+            if cum_dur + dur_val > _bar_capacity_limit:
                 overflows += 1
             cum_dur += dur_val
             dur_values.append(dur_val)

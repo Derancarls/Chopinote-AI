@@ -21,6 +21,8 @@ from typing import Optional
 
 import numpy as np
 
+from chopinote_dataset.tokenizer import REMITokenizer
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 logging.basicConfig(
@@ -56,11 +58,68 @@ MIN_SECTION_BARS = 6
 MAX_SECTION_BARS = 48     # 最长段落（超过会强制分段）
 BOUNDARY_THRESHOLD = 0.6   # 调低: 终止式更少, 允许 Tier 3 信号起效
 
-# Token IDs
-BAR_TID = 4
-POSITION_TIDS = set(range(5, 21))
-REPEAT_TIDS = {386, 387, 388, 389}   # Repeat start/end/volta
-JUMP_TIDS = {390, 391, 392, 393, 394}  # da_capo, dal_segno, segno, coda, fine
+# ── Token ID：一律从 tokenizer 取，禁止硬编码整数 ──
+#
+# 这里曾经写死 BAR_TID=4 / POSITION_TIDS=range(5,21) / REPEAT_TIDS={386..389}
+# / JUMP_TIDS={390..394}，全部是 grid=16 时代的 ID。v0.4.2 把 grid 扩到 32
+# 之后这些 ID 全部位移，实测它们的真实含义是：
+#
+#   386 → <Dynamic p>     390 → <Dynamic ff>
+#   387 → <Dynamic mp>    391 → <Dynamic fff>
+#   388 → <Dynamic mf>    392 → <Dynamic ffff>
+#   389 → <Dynamic f>     393 → <Dynamic sfz>
+#                         394 → <Dynamic sfp>
+#
+# 也就是说段落划分会把「这里有个 forte」当成「这里有个反复记号」，
+# 而段落标注是 section-aware attention (α/β/γ/δ) 的输入。
+#
+# 现在全部改为 encode_token 动态解析；找不到的记号退化为空集合，
+# 不会静默地用错 ID。
+_TK = REMITokenizer()
+
+
+def _tid(name: str) -> int | None:
+    """安全解析单个 token 名。
+
+    注意：`encode_token` 对**未知 token 不会抛异常**，而是记一条 warning
+    并返回 `<MASK>`(=3)。直接用它拼集合会把 MASK 当成真实记号 —— 那比
+    原来的硬编码更糟（会对每一处 MASK 都触发边界信号）。
+    所以这里先查词表确认存在，再取值。
+    """
+    try:
+        tid = _TK.encode_token(name)
+    except Exception:  # noqa: BLE001
+        return None
+    # encode_token 未知时静默返回 MASK，用它做哨兵排除
+    if tid == _TK.encode_token('<MASK>'):
+        try:
+            if _TK.decode_token(tid) != name:
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+    return tid
+
+
+def _tids(*names: str) -> set[int]:
+    """安全解析一组 token 名，忽略不存在的。"""
+    return {t for t in (_tid(n) for n in names) if t is not None}
+
+
+BAR_TID = _TK.bar_token_id
+POSITION_TIDS = _tids(*[f'<Position {i}>' for i in range(_TK.grid_size)])
+
+# 谱面结构记号（v0.4.2-fix20）：按**词表里的真实名字**解析。
+# 实测词表为：
+#   <Repeat start> 418 / <Repeat end> 419
+#   <Repeat volta_1> 420 / <Repeat volta_2> 421
+#   <Jump da_capo> 422 / <Jump dal_segno> 423
+#   <Jump segno> 424 / <Jump coda> 425 / <Jump fine> 426
+# 原代码写死 {386..389}/{390..394}，在 grid=32 词表里实际是
+# <Dynamic p> ~ <Dynamic sfp> —— 把力度记号当成了反复/跳转记号。
+REPEAT_TIDS = _tids('<Repeat start>', '<Repeat end>',
+                    '<Repeat volta_1>', '<Repeat volta_2>')
+JUMP_TIDS = _tids('<Jump da_capo>', '<Jump dal_segno>', '<Jump segno>',
+                  '<Jump coda>', '<Jump fine>')
 
 
 def _find_bar_boundaries(tokens: list[int]) -> list[int]:

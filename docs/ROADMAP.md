@@ -4,7 +4,7 @@
 >
 > **当前状态 (2026-12-15)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X` 为活动开发分支。
 >
-> **v0.4.2 系列**（已完成，fix1~fix15）：fix1 修空槽凭空生成 Rest 的时值抢占；fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；fix3 修 position clamp 与 dramatic_curve 作用域；fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言；fix6 按全局一致性审查修 8 项并新增默认值契约测试；fix7 修四声部拆分的手别归属（单音不再一律 V0）；**fix8 预留和声色彩空间接口（零参数增量，旧 checkpoint 兼容）**；**fix9~fix11 把 SSF 改为因果累积滑动场**（三粒度 × 12 = 36 维，消除训练期信息泄露，训练/推理 parity 已验证）；fix12 完成 SSF 变化率 Δ 的无模型特征验证（推荐 lag=4）；**fix13 打通 AffectCalculator 的 12 个死参数**（此前 13 个里只有 temperature 生效）；**fix14 修动机变形按「段 × 段内阶段」规划**（此前 bar_in_section 写死 0 导致 5 策略表被完全绕过）；fix15 修掉 CI 连续三次红的 music21 依赖并完成全局一致性审查；**fix17 接上 B1 乐理硬约束**（此前 7 个字段填充点全为 0，平行五度/声部交叉/极端跳跃形同虚设）；**fix18 修 B2 自适应调节链路**（adjustments 恒为空）；**fix19 修 diversity 恒为 0.3**。
+> **v0.4.2 系列**（已完成，fix1~fix15）：fix1 修空槽凭空生成 Rest 的时值抢占；fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；fix3 修 position clamp 与 dramatic_curve 作用域；fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言；fix6 按全局一致性审查修 8 项并新增默认值契约测试；fix7 修四声部拆分的手别归属（单音不再一律 V0）；**fix8 预留和声色彩空间接口（零参数增量，旧 checkpoint 兼容）**；**fix9~fix11 把 SSF 改为因果累积滑动场**（三粒度 × 12 = 36 维，消除训练期信息泄露，训练/推理 parity 已验证）；fix12 完成 SSF 变化率 Δ 的无模型特征验证（推荐 lag=4）；**fix13 打通 AffectCalculator 的 12 个死参数**（此前 13 个里只有 temperature 生效）；**fix14 修动机变形按「段 × 段内阶段」规划**（此前 bar_in_section 写死 0 导致 5 策略表被完全绕过）；fix15 修掉 CI 连续三次红的 music21 依赖并完成全局一致性审查；**fix17 接上 B1 乐理硬约束**（此前 7 个字段填充点全为 0，平行五度/声部交叉/极端跳跃形同虚设）；**fix18 修 B2 自适应调节链路**（adjustments 恒为空）；**fix19 修 diversity 恒为 0.3**；**fix20 修两个数据标注脚本的 grid 16→32 遗留**（Position 只覆盖一半、把力度记号当成反复/跳转记号）。
 >
 > v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
 >
@@ -1389,6 +1389,77 @@ development   bar 0  transform=None        transpose=0   guide=0.6
 
 **待验证**：策略表的权重（fragment 0.25 / sequence 0.25 / …）是设计值，
 未经实验校准。修复让功能可用，但「哪种变形更好」需训练后的模型验证。
+
+### v0.4.2-fix20 — 两个数据标注脚本的 grid 16→32 遗留错误（已实施）
+
+评估「离可训练还差什么」时发现，代码侧仅剩这两处阻断数据管线，但它们
+错误得很隐蔽 —— 脚本能跑、不报错，只是算出来的东西是错的。
+
+#### ① classify_complexity.py
+
+```python
+GRID_SIZE = 16
+```
+
+用 16 生成 Position / Duration 的 token 列表，于是：
+
+- Position 只覆盖 0..15 —— 4/4 后半拍、以及所有长于 4/4 的拍号的音**全部丢失**
+- Duration 桶只有 16 个，实际有 32
+- 溢出判断 `cum_dur + dur > GRID_SIZE + 2` 拿**词表上界**当**小节容量**，
+  只在 4/4 上碰巧正确（4/4→16、6/4→24、4/2→32）
+
+这是课程训练 F1~F5 复杂度分级的输入，错了会影响难度排序。
+
+修复：
+- `GRID_SIZE = REMITokenizer().grid_size`（消除第二份事实源）
+- 新增 `_TIMESIG_VALUES`，扫描时按 `<TimeSig N/D>` 动态更新
+  `_bar_capacity_limit`，溢出判断改用 `bar_capacity()` 而非词表上界
+- 找不到拍号时退回 `MAX_BAR_CAPACITY=32`（不低估任何拍号）
+
+#### ② annotate_sections_v2.py
+
+```python
+REPEAT_TIDS = {386, 387, 388, 389}     # 注释: Repeat start/end/volta
+JUMP_TIDS = {390, 391, 392, 393, 394}  # 注释: da_capo/dal_segno/...
+POSITION_TIDS = set(range(5, 21))
+```
+
+实测这些 ID 在 grid=32 词表里的**真实含义**：
+
+| ID | 实际是 | ID | 实际是 |
+|----|--------|----|--------|
+| 386 | `<Dynamic p>` | 390 | `<Dynamic ff>` |
+| 387 | `<Dynamic mp>` | 391 | `<Dynamic fff>` |
+| 388 | `<Dynamic mf>` | 392 | `<Dynamic ffff>` |
+| 389 | `<Dynamic f>` | 393 | `<Dynamic sfz>` |
+| | | 394 | `<Dynamic sfp>` |
+
+即把**力度记号**当成了反复/跳转记号 —— 段落划分会把「这里有个 forte」
+判成「这里有个反复记号」。而段落标注是 section-aware attention (α/β/γ/δ)
+的输入，错在这里整条链路都会被污染。
+
+真实 ID 为：`<Repeat start>` 418 / `<Repeat end>` 419 /
+`<Repeat volta_1>` 420 / `<Repeat volta_2>` 421 /
+`<Jump da_capo>` 422 / `<Jump dal_segno>` 423 / `<Jump segno>` 424 /
+`<Jump coda>` 425 / `<Jump fine>` 426。
+
+修复：全部改为 `encode_token` 动态解析。
+
+**顺带发现并防御了一个陷阱**：`encode_token` 对未知 token **不抛异常**，
+而是记 warning 并返回 `<MASK>`(=3)。若直接用 `{encode_token(n) for n in
+names}`，不存在的记号会全部塌缩成 `{3}`，比原来的硬编码更糟 ——
+会对每一处 MASK 都触发边界信号。因此加了 MASK 哨兵 + `decode_token`
+反查确认。
+
+测试 9 项（tests/test_annotation_grid_consistency.py，纯 Python 不依赖 torch）：
+- classify_complexity 不得再出现字面量 GRID_SIZE
+- 溢出判断不得再用 `GRID_SIZE + 2`
+- sections 的 token ID 集合必须通过 `_tids()` 解析，不能是字面量
+- 必须使用词表里的真实记号名
+- 必须有 MASK 哨兵防御
+- 端到端验证解析结果是 418~426 且解码回 `<Repeat ...>` / `<Jump ...>`
+- 固化「386..394 是 Dynamic」这一历史事实，防止被改回去
+- Position 覆盖完整 32 个
 
 ### v0.4.2-fix17 — B1 乐理硬约束接线（此前完全空转，已实施）
 
