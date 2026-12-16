@@ -4,7 +4,7 @@
 >
 > **当前状态 (2026-12-15)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X` 为活动开发分支。
 >
-> **v0.4.2 系列**（已完成，fix1~fix15）：fix1 修空槽凭空生成 Rest 的时值抢占；fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；fix3 修 position clamp 与 dramatic_curve 作用域；fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言；fix6 按全局一致性审查修 8 项并新增默认值契约测试；fix7 修四声部拆分的手别归属（单音不再一律 V0）；**fix8 预留和声色彩空间接口（零参数增量，旧 checkpoint 兼容）**；**fix9~fix11 把 SSF 改为因果累积滑动场**（三粒度 × 12 = 36 维，消除训练期信息泄露，训练/推理 parity 已验证）；fix12 完成 SSF 变化率 Δ 的无模型特征验证（推荐 lag=4）；**fix13 打通 AffectCalculator 的 12 个死参数**（此前 13 个里只有 temperature 生效）；**fix14 修动机变形按「段 × 段内阶段」规划**（此前 bar_in_section 写死 0 导致 5 策略表被完全绕过）；fix15 修掉 CI 连续三次红的 music21 依赖并完成全局一致性审查；**fix17 接上 B1 乐理硬约束**（此前 7 个字段填充点全为 0，平行五度/声部交叉/极端跳跃形同虚设）；**fix18 修 B2 自适应调节链路**（adjustments 恒为空）；**fix19 修 diversity 恒为 0.3**；**fix20 修两个数据标注脚本的 grid 16→32 遗留**（Position 只覆盖一半、把力度记号当成反复/跳转记号）。
+> **v0.4.2 系列**（已完成，fix1~fix15）：fix1 修空槽凭空生成 Rest 的时值抢占；fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；fix3 修 position clamp 与 dramatic_curve 作用域；fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言；fix6 按全局一致性审查修 8 项并新增默认值契约测试；fix7 修四声部拆分的手别归属（单音不再一律 V0）；**fix8 预留和声色彩空间接口（零参数增量，旧 checkpoint 兼容）**；**fix9~fix11 把 SSF 改为因果累积滑动场**（三粒度 × 12 = 36 维，消除训练期信息泄露，训练/推理 parity 已验证）；fix12 完成 SSF 变化率 Δ 的无模型特征验证（推荐 lag=4）；**fix13 打通 AffectCalculator 的 12 个死参数**（此前 13 个里只有 temperature 生效）；**fix14 修动机变形按「段 × 段内阶段」规划**（此前 bar_in_section 写死 0 导致 5 策略表被完全绕过）；fix15 修掉 CI 连续三次红的 music21 依赖并完成全局一致性审查；**fix17 接上 B1 乐理硬约束**（此前 7 个字段填充点全为 0，平行五度/声部交叉/极端跳跃形同虚设）；**fix18 修 B2 自适应调节链路**（adjustments 恒为空）；**fix19 修 diversity 恒为 0.3**；**fix20 修两个数据标注脚本的 grid 16→32 遗留**（Position 只覆盖一半、把力度记号当成反复/跳转记号）；**fix21 修 SSF 三个缺陷**（转调后主音未换算、TonicField 不按段重置、缓存 key 只取头尾导致碰撞）。
 >
 > v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
 >
@@ -1389,6 +1389,74 @@ development   bar 0  transform=None        transpose=0   guide=0.6
 
 **待验证**：策略表的权重（fragment 0.25 / sequence 0.25 / …）是设计值，
 未经实验校准。修复让功能可用，但「哪种变形更好」需训练后的模型验证。
+
+### v0.4.2-fix21 — SSF 的三个真实缺陷：转调 / 段落重置 / 缓存碰撞（已实施）
+
+GPT 提出三条质疑，逐条实测核实后**全部成立**。
+
+#### ① 转调后主音锚定错误（最严重，会污染训练信号）
+
+`<Note_ON N>` 的 N 是**相对该音符产生时的主音**：
+
+```python
+# converter.py
+interval = pitch - current_tonic_midi   # current_tonic_midi 随 <Tonic> 更新
+```
+
+但 `_hist()` 直接 `counts[(iv % 12)] += dur`，**没按当前主音换算**。
+转调之后，旧音符的 interval 相对的是旧主音，语义已经失效，却仍被当成
+有效数据累积进同一张直方图。
+
+实测（4 小节 C 调 + 4 小节 G 调）：G 段开头的 TonicField 里仍混着
+C 调时期的音级分布，两组物理上完全不同的音被混为一谈。
+
+修复：每个音符记录 `tonic_pc_at_onset`，`_hist` 先还原绝对音级再相对
+当前主音取模：
+
+```python
+abs_pc = (tonic_pc_at_onset + iv) % 12
+rot    = (abs_pc - cur_tonic_pc) % 12
+```
+
+#### ② TonicField 从不按段落重置
+
+`compute_ssf_causal` 的 `section_start_bars` 机制本身正确（实测传入
+`[0,4]` 后新段 TonicField 干净重置为 `[1.0, 0, ...]`），但**两个调用方
+都不传**：
+
+| 调用方 | 修前 | 后果 |
+|--------|------|------|
+| `dataset.py` | 固定传 `None` | 内部解释为 `[0]` = 整曲一段，永不重置 |
+| `generate.py` | 压根不传 | 同上 |
+
+于是第 5 小节转调后，TonicField 里仍混着前 4 小节旧调的音级。
+
+修复：新增 `TokenDataset._section_start_bars_for()`，从 token 流里的
+`<Section xxx>` 解析段落起点（无标记时返回 `None`，退化整曲一段）；
+两个调用方都改为传入。
+
+#### ③ SSF 缓存 Key 碰撞（静默污染数据）
+
+```python
+key = (len(tokens), hash(tuple(tokens[:16] + tokens[-16:])))
+```
+
+只取头 16 + 尾 16 个 token。**实测验证**：两段长度相同、首尾相同、
+中段完全不同的序列会命中同一 key。后果是同一首曲子的不同段落、或
+首尾相似的两首曲子，返回**错误的 SSF**。
+
+修复：改用 `hash(tuple(tokens))` 覆盖全部内容。SSF 计算本身是 O(T·N)，
+多算一次哈希的相对开销可忽略，而错误命中会静默污染训练数据。
+
+#### 测试
+
+新增 8 项（tests/test_ssf_tonic_section_cache.py，不依赖 torch）：
+- C 调 C-E-G 与 G 调 G-B-D 的相对音级分布应同构
+- 跨转调累积时旧音符必须换算到新主音坐标系
+- 传入段落边界后 TonicField 在新段开头重置为 `[1.0, 0, ...]`
+- `_section_start_bars_for` 能解析 `[0, 2]`、无标记返回 None
+- dataset.py 不得再固定传 `section_start_bars=None`
+- 缓存 key 必须覆盖全序列；固化「只取头尾会碰撞」这一历史事实
 
 ### v0.4.2-fix20 — 两个数据标注脚本的 grid 16→32 遗留错误（已实施）
 

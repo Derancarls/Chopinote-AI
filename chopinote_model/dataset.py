@@ -614,6 +614,34 @@ class TokenDataset(Dataset):
                 self._cache_cadence.popitem(last=False)
         return data
 
+    def _section_start_bars_for(self, tokens: list[int]) -> list[int] | None:
+        """从 token 流里解析段落起始小节号，供 TonicField 按段重置。
+
+        v0.4.2-fix21: 之前固定传 None（= 整曲一段），TonicField 永不重置，
+        转调后仍混着旧调音级。
+
+        解析规则：遇到 `<Section xxx>` token 时，它所在的小节就是新段起点。
+        返回升序、去重、且以 0 开头的 bar 索引列表；一个 Section 都没有时
+        返回 None（退化为整曲一段，与旧行为一致）。
+        """
+        starts: list[int] = []
+        bar = -1
+        bar_tid = self.tokenizer.bar_token_id
+        sec_prefix = self.tokenizer.SECTION
+        for tid in tokens:
+            if tid == bar_tid:
+                bar += 1
+                continue
+            try:
+                name = self.tokenizer.decode_token(tid)
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(name, str) and name.startswith(sec_prefix):
+                starts.append(max(0, bar))
+        if not starts:
+            return None
+        return sorted({0} | set(starts))
+
     def _build_ssf_causal(self, tokens: list[int]) -> torch.Tensor:
         """计算整个 token 序列的因果三粒度 SSF（带文件级缓存）。
 
@@ -625,9 +653,15 @@ class TokenDataset(Dataset):
         cache = getattr(self, '_ssf_causal_cache', None)
         if cache is None:
             cache = self._ssf_causal_cache = {}
-        # 用内容哈希而不是 id(tokens)：id 在对象释放后会被复用，可能命中
-        # 到另一份序列的缓存。长度先做快速筛，再算哈希。
-        key = (len(tokens), hash(tuple(tokens[:16] + tokens[-16:])))
+        # 缓存 key 必须覆盖**全部** token。
+        #
+        # 曾经只取头尾各 16 个 token 做 key，于是同一首曲子的两个不同
+        # 段落、或开头结尾相同而中段不同的两首曲子，会命中同一缓存并返回
+        # 错误的 SSF —— 实测两段长度相同、中间不同的序列确实碰撞。
+        #
+        # 用完整 tuple 的哈希：SSF 计算本身是 O(T·N)，多算一次哈希的相对
+        # 开销可以忽略，而错误命中会静默污染训练数据。
+        key = hash(tuple(tokens))
         cached = cache.get(key)
         if cached is not None and cached.shape[0] == len(tokens):
             return cached
@@ -645,9 +679,15 @@ class TokenDataset(Dataset):
                 timesig = name[len(ts_prefix):].strip().rstrip('>').strip()
                 break
 
+        # v0.4.2-fix21: 必须传真实的段落边界。
+        #
+        # 之前固定传 None，而 None 在 compute_ssf_causal 内部被解释为 [0]
+        # —— 整曲视为一段，TonicField 从曲子开头累积到当前光标、永不重置。
+        # 于是第 5 小节转调后，TonicField 里仍混着前 4 小节旧调的音级，
+        # 段落语义完全失效。
         rows = compute_ssf_causal(
             tokens,
-            section_start_bars=None,
+            section_start_bars=self._section_start_bars_for(tokens),
             time_signature=timesig,
             grid_size=grid,
         )

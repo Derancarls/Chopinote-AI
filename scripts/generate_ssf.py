@@ -157,19 +157,28 @@ def compute_ssf_causal(tokens: list[int],
     #
     # 全局帧 = 已过小节的帧数之和 + 当前 bar 内的 position。
     # 每小节帧数固定为 bar_cap（同一拍号下），所以直接乘即可。
-    # (onset_frame, dur, interval, tok_index)
+    # (onset_frame, dur, interval, tok_index, tonic_pc_at_onset)
+    #
     # tok_index 必须记录：同一全局帧里可能有多个 token（BOS / <Bar> /
     # <Position 0> / <Note_ON 0> 全映射到帧 0）。只靠帧号无法区分先后，
     # BOS 会"看到"自己之后才出现的音符 —— 这是必须用序位堵住的泄露口。
-    notes: list[tuple[int, int, int, int]] = []
+    #
+    # tonic_pc_at_onset 必须记录：<Note_ON N> 的 N 是 **相对该音符产生时
+    # 的主音**（converter.py: interval = pitch - current_tonic_midi，且
+    # current_tonic_midi 会在 <Tonic> 变化时更新）。转调之后，旧音符的
+    # interval 相对的是旧主音，若不换算就与转调后的音符混进同一张直方图，
+    # 语义完全错乱。这里记下产生时的主音，_hist 再按**当前**主音换算。
+    notes: list[tuple[int, int, int, int, int]] = []
     tok_frame: list[int] = []
     tok_bar: list[int] = []
     tok_sec: list[int] = []
+    tok_tonic: list[int] = []      # 每个 token 处于哪个主音之下（pc）
 
     cur_tonic_pc = tonic_name_to_pc('C')
     bar = -1
     pos_in_bar = 0
-    pending: tuple[int, int, int] | None = None   # (onset, interval, tonic_pc)
+    # (onset, interval, tok_index, tonic_pc_at_onset)
+    pending: tuple[int, int, int, int] | None = None
 
     def _sec_of(b: int) -> int:
         idx = 0
@@ -192,34 +201,47 @@ def compute_ssf_causal(tokens: list[int],
         elif tid in pos_map:
             pos_in_bar = pos_map[tid]
         elif note_min <= tid <= note_max:
-            pending = (_frame(bar, pos_in_bar), tid - note_zero, tok_i)
+            pending = (_frame(bar, pos_in_bar), tid - note_zero, tok_i,
+                       cur_tonic_pc)
         elif tid in dur_ids and pending is not None:
-            onset, iv, note_tok_i = pending
-            notes.append((onset, dur_ids[tid], iv, note_tok_i))
+            onset, iv, note_tok_i, tpc_at_onset = pending
+            notes.append((onset, dur_ids[tid], iv, note_tok_i, tpc_at_onset))
             pending = None
 
         b = max(0, bar)
         tok_frame.append(_frame(bar, pos_in_bar))
         tok_bar.append(b)
         tok_sec.append(_sec_of(b))
+        tok_tonic.append(cur_tonic_pc)
 
     # 流结束时若还挂着未收尾的音符（有 <Note_ON> 但还没 <Duration>），
     # 也要按「至少响 1 帧」计入。否则同一前缀在不同长度的序列里会算出不同
     # 的 SSF —— 那本身就是一种对未来的依赖。
     if pending is not None:
-        onset, iv, note_tok_i = pending
-        notes.append((onset, 1, iv, note_tok_i))
+        onset, iv, note_tok_i, tpc_at_onset = pending
+        notes.append((onset, 1, iv, note_tok_i, tpc_at_onset))
 
     # ── 第二遍：逐 token 算三粒度累积 ──
-    def _hist(win_start: int, t: int, tok_limit: int) -> list[float]:
+    def _hist(win_start: int, t: int, tok_limit: int,
+              cur_tonic_pc: int) -> list[float]:
         """[win_start, t] 内「在响」音符的时值加权概率分布（主音锚定）。
 
         tok_limit 是当前 token 的序位：起音 token 序位 **严格大于** tok_limit
         的音符排除（同一帧内区分先后的唯一可靠判据）。用严格大于是因为
         「含 t」语义要求音符在自己的起音 token 处就可见。
+
+        cur_tonic_pc 是**当前**主音。每个音符记录了自己产生时的主音，
+        这里先还原成绝对音级再相对当前主音取模：
+
+            abs_pc = (tonic_pc_at_onset + iv) % 12
+            rot    = (abs_pc - cur_tonic_pc) % 12
+
+        这样转调前后累积的音符才在同一个「相对当前主音」的坐标系里比较。
+        修复前直接用 (iv % 12)，转调后旧音符的 interval 语义已经失效，
+        却仍被当成有效数据累加。
         """
         counts = [0.0] * 12
-        for onset, dur, iv, note_tok_i in notes:
+        for onset, dur, iv, note_tok_i, tpc_at_onset in notes:
             if note_tok_i > tok_limit:
                 continue                       # 本 token 之后才起音 —— 绝不看
             if onset > t:
@@ -228,7 +250,9 @@ def compute_ssf_causal(tokens: list[int],
             lo = max(onset, win_start)
             hi = min(end, t + 1)
             if hi > lo:
-                counts[(iv % 12)] += (hi - lo)
+                abs_pc = (tpc_at_onset + iv) % 12
+                rot = (abs_pc - cur_tonic_pc) % 12
+                counts[rot] += (hi - lo)
         total = sum(counts)
         if total <= 0:
             return [1.0 / 12.0] * 12           # 空窗口 → 均匀先验
@@ -243,9 +267,12 @@ def compute_ssf_causal(tokens: list[int],
         bar_first_frame = b * bar_cap
         beat_first_frame = t - (t % beat_frames)
 
-        tonic_field = _hist(sec_first_frame, t, i)
-        local_field = _hist(bar_first_frame, t, i)
-        beat_field = _hist(beat_first_frame, t, i)
+        # 位置 i 处的「当前主音」= 该 token 之前最近一次 <Tonic> 的值。
+        # 用 tok_tonic 逐 token 记录，保证与音符的换算口径一致。
+        cur_tpc = tok_tonic[i]
+        tonic_field = _hist(sec_first_frame, t, i, cur_tpc)
+        local_field = _hist(bar_first_frame, t, i, cur_tpc)
+        beat_field = _hist(beat_first_frame, t, i, cur_tpc)
         out.append(tonic_field + local_field + beat_field)
 
     return out

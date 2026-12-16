@@ -751,8 +751,27 @@ def _build_inference_conditioning(
                         break
             except Exception:  # noqa: BLE001
                 pass
+            # v0.4.2-fix21: 传段落边界，否则 TonicField 永不按段重置。
+            #
+            # 注意：不能直接用 SectionPlan.start_bar —— 该字段虽然声明了，
+            # 但 A1 里没有任何地方给它赋值（恒为 0），是个死字段。
+            # 这里按各段 bars 自己累加，与 get_section_tension_range 的
+            # 算法保持一致。
+            _sec_starts = None
+            try:
+                _secs = getattr(a1, 'sections', None) or []
+                if len(_secs) > 1:
+                    _acc = 0
+                    _starts = []
+                    for _s in _secs:
+                        _starts.append(_acc)
+                        _acc += max(1, int(getattr(_s, 'bars', 0) or 0))
+                    _sec_starts = _starts
+            except Exception:  # noqa: BLE001
+                _sec_starts = None
             _rows = compute_ssf_causal(
-                all_tokens, time_signature=_ts,
+                all_tokens, section_start_bars=_sec_starts,
+                time_signature=_ts,
                 grid_size=getattr(tokenizer, 'grid_size', 32))
             ssf_fields = torch.tensor(
                 _rows[-n:], dtype=torch.float32, device=device)
