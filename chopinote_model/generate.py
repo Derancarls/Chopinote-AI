@@ -68,6 +68,7 @@ class GenerationParams:
     use_dramatic_curve: bool = False    # build_dramatic_curve + apply_dramatic_params
     use_affect_bias: bool = False       # AffectCalculator + apply_affect_bias
     use_theory_bans: bool = True        # B1 乐理硬约束（平行五/八度、声部交叉、极端跳跃）
+    use_range_bans: bool = True         # B1 音域硬约束（GM_INSTRUMENT_RANGES）
     use_motif_transform: bool = False   # MotifTransform 段首动机变形
     use_cadence_boost: bool = False     # cadence_ssf_boost 终止区 SSF 增强
     # chord_func_to_ssf 是 0/1 二值和弦音，与训练用的 _ssf_from_func_id
@@ -1847,6 +1848,10 @@ def _stage3_generate_once(
         current_tonic_midi = key_name_to_tonic_midi(
             current_section.key if current_section else _detect_seed_key(
                 seed_tokens, tokenizer))
+        # v0.4.2-fix26: 当前 GM 音色，供音域硬约束查表。
+        # 取 seed 里出现的第一个音色；生成过程中遇到新的 <Program> 会更新。
+        _current_program: int | None = (
+            seed_programs[0] if seed_programs else None)
 
         fw_idx = 0
         total_fw = len(framework_tokens)
@@ -2139,6 +2144,16 @@ def _stage3_generate_once(
 
                     _apply_c_octave_bans(
                         logits, tokenizer, current_tonic_midi, hard_bans)
+
+                    # ── v0.4.2-fix26: B1 音域硬约束 ──────────────
+                    # HardBans.out_of_range 此前是死字段（有 setter 无调用），
+                    # 导致 B1 层可以自由生成超出乐器音域的音符，而
+                    # AGENTS.md 声称 B1 负责「声部音域」。
+                    # 用 GM_INSTRUMENT_RANGES + 当前主音换算成相对音程区间。
+                    if gen_params.use_range_bans:
+                        _apply_range_bans(
+                            hard_bans, tokenizer, current_tonic_midi,
+                            _current_program)
 
                     # ── v0.4.1: ABC 模块 logits 偏置（默认 off）──────
                     # 只在 start / note_pending 状态注入：其余状态的合法
@@ -2484,6 +2499,43 @@ def _extract_voice_last_notes(bar_tokens: list[int],
             except ValueError:
                 continue
     return out or None
+
+
+def _apply_range_bans(hard_bans, tokenizer, tonic_midi: int = 60,
+                      program: int | None = None) -> None:
+    """把超出乐器音域的 Note_ON 加进 HardBans.out_of_range（v0.4.2-fix26）。
+
+    `HardBans.out_of_range` 之前一直是死字段：字段声明了、`add_out_of_range()`
+    setter 也写了，但**没有任何调用点**。而 AGENTS.md 声称 B1 负责
+    「声部音域 (VOICE_RANGE)」，`VOICE_RANGE` 这个常量在代码里根本不存在。
+
+    音域表 GM_INSTRUMENT_RANGES 早已存在，但只在**已弃用**的
+    `section_aware_generate` 里用过 —— 现役 Stage3 生成路径完全没有音域约束。
+
+    Args:
+        hard_bans: BHardBans 实例
+        tokenizer: REMITokenizer
+        tonic_midi: 当前主音的 MIDI 号（`<Note_ON N>` 是相对它的音程）
+        program: GM 音色号；None 时按大钢琴 (0) 处理
+    """
+    prog = 0 if program is None else program
+    rmin, rmax = GM_INSTRUMENT_RANGES.get(prog, (0, 127))
+    if rmin <= 0 and rmax >= 127:
+        return                              # 无约束
+
+    # 允许的相对音程区间 = [rmin - tonic, rmax - tonic]，再与词表范围求交
+    lo_iv = max(-60, rmin - tonic_midi)
+    hi_iv = min(60, rmax - tonic_midi)
+
+    banned = set()
+    for iv in range(-60, 61):
+        if iv < lo_iv or iv > hi_iv:
+            try:
+                banned.add(tokenizer.encode_token(f'<Note_ON {iv}>'))
+            except Exception:  # noqa: BLE001
+                continue
+    if banned:
+        hard_bans.add_out_of_range(banned)
 
 
 def _apply_theory_bans(hard_bans, bar_tokens: list[int],

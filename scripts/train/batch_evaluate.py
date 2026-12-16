@@ -40,12 +40,39 @@ logger = logging.getLogger('batch_eval')
 # 生成侧可覆盖字段。stage3_iterative_generate 的显式参数 + 阶段四接线的
 # ABC 模块开关（通过 GenerationParams / gen kwargs 传入）。
 _GEN_OVERRIDE_KEYS = frozenset({
-    'form', 'max_retries', 'top_k',
+    # 基础生成参数
+    'form', 'max_retries', 'top_k', 'temperature', 'max_bars',
+    # ABC 模块开关（全部对应 GenerationParams 字段）
     'use_contour_bias', 'use_motif_guidance', 'use_dramatic_curve',
     'use_affect_bias', 'use_motif_transform', 'use_note_on_range',
-    'ssf_template', 'use_cadence_boost',
+    'use_theory_bans', 'use_range_bans', 'use_cadence_boost',
     'enable_a3', 'enable_c_feedback',
+    'ssf_template',
 })
+
+
+def _build_generation_params(gen: dict, temperature: float,
+                             max_bars: int):
+    """把 suite 的 generation 配置转成 GenerationParams。
+
+    v0.4.2-fix25: batch_evaluate 此前从不传 gen_params，导致
+    _GEN_OVERRIDE_KEYS 里声明的十几个 ABC 开关全部失效 —— 消融实际
+    比较的是同一个配置。这里统一构造，保证开关真的生效。
+    """
+    from chopinote_model.generate import GenerationParams
+
+    fields = {k: gen[k] for k in _GEN_OVERRIDE_KEYS if k in gen}
+    fields.pop('form', None)          # 走显式参数
+    fields.pop('max_retries', None)   # 走显式参数
+    fields.pop('max_bars', None)      # 走显式参数
+    fields['temperature'] = temperature
+    try:
+        return GenerationParams(**fields)
+    except TypeError as e:
+        logger.warning('GenerationParams 构造失败（可能有未知开关）: %s', e)
+        safe = {k: v for k, v in fields.items()
+                if k in getattr(GenerationParams, '__dataclass_fields__', {})}
+        return GenerationParams(**safe)
 
 
 @dataclass
@@ -165,6 +192,16 @@ def run_batch_evaluation(
                 all_tokens = None
 
                 try:
+                    # v0.4.2-fix25: 必须显式构造并传入 GenerationParams。
+                    #
+                    # 修复前调用 stage3_iterative_generate() 时只传了
+                    # max_bars/form/max_retries/base_temperature/top_k 五个
+                    # 显式参数，**没有 gen_params** —— 而 ABC 模块开关全部
+                    # 通过 GenerationParams 读取。结果是：
+                    # 你在 suite 里打开 use_contour_bias / use_motif_guidance
+                    # / use_dramatic_curve / use_affect_bias / ...，评测时
+                    # 它们仍然保持默认关闭。消融跑出来的两个配置其实是同一个。
+                    _gp = _build_generation_params(gen, temp, max_bars)
                     with torch.no_grad():
                         all_tokens, report = stage3_iterative_generate(
                             model, tokenizer, seed_tokens,
@@ -173,6 +210,7 @@ def run_batch_evaluation(
                             max_retries=gen['max_retries'],
                             base_temperature=temp,
                             top_k=gen['top_k'],
+                            gen_params=_gp,
                         )
                 except Exception as e:
                     error_msg = f"生成异常: {e}"
@@ -204,6 +242,7 @@ def run_batch_evaluation(
                 novelty = report.get('novelty_score', 0.0) if report else 0.0
                 diversity = report.get('diversity_score', 0.0) if report else 0.0
                 total_score = 0.0
+                score_invalid = False     # v0.4.2-fix25
 
                 if not error_msg and os.path.isfile(out_xml):
                     try:
@@ -218,11 +257,18 @@ def run_batch_evaluation(
                         )
                         total_score = eval_report.total_score
                     except Exception as e:
-                        logger.warning("评分异常: %s", e)
-                        total_score = 0.3  # fallback
+                        # v0.4.2-fix25: 评分失败必须标记为 invalid，不能赋
+                        # 一个「看起来正常」的分数。
+                        #
+                        # 原实现把失败赋成 0.3，会让 benchmark 把评测崩溃
+                        # 当成有效结果计入平均 —— 消融实验里这是灾难性的：
+                        # 你以为是模型变差了，其实是评测器崩了。
+                        logger.warning("评分异常（标记为 invalid）: %s", e)
+                        score_invalid = True
+                        total_score = 0.0
 
                 # 写入 reward_log
-                if reward_log_path and all_tokens:
+                if reward_log_path and all_tokens and not score_invalid:
                     try:
                         write_reward_log(
                             output_path=reward_log_path,
@@ -242,6 +288,12 @@ def run_batch_evaluation(
                             len(all_tokens) if all_tokens else 0,
                             total_score, elapsed)
 
+                # v0.4.2-fix25: 评分失败写进 error 字段，让汇总自动排除。
+                # 原实现给它 0.3 分且 error=None，于是会被算进平均分。
+                _rec_error = error_msg
+                if score_invalid:
+                    _rec_error = (error_msg + '; ' if error_msg else '') + \
+                        'evaluate_generation 异常（分数无效）'
                 results.append(EvalResult(
                     seed_path=seed_path, temperature=temp,
                     musicxml_path=out_xml, tokens_path=tok_path,
@@ -249,6 +301,7 @@ def run_batch_evaluation(
                     total_tokens=len(all_tokens) if all_tokens else 0,
                     total_score=total_score, novelty=novelty,
                     diversity=diversity, elapsed=elapsed,
+                    error=_rec_error,
                 ))
 
     # 汇总

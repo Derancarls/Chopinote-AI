@@ -845,7 +845,8 @@ def prompt_params(max_bars_cli: Optional[int] = None,
                   meta: Optional[dict] = None,
                   seed_bars: int = 0,
                   model_vocab_size: Optional[int] = None,
-                  affect_bias: bool = False):
+                  affect_bias: bool = False,
+                  abc_switches: Optional[dict] = None):
     """交互式收集生成参数。
     已通过 CLI 提供的参数不再询问，返回参数字典。
     """
@@ -1229,10 +1230,15 @@ def generate_section_aware_once(
     # v0.4.2-fix13: 传入 GenerationParams，否则 v0.4.1 的 ABC 开关与新加的
     # --affect-bias 从命令行永远不生效。
     from chopinote_model.generate import GenerationParams
+    # v0.4.2-fix26: 把 ABC 消融开关全部传进 GenerationParams。
+    # 此前只传了 temperature/top_k/use_affect_bias 三个，其余 11 个开关
+    # 从命令行无法控制，experiments/suites/abc.yaml 的试验跑不了。
+    _abc = dict(params.get('abc_switches') or {})
     _gp = GenerationParams(
         temperature=params.get('temperature', 1.0),
         top_k=params.get('top_k', 20),
         use_affect_bias=params.get('affect_bias', False),
+        **_abc,
     )
     full_tokens, report = stage3_iterative_generate(
         model, tokenizer, list(seed_tokens),
@@ -1359,6 +1365,26 @@ def main():
     parser.add_argument('--evaluate', action='store_true',
                         help='评价模式：对输入的乐谱打分')
     # ── 反馈模式（默认启用） ─────────────────────────────
+    parser.add_argument('--theory-bans', action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help='B1 乐理硬约束（平行五/八度、声部交叉、极端跳跃）。'
+                             '默认开启，用 --no-theory-bans 关闭。')
+    parser.add_argument('--range-bans', action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help='B1 音域硬约束（按 GM_INSTRUMENT_RANGES）。'
+                             '默认开启，用 --no-range-bans 关闭。')
+    parser.add_argument('--contour-bias', action='store_true', default=False,
+                        help='ContourBias 对位方向偏置（消融开关）')
+    parser.add_argument('--motif-guidance', action='store_true', default=False,
+                        help='apply_motif_guidance 动机引导（消融开关）')
+    parser.add_argument('--motif-transform', action='store_true', default=False,
+                        help='MotifTransform 按段落变形（消融开关）')
+    parser.add_argument('--dramatic-curve', action='store_true', default=False,
+                        help='build_dramatic_curve 戏剧曲线（消融开关）')
+    parser.add_argument('--cadence-boost', action='store_true', default=False,
+                        help='cadence_ssf_boost 终止区 SSF 增强（消融开关）')
+    parser.add_argument('--note-on-range', action='store_true', default=False,
+                        help='build_note_on_range 音域禁令（消融开关）')
     parser.add_argument('--affect-bias', action='store_true', default=False,
                         help='启用 AffectCalculator 八维情感色彩 → 12 个采样参数'
                              '（默认关闭）。此前这 12 个参数算完即弃，只有 '
@@ -1545,6 +1571,16 @@ def main():
         seed_bars=seed_bars_count,
         model_vocab_size=model_vocab_size,
         affect_bias=bool(getattr(args, 'affect_bias', False)),
+        abc_switches={
+            'use_theory_bans': bool(getattr(args, 'theory_bans', True)),
+            'use_range_bans': bool(getattr(args, 'range_bans', True)),
+            'use_contour_bias': bool(getattr(args, 'contour_bias', False)),
+            'use_motif_guidance': bool(getattr(args, 'motif_guidance', False)),
+            'use_motif_transform': bool(getattr(args, 'motif_transform', False)),
+            'use_dramatic_curve': bool(getattr(args, 'dramatic_curve', False)),
+            'use_cadence_boost': bool(getattr(args, 'cadence_boost', False)),
+            'use_note_on_range': bool(getattr(args, 'note_on_range', False)),
+        },
     )
     # ── 随机种子（优先级: --seed > --random-seed > config.random_seed > 无） ──
     if args.seed is not None:
@@ -1669,10 +1705,12 @@ def main():
             print(f'  [Seed] 固定随机种子: {_seed}')
         print('[ABC] 开始三阶段逐段迭代生成...')
         from chopinote_model.generate import GenerationParams
+        _abc2 = dict(params.get('abc_switches') or {})
         _gp2 = GenerationParams(
             temperature=params.get('temperature', 1.0),
             top_k=params.get('top_k', 20),
             use_affect_bias=params.get('affect_bias', False),
+            **_abc2,
         )
         all_tokens, abc_report = stage3_iterative_generate(
             model, tokenizer, seed_tokens,

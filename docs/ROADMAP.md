@@ -4,7 +4,7 @@
 >
 > **当前状态 (2026-12-15)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X` 为活动开发分支。
 >
-> **v0.4.2 系列**（已完成，fix1~fix15）：fix1 修空槽凭空生成 Rest 的时值抢占；fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；fix3 修 position clamp 与 dramatic_curve 作用域；fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言；fix6 按全局一致性审查修 8 项并新增默认值契约测试；fix7 修四声部拆分的手别归属（单音不再一律 V0）；**fix8 预留和声色彩空间接口（零参数增量，旧 checkpoint 兼容）**；**fix9~fix11 把 SSF 改为因果累积滑动场**（三粒度 × 12 = 36 维，消除训练期信息泄露，训练/推理 parity 已验证）；fix12 完成 SSF 变化率 Δ 的无模型特征验证（推荐 lag=4）；**fix13 打通 AffectCalculator 的 12 个死参数**（此前 13 个里只有 temperature 生效）；**fix14 修动机变形按「段 × 段内阶段」规划**（此前 bar_in_section 写死 0 导致 5 策略表被完全绕过）；fix15 修掉 CI 连续三次红的 music21 依赖并完成全局一致性审查；**fix17 接上 B1 乐理硬约束**（此前 7 个字段填充点全为 0，平行五度/声部交叉/极端跳跃形同虚设）；**fix18 修 B2 自适应调节链路**（adjustments 恒为空）；**fix19 修 diversity 恒为 0.3**；**fix20 修两个数据标注脚本的 grid 16→32 遗留**（Position 只覆盖一半、把力度记号当成反复/跳转记号）；**fix21 修 SSF 三个缺陷**（转调后主音未换算、TonicField 不按段重置、缓存 key 只取头尾导致碰撞）；**fix22 补齐 SSF 测试盲区并把 O(T·N) 遍历优化为二分查找**（64 小节 2.51s → 1.03s）；**fix23 新增增量式 SSF 计算，推理侧 O(T²)→O(T)**（2048 token 逐步生成 203s → 0.61s，331x）。
+> **v0.4.2 系列**（已完成，fix1~fix15）：fix1 修空槽凭空生成 Rest 的时值抢占；fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；fix3 修 position clamp 与 dramatic_curve 作用域；fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言；fix6 按全局一致性审查修 8 项并新增默认值契约测试；fix7 修四声部拆分的手别归属（单音不再一律 V0）；**fix8 预留和声色彩空间接口（零参数增量，旧 checkpoint 兼容）**；**fix9~fix11 把 SSF 改为因果累积滑动场**（三粒度 × 12 = 36 维，消除训练期信息泄露，训练/推理 parity 已验证）；fix12 完成 SSF 变化率 Δ 的无模型特征验证（推荐 lag=4）；**fix13 打通 AffectCalculator 的 12 个死参数**（此前 13 个里只有 temperature 生效）；**fix14 修动机变形按「段 × 段内阶段」规划**（此前 bar_in_section 写死 0 导致 5 策略表被完全绕过）；fix15 修掉 CI 连续三次红的 music21 依赖并完成全局一致性审查；**fix17 接上 B1 乐理硬约束**（此前 7 个字段填充点全为 0，平行五度/声部交叉/极端跳跃形同虚设）；**fix18 修 B2 自适应调节链路**（adjustments 恒为空）；**fix19 修 diversity 恒为 0.3**；**fix20 修两个数据标注脚本的 grid 16→32 遗留**（Position 只覆盖一半、把力度记号当成反复/跳转记号）；**fix21 修 SSF 三个缺陷**（转调后主音未换算、TonicField 不按段重置、缓存 key 只取头尾导致碰撞）；**fix22 补齐 SSF 测试盲区并把 O(T·N) 遍历优化为二分查找**（64 小节 2.51s → 1.03s）；**fix23 新增增量式 SSF 计算**（2048 token 逐步生成 203s → 0.61s，331x，但真实复杂度是 O(T·N) 而非 O(T)，已诚实标注）；**fix25/26 修 GPT 审查发现的 7 项**（段落侧信道未接、消融开关全失效、GPU-CPU 同步、缓存无界、变拍号、评分失败伪装、B1 音域死字段）。
 >
 > v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
 >
@@ -1460,6 +1460,137 @@ TonicField 窗口覆盖全曲，所以仍随曲长超线性增长，但常数显
 
 新增 6 项测试（共 14 项）。变异检验：移除主音换算后，
 `test_cross_tonic_pitch_class_mapping_exact` 立即失败（原弱测试不会）。
+
+### v0.4.2-fix25/26 — GPT 全局审查发现的 7 项问题（已实施）
+
+GPT 独立审查后提出 7 条，逐条实测核实，**全部成立**，且有 4 条是我此前
+漏掉的。我的审查偏重「文档声称 vs 代码」，GPT 偏重「代码声称 vs 真实
+数据流」，后者更深入。
+
+#### P1-1 段落重置对真实训练数据完全失效 ⚠️
+
+`v0.4.2-fix21` 加的 `_section_start_bars_for(tokens)` 只会扫 token 流里的
+`<Section>` token。但实际标注管线：
+
+```
+annotate_sections_v2.py
+  → 输出 section_token_positions / section_bar_boundaries
+  → 写进 LMDB 的 v5:<id>:sec
+  → 【不修改 token 序列】
+```
+
+**真实语料里根本没有 `<Section>` token**，所以该方法对真实数据永远返回
+`None` → TonicField 退化成从全曲开头累计、永不重置。而推理侧
+`generate.py` 按 A1 段落规划**会**重置。
+
+**结果：训练/推理的 SSF 语义不一致** —— 模型训练时看到「永不重置的
+TonicField」，生成时看到「按段重置的 TonicField」。
+
+`section_data` 其实早已在 `__getitem__` 里加载，只是没传给 SSF。
+
+原测试没抓到，是因为测试**人为构造了 `<Section>` token**，没模拟真实
+LMDB 侧信道。
+
+修复：`_section_start_bars_for(tokens, section_data)` 优先读 LMDB 侧信道
+（`section_bar_boundaries` 直接可用；只有 `section_token_positions` 时
+换算成 bar 索引），退化才扫 token；`__getitem__` 把 `section_data` 传给
+`_build_ssf_causal`；缓存 key 同时覆盖 tokens 与段落边界。
+
+#### P1-2 IncrementalSSF 并非真 O(T)
+
+`_hist()` 每个 token 仍遍历 `self.notes` 全部历史音符：
+
+```python
+for onset, dur, iv, nti, tpc in self.notes:   # 全部历史
+```
+
+实测 µs/token：1024→89、2048→170、4096→345、8192→746，**确实随长度上升**。
+之前的基准只证明了「消除了重复解析完整前缀」，没证明复杂度改变。
+
+**这轮没有强行重写成 O(T)**，理由：
+
+- SSF 是**时值加权**的（贡献 = 音符在窗口内的实际响时长），而
+  `<Duration>` 比 `<Note_ON>` 晚两帧到达
+- 要在 O(1) 摊销下同时正确处理「仍在响集合 + 边界重置 + 时长延迟修正」，
+  需要停止事件队列 + 最小堆，正确性风险显著
+- 4096 token（真实曲目上限）实测 1.4s，而生成 4096 token 本身要数分钟，
+  **SSF 占比 < 1%**
+
+改为**诚实标注**：docstring 明确写「真实复杂度 O(T·N)，不是 O(T)」；
+基准脚本新增**场景 C** 直接测 µs/token 的增长率，结论区也修正为
+「增量版自身仍是 O(T·N)，收益来自消除重复解析」。
+
+#### P1-3 训练时大量 GPU-CPU 同步
+
+模型 forward 在没收到 `voice_ids`/`position_ids` 时自建，实现是 Python
+双层循环 + `input_ids[b, t].item()`。训练时 input_ids 已在 GPU，batch=8 ×
+seq=4096 约 **3.3 万次同步**。
+
+修复：新增 `build_voice_position_ids()` 在 collate（CPU）阶段预计算，
+随 batch 送进模型；两个训练循环都传。实测 4096 token：43.9ms → 3.5ms
+（**12.7x**），结果与模型自建**逐位一致**。
+
+#### P1-4 消融参数全部失效（最危险）
+
+```python
+_GEN_OVERRIDE_KEYS = {…13 个 ABC 开关…}
+
+stage3_iterative_generate(
+    model, tokenizer, seed_tokens,
+    max_bars=..., form=..., max_retries=..., base_temperature=..., top_k=...,
+)   # ← 没有 gen_params
+```
+
+所有 ABC 开关通过 `GenerationParams` 读取，而 `gen_params` 没传 → **全部
+保持默认关闭**。消融实验跑出来的两个配置其实是同一个。
+
+修复：新增 `_build_generation_params()`，显式构造并传入；
+`_GEN_OVERRIDE_KEYS` 补齐 `temperature`/`max_bars`/`use_theory_bans`/
+`use_range_bans`。
+
+#### P2-1 SSF 缓存无界
+
+普通 dict，每个唯一序列留一份 (T,36) Tensor。改为 `OrderedDict` 做有界
+LRU（默认容量 64，可用 `_ssf_cache_capacity` 配置），命中 `move_to_end`、
+写入 `popitem(last=False)` 淘汰。
+
+#### P2-2 变拍号未处理
+
+当前用单一 `time_signature` 算全局帧坐标，中途换拍号会让后半段坐标错位。
+修复：`compute_ssf_causal` 检测到序列含多种拍号时**发出 RuntimeWarning**，
+明确提示「建议预处理阶段剔除或改逐小节维护」，而不是静默算错。
+
+#### P2-3 评分失败伪装成有效分数
+
+```python
+except Exception as e:
+    logger.warning("评分异常: %s", e)
+    total_score = 0.3        # ← 看起来正常的分数
+```
+
+会让 benchmark 把评测崩溃当成有效结果计入平均。修复：新增
+`score_invalid` 标记，写进 `EvalResult.error`，汇总处按 `error is None`
+自动排除；无效结果也不写 reward_log。
+
+#### 附带的 B1 收尾
+
+`HardBans.out_of_range` 此前是死字段（字段 + `add_out_of_range()` setter
+都有，但**零调用**），而 AGENTS.md 声称 B1 负责「声部音域 (VOICE_RANGE)」，
+`VOICE_RANGE` 这个常量在代码里根本不存在。`GM_INSTRUMENT_RANGES` 早已
+存在但只在**已弃用**的 `section_aware_generate` 里用过。
+
+修复：新增 `_apply_range_bans()`，按 `GM_INSTRUMENT_RANGES` + 当前主音
+换算成相对音程区间，填入 `out_of_range`；`use_range_bans` 开关默认开。
+
+同时把 CLI 的 ABC 开关从 1 个扩到 8 个（`--theory-bans`/`--range-bans`/
+`--contour-bias`/`--motif-guidance`/`--motif-transform`/`--dramatic-curve`/
+`--cadence-boost`/`--note-on-range`），此前只有 `--affect-bias`。
+
+#### 验证
+
+新增 18 项测试（`test_audit_fixes_round2.py` 12 项 + 各处补充），
+**475 passed / 45 skipped / 0 failed**（首次在本机装齐 torch+music21+
+mido+lmdb+tqdm+tensorboard+msgpack 跑完整套件）。
 
 ### v0.4.2-fix23 — 增量式 SSF 计算（推理侧 O(T²) → O(T)，已实施）
 

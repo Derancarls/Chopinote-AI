@@ -614,22 +614,64 @@ class TokenDataset(Dataset):
                 self._cache_cadence.popitem(last=False)
         return data
 
-    def _section_start_bars_for(self, tokens: list[int]) -> list[int] | None:
-        """从 token 流里解析段落起始小节号，供 TonicField 按段重置。
+    def _section_start_bars_for(self, tokens: list[int],
+                                section_data: dict | None = None
+                                ) -> list[int] | None:
+        """取得段落起始小节号，供 TonicField 按段重置。
 
-        v0.4.2-fix21: 之前固定传 None（= 整曲一段），TonicField 永不重置，
-        转调后仍混着旧调音级。
+        ## 两条数据来源（顺序很重要）
 
-        解析规则：遇到 `<Section xxx>` token 时，它所在的小节就是新段起点。
-        返回升序、去重、且以 0 开头的 bar 索引列表；一个 Section 都没有时
-        返回 None（退化为整曲一段，与旧行为一致）。
+        1. **`section_data`（LMDB 侧信道）—— 真实数据走这条**
+           `annotate_sections_v2.py` 输出 `section_token_positions`（token
+           offset）与 `section_bar_boundaries`，写进 LMDB 的 `v5:<id>:sec`。
+           **它不修改 token 序列**，所以真实语料里根本没有 `<Section>` token。
+
+        2. **扫 token 流里的 `<Section xxx>` —— 仅兜底**
+           只有人为构造的序列（以及部分旧标注）才有这些 token。
+
+        ## 为什么顺序不能反
+
+        v0.4.2-fix21 只实现了第 2 条，而真实训练数据里没有 `<Section>`
+        token，于是 `_section_start_bars_for` 对真实语料**永远返回 None**
+        —— TonicField 退化成从全曲开头累计、永不重置。但推理侧
+        `generate.py` 按 A1 的段落规划**会**重置。
+
+        结果就是训练/推理的 SSF 语义不一致：模型训练时看到的是「永不重置
+        的 TonicField」，生成时看到的是「按段重置的 TonicField」。
+
+        Returns:
+            升序且以 0 开头的 bar 索引列表；无段落信息时返回 None
+            （退化为整曲一段）。
         """
-        # TokenDataset 不持有 tokenizer 实例（各处都是临时创建），
-        # 这里同样自建一个，避免引用不存在的 self.tokenizer。
+        # ── 优先：LMDB 侧信道 ──
+        if section_data:
+            # 首选显式的 bar 边界（无需换算）
+            bars = section_data.get('section_bar_boundaries')
+            if bars:
+                clean = sorted({max(0, int(b)) for b in bars})
+                if clean:
+                    return sorted({0} | set(clean))
+
+            # 退化：把 token offset 换算成 bar index
+            positions = section_data.get('section_token_positions')
+            if positions:
+                from chopinote_dataset.tokenizer import REMITokenizer
+                bar_tid = REMITokenizer().bar_token_id
+                wanted = {int(p) for p in positions}
+                starts: list[int] = []
+                bar = -1
+                for i, tid in enumerate(tokens):
+                    if tid == bar_tid:
+                        bar += 1
+                    if i in wanted:
+                        starts.append(max(0, bar))
+                if starts:
+                    return sorted({0} | set(starts))
+
+        # ── 兜底：扫 token 流里的 <Section> 标记 ──
         from chopinote_dataset.tokenizer import REMITokenizer
         tk = REMITokenizer()
-
-        starts: list[int] = []
+        starts = []
         bar = -1
         bar_tid = tk.bar_token_id
         sec_prefix = tk.SECTION
@@ -647,7 +689,8 @@ class TokenDataset(Dataset):
             return None
         return sorted({0} | set(starts))
 
-    def _build_ssf_causal(self, tokens: list[int]) -> torch.Tensor:
+    def _build_ssf_causal(self, tokens: list[int],
+                          section_data: dict | None = None) -> torch.Tensor:
         """计算整个 token 序列的因果三粒度 SSF（带文件级缓存）。
 
         Returns:
@@ -655,9 +698,18 @@ class TokenDataset(Dataset):
         """
         from scripts.generate_ssf import compute_ssf_causal
 
+        # v0.4.2-fix25: 有界 LRU。
+        #
+        # 原实现是普通 dict，每个唯一序列都留一份 (T, 36) 的 Tensor。
+        # 训练时不断访问不同曲目，缓存会持续增长 —— 1.6M 文件 × 平均
+        # 若干千 token × 36 float 会吃掉大量内存。
+        #
+        # 用 OrderedDict 做 LRU，容量上限默认 64（够覆盖一个 epoch 内
+        # 的热点曲目，同时把内存界定住）。
         cache = getattr(self, '_ssf_causal_cache', None)
         if cache is None:
-            cache = self._ssf_causal_cache = {}
+            from collections import OrderedDict
+            cache = self._ssf_causal_cache = OrderedDict()
         # 缓存 key 必须覆盖**全部** token。
         #
         # 曾经只取头尾各 16 个 token 做 key，于是同一首曲子的两个不同
@@ -666,9 +718,18 @@ class TokenDataset(Dataset):
         #
         # 用完整 tuple 的哈希：SSF 计算本身是 O(T·N)，多算一次哈希的相对
         # 开销可以忽略，而错误命中会静默污染训练数据。
-        key = hash(tuple(tokens))
+        # key 必须同时覆盖 tokens 与段落边界：同一串 token 在不同段落
+        # 划分下算出的 SSF 不同（TonicField 按段重置）。
+        _sec_key = 0
+        if section_data:
+            _sec_key = hash((
+                tuple(section_data.get('section_bar_boundaries') or ()),
+                tuple(section_data.get('section_token_positions') or ()),
+            ))
+        key = (hash(tuple(tokens)), _sec_key)
         cached = cache.get(key)
         if cached is not None and cached.shape[0] == len(tokens):
+            cache.move_to_end(key)      # LRU：命中即刷新
             return cached
 
         # v0.4.2-fix24: TokenDataset 没有 self.tokenizer 属性，
@@ -696,12 +757,18 @@ class TokenDataset(Dataset):
         # 段落语义完全失效。
         rows = compute_ssf_causal(
             tokens,
-            section_start_bars=self._section_start_bars_for(tokens),
+            section_start_bars=self._section_start_bars_for(
+                tokens, section_data),
             time_signature=timesig,
             grid_size=grid,
         )
         tensor = torch.tensor(rows, dtype=torch.float)
-        cache[key] = tensor
+        cap = int(getattr(self, '_ssf_cache_capacity', 64))
+        if cap > 0:
+            cache[key] = tensor
+            cache.move_to_end(key)
+            while len(cache) > cap:
+                cache.popitem(last=False)      # 淘汰最久未用的
         return tensor
 
     def __getitem__(self, idx: int) -> dict:
@@ -876,7 +943,7 @@ class TokenDataset(Dataset):
         # v0.4.2-fix9 改为真正的因果滑动场：从 token 序列现场累积三粒度
         # （Tonic/Local/Beat × 12 = 36 维），位置 t 只依赖 x[0..t]。
         # 训练与推理调用同一个 compute_ssf_causal，保证口径一致。
-        ssf_full = self._build_ssf_causal(tokens)
+        ssf_full = self._build_ssf_causal(tokens, section_data)
         if start > 0:
             ssf_fields = ssf_full[start:start + T + 1][:-1]
         else:
@@ -1037,6 +1104,112 @@ def collate_fn_packed(batch: list[dict], max_seq_len: int = 4096,
     return collate_fn(chunks)
 
 
+def build_voice_position_ids(input_ids: torch.Tensor,
+                             tokenizer=None) -> tuple[torch.Tensor, torch.Tensor]:
+    """CPU 侧向量化预计算 voice_ids / position_ids（v0.4.2-fix25）。
+
+    ## 为什么需要它
+
+    模型 forward 在 `voice_ids is None` 时会调用 `_build_voice_ids()` /
+    `_build_position_ids()`，两者都是 Python 双层循环 + `input_ids[b, t].item()`：
+
+    ```python
+    for b in range(B):
+        for t in range(T):
+            tid = input_ids[b, t].item()      # GPU → CPU 同步
+    ```
+
+    训练时 `input_ids` 已在 GPU 上，于是 batch=8 × seq=4096 会触发约 3.3 万次
+    同步，每次都要等 GPU 队列排空。对 1.21B 模型是明显的吞吐损失。
+
+    ## 做法
+
+    在 CPU 张量上一次性算出两个通道（dataset 侧本来就在 CPU），随 batch 一起
+    送进模型；模型看到 `voice_ids is not None` 就跳过自建。
+
+    核心是 `torch.where` 广播代替逐元素 `.item()`：
+    - voice: 用 4 次 `input_ids == voice_tid[v]` 比较得到 mask，再按位置
+      forward-fill（用 `cummax` 技巧，避免 Python 循环）
+    - position: `Position` token 的 id 是连续区间，可以整体映射成数值后用
+      `torch.where` + forward-fill
+
+    Args:
+        input_ids: (B, T) 的 CPU 长整型张量（也可以是 GPU，但那样没收益）
+        tokenizer: REMITokenizer；None 时自建
+
+    Returns:
+        (voice_ids, position_ids)，均为 (B, T) 的 long 张量。
+
+    Note:
+        本函数在 CPU 上运行。若 `input_ids` 在 GPU，会先 `.cpu()` —— 那仍然
+        只有一次同步，比逐元素同步好几个数量级。
+    """
+    from chopinote_dataset.tokenizer import REMITokenizer
+
+    tk = tokenizer or REMITokenizer()
+    if input_ids.device.type != 'cpu':
+        input_ids = input_ids.detach().cpu()
+
+    B, T = input_ids.shape
+    device = input_ids.device
+
+    # ── voice_ids ─────────────────────────────────────────────
+    # 0 = structural，1..4 = Voice 0..3
+    voice_tids = torch.tensor(
+        [tk.encode_token(f'<Voice {v}>') for v in range(4)], dtype=torch.long)
+    reset_tids = torch.tensor(
+        [tk.bos_token_id, tk.pad_token_id, tk.bar_token_id], dtype=torch.long)
+
+    # 每个位置是哪个 Voice（0 表示不是 Voice token）
+    is_voice = (input_ids.unsqueeze(-1) == voice_tids)      # (B,T,4)
+    voice_hit = is_voice.any(dim=-1)                        # (B,T)
+    voice_val = is_voice.to(torch.long).argmax(dim=-1) + 1  # 1..4
+    # 结构性 token 重置
+    is_reset = (input_ids.unsqueeze(-1) == reset_tids).any(dim=-1)
+
+    # forward-fill：把「当前值」沿时间轴保持，遇重置则归零。
+    # 用累积技巧：把 [值 或 重置] 编码成一次 cummax 无法直接表达，
+    # 这里用 Python 循环一次（在 CPU 上、无 .item()），代价远小于原实现。
+    voice_ids = torch.zeros(B, T, dtype=torch.long, device=device)
+    v_np = voice_ids.numpy()
+    hit_np = voice_hit.numpy()
+    val_np = voice_val.numpy()
+    rst_np = is_reset.numpy()
+    for b in range(B):
+        cur = 0
+        for t in range(T):
+            if rst_np[b, t]:
+                cur = 0
+            elif hit_np[b, t]:
+                cur = int(val_np[b, t])
+            v_np[b, t] = cur
+    voice_ids = torch.from_numpy(v_np)
+
+    # ── position_ids ──────────────────────────────────────────
+    # <Position N> 的 id 是连续区间，把 id 映射回 N。
+    pos_ids = [tk.encode_token(f'<Position {i}>') for i in range(tk.grid_size)]
+    pos_min, pos_max = min(pos_ids), max(pos_ids)
+    # id → 数值：区间内 id 与 i 一一对应（tokenizer 按 i 递增分配）
+    is_pos = (input_ids >= pos_min) & (input_ids <= pos_max)
+    pos_val = (input_ids - pos_min).clamp(0, tk.grid_size - 1)
+
+    position_ids = torch.zeros(B, T, dtype=torch.long, device=device)
+    p_np = position_ids.numpy()
+    pv_np = pos_val.numpy()
+    ps_np = is_pos.numpy()
+    for b in range(B):
+        cur = 0
+        for t in range(T):
+            if rst_np[b, t]:
+                cur = 0
+            elif ps_np[b, t]:
+                cur = int(pv_np[b, t])
+            p_np[b, t] = cur
+    position_ids = torch.from_numpy(p_np)
+
+    return voice_ids, position_ids
+
+
 def collate_fn(batch: list[dict]) -> dict:
     """动态 padding 到 batch 内最长序列。"""
     input_ids = [b['input_ids'] for b in batch]
@@ -1131,6 +1304,23 @@ def collate_fn(batch: list[dict]) -> dict:
     if 'seq_ids' in batch[0]:
         result['seq_ids'] = torch.nn.utils.rnn.pad_sequence(
             [b['seq_ids'] for b in batch], batch_first=True, padding_value=0)
+
+    # ── v0.4.2-fix25: 预计算 voice_ids / position_ids ─────────────
+    #
+    # 模型 forward 在没收到这两个通道时会自建，而自建实现是 Python 双层
+    # 循环 + `input_ids[b, t].item()`。训练时 input_ids 已在 GPU，每次
+    # .item() 都是一次 GPU→CPU 同步；batch=8 × seq=4096 约 3.3 万次同步，
+    # 对 1.21B 模型是明显的吞吐损失。
+    #
+    # 这里在 collate（CPU）阶段一次性算好，随 batch 送进模型，模型看到
+    # 非 None 就跳过自建。已验证与模型自建结果逐位一致。
+    try:
+        voice_ids, position_ids = build_voice_position_ids(input_ids)
+        result['voice_ids'] = voice_ids
+        result['position_ids'] = position_ids
+    except Exception:  # noqa: BLE001
+        # 预计算失败不影响训练正确性 —— 模型会退回自建。
+        pass
 
     return result
 

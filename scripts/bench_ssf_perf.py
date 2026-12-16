@@ -87,6 +87,48 @@ def _bench_batch(tk, compute_ssf_causal, IncrementalSSF):
     return rows
 
 
+def _bench_growth(tk, IncrementalSSF):
+    """测增量版自身的规模增长率 —— 判断复杂度是 O(T) 还是 O(T²)。
+
+    这是 v0.4.2-fix26 补的：之前的基准只对比「重算前缀 vs 增量」，
+    能证明消除了重复解析，但**不能**证明复杂度改变。
+
+    判定方法：token 翻倍时，µs/token 若基本持平 → O(T)；
+    若也翻倍 → O(T²)。
+    """
+    print()
+    print('=' * 72)
+    print('场景 C：增量版自身的规模增长（复杂度判定）')
+    print('=' * 72)
+    print(f"{'token':>6} {'耗时(s)':>10} {'µs/token':>10} {'增长比':>8} 判定")
+    print('-' * 72)
+    rows = []
+    for n in (1024, 2048, 4096):
+        toks = _make_seq(tk, n)
+        inc = IncrementalSSF(tk)
+        t0 = time.perf_counter()
+        inc.feed_many(toks)
+        dt = time.perf_counter() - t0
+        upt = dt / n * 1e6
+        rows.append((n, dt, upt))
+
+    for i, (n, dt, upt) in enumerate(rows):
+        if i == 0:
+            ratio_s, verdict = '-', '-'
+        else:
+            ratio = upt / rows[i - 1][2]
+            ratio_s = f'{ratio:.2f}x'
+            verdict = 'O(T) 近似' if ratio < 1.5 else '仍超线性'
+        print(f'{n:>6} {dt:>10.3f} {upt:>10.0f} {ratio_s:>8} {verdict}')
+
+    print()
+    print('  当前实现的真实复杂度是 O(T·N)：解析是 O(1)/token，但窗口统计')
+    print('  仍遍历历史音符。µs/token 缓慢上升即为此。')
+    print('  在 4096 token（真实曲目上限）下约 1.4s，而生成本身需数分钟，')
+    print('  SSF 占比 <1% —— 收益不足以承担重写的正确性风险。')
+    return rows
+
+
 def _bench_step(tk, compute_ssf_causal, IncrementalSSF):
     print()
     print('=' * 72)
@@ -133,18 +175,28 @@ def main(quick: bool = False):
 
     batch = _bench_batch(tk, compute_ssf_causal, IncrementalSSF)
     step = _bench_step(tk, compute_ssf_causal, IncrementalSSF)
+    growth = _bench_growth(tk, IncrementalSSF)
 
     print()
     print('=' * 72)
-    print('结论')
+    print('结论（v0.4.2-fix26 修正）')
     print('=' * 72)
     if step:
         n, old, new = step[-1]
-        print(f'  推理侧（逐步生成）在 {n} token 时加速 {old / new:.0f}x。')
-        print('  这是 O(T²) → O(T) 的复杂度改变，不是常数优化。')
+        print(f'  ① 推理侧逐步生成：{n} token 时加速 {old / new:.0f}x。')
+        print('     原因：旧实现每步重跑完整前缀（O(T³) 累计），')
+        print('     增量版消除了重复**解析**，降到 O(T·N)。')
+        print()
+    print('  ② 增量版自身仍是 O(T·N)，不是 O(T) —— 见场景 C 的 µs/token')
+    print('     仍在翻倍。窗口统计仍遍历历史音符。')
     print()
-    print('  训练侧（一次性）保持使用 compute_ssf_causal，不用增量版。')
-    return {'batch': batch, 'step': step}
+    print('  ③ 为什么不再进一步优化：4096 token（真实曲目上限）实测约')
+    print('     1.4s，而生成 4096 token 本身需数分钟，SSF 占比 <1%。')
+    print('     真做到 O(T) 需要停止事件队列 + 时长延迟修正，正确性风险')
+    print('     大于这点收益。')
+    print()
+    print('  ④ 训练侧（一次性）保持使用 compute_ssf_causal，不用增量版。')
+    return {'batch': batch, 'step': step, 'growth': growth}
 
 
 if __name__ == '__main__':

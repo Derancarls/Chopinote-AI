@@ -579,6 +579,14 @@ class Trainer:
                         model_kwargs['return_sec_head'] = True
                     if seq_ids_tensor is not None:
                         model_kwargs['seq_ids'] = seq_ids_tensor
+                    # v0.4.2-fix25: 传入 collate 阶段预计算的 voice/position。
+                    # 不传的话模型会走 _build_voice_ids/_build_position_ids，
+                    # 那是 Python 双层循环 + input_ids[b,t].item()，在 GPU 张量
+                    # 上每次 .item() 都是一次同步，batch=8×seq=4096 约 3.3 万次。
+                    if 'voice_ids' in batch:
+                        model_kwargs['voice_ids'] = batch['voice_ids'].to(self.device)
+                    if 'position_ids' in batch:
+                        model_kwargs['position_ids'] = batch['position_ids'].to(self.device)
                     model_kwargs['return_aux'] = True
                     output = model(input_ids, attention_mask, **model_kwargs)
 
@@ -1559,6 +1567,11 @@ class Trainer:
 
                 if seq_ids_tensor is not None:
                     model_kwargs['seq_ids'] = seq_ids_tensor
+                # v0.4.2-fix25: 同主训练循环，传入预计算通道避免 GPU-CPU 同步
+                if 'voice_ids' in batch:
+                    model_kwargs['voice_ids'] = batch['voice_ids'].to(self.device)
+                if 'position_ids' in batch:
+                    model_kwargs['position_ids'] = batch['position_ids'].to(self.device)
                 model_kwargs['return_aux'] = True
                 with autocast('cuda', dtype=torch.bfloat16):
                     output = self.model(input_ids, attention_mask, **model_kwargs)

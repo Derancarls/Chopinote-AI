@@ -648,3 +648,96 @@ def test_section_start_bars_works_without_tokenizer_attr(tk):
             tk.encode_token('<Tonic G>')]
 
     assert fn(_Bare(), toks) == [0, 1]
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  ⑩ P1-1 回归：段落边界必须能从 LMDB 侧信道读取（v0.4.2-fix25）
+# ═══════════════════════════════════════════════════════════════════
+
+def test_section_bars_from_lmdb_sidechannel(tk):
+    """真实数据里没有 <Section> token，段落信息只在 LMDB 侧信道。
+
+    annotate_sections_v2.py 输出 section_bar_boundaries /
+    section_token_positions 写进 LMDB 的 v5:<id>:sec，**不修改 token 序列**。
+
+    修复前 _section_start_bars_for 只扫 token 流里的 <Section>，对真实语料
+    永远返回 None → TonicField 永不按段重置；而推理侧按 A1 规划会重置，
+    造成训练/推理语义不一致。
+    """
+    fn = _extract_section_fn()
+
+    toks = [tk.bos_token_id]
+    for _ in range(4):
+        toks += [tk.bar_token_id, tk.encode_token('<Tonic C>')]
+
+    class _Bare:
+        pass
+
+    # 显式 bar 边界
+    assert fn(_Bare(), toks,
+              {'section_bar_boundaries': [0, 2]}) == [0, 2]
+
+
+def test_section_bars_from_token_positions(tk):
+    """只有 section_token_positions 时，必须把 token offset 换算成 bar。"""
+    fn = _extract_section_fn()
+
+    toks = [tk.bos_token_id]
+    bar_starts = []
+    for i in range(4):
+        bar_starts.append(len(toks))
+        toks += [tk.bar_token_id, tk.encode_token('<Tonic C>')]
+
+    class _Bare:
+        pass
+
+    # 用第 0、2 个小节的真实 token offset
+    sd = {'section_token_positions': [bar_starts[0], bar_starts[2]]}
+    assert fn(_Bare(), toks, sd) == [0, 2]
+
+
+def test_section_bars_falls_back_to_scanning(tk):
+    """没有 section_data 时退回扫 <Section> token（旧行为保留）。"""
+    fn = _extract_section_fn()
+
+    toks = [tk.bos_token_id,
+            tk.bar_token_id, tk.encode_token('<Section exposition>'),
+            tk.bar_token_id, tk.encode_token('<Tonic C>'),
+            tk.bar_token_id, tk.encode_token('<Section development>')]
+
+    class _Bare:
+        pass
+
+    assert fn(_Bare(), toks, None) == [0, 2]
+
+
+def test_section_bars_none_when_no_info(tk):
+    """完全没有段落信息时返回 None（退化为整曲一段）。"""
+    fn = _extract_section_fn()
+
+    class _Bare:
+        pass
+
+    toks = [tk.bos_token_id, tk.bar_token_id]
+    assert fn(_Bare(), toks, None) is None
+    assert fn(_Bare(), toks, {}) is None
+
+
+def test_ssf_cache_key_includes_section_info():
+    """SSF 缓存 key 必须同时覆盖 tokens 与段落边界。
+
+    同一串 token 在不同段落划分下算出的 SSF 不同（TonicField 按段重置），
+    若 key 只看 tokens 会返回错误的缓存。
+    """
+    src = (ROOT / 'chopinote_model' / 'dataset.py').read_text(encoding='utf-8')
+    assert 'section_bar_boundaries' in src
+    # key 必须是个元组，同时包含 token 哈希与段落哈希
+    assert 'key = (hash(tuple(tokens)), _sec_key)' in src, (
+        '缓存 key 未包含段落信息')
+
+
+def test_dataset_passes_section_data_to_ssf():
+    """__getitem__ 必须把 section_data 传给 _build_ssf_causal。"""
+    src = (ROOT / 'chopinote_model' / 'dataset.py').read_text(encoding='utf-8')
+    assert '_build_ssf_causal(tokens, section_data)' in src, (
+        'section_data 未传给 SSF —— 真实数据的段落边界会丢失')
