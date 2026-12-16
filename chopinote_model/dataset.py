@@ -624,16 +624,21 @@ class TokenDataset(Dataset):
         返回升序、去重、且以 0 开头的 bar 索引列表；一个 Section 都没有时
         返回 None（退化为整曲一段，与旧行为一致）。
         """
+        # TokenDataset 不持有 tokenizer 实例（各处都是临时创建），
+        # 这里同样自建一个，避免引用不存在的 self.tokenizer。
+        from chopinote_dataset.tokenizer import REMITokenizer
+        tk = REMITokenizer()
+
         starts: list[int] = []
         bar = -1
-        bar_tid = self.tokenizer.bar_token_id
-        sec_prefix = self.tokenizer.SECTION
+        bar_tid = tk.bar_token_id
+        sec_prefix = tk.SECTION
         for tid in tokens:
             if tid == bar_tid:
                 bar += 1
                 continue
             try:
-                name = self.tokenizer.decode_token(tid)
+                name = tk.decode_token(tid)
             except Exception:  # noqa: BLE001
                 continue
             if isinstance(name, str) and name.startswith(sec_prefix):
@@ -666,9 +671,13 @@ class TokenDataset(Dataset):
         if cached is not None and cached.shape[0] == len(tokens):
             return cached
 
-        grid = getattr(getattr(self, 'tokenizer', None), 'grid_size', 32)
+        # v0.4.2-fix24: TokenDataset 没有 self.tokenizer 属性，
+        # 之前用 getattr(..., None) 会静默退化成默认值（grid=32、
+        # 拍号 4/4），拍号识别实际从未生效。这里显式创建。
+        from chopinote_dataset.tokenizer import REMITokenizer
+        tk = REMITokenizer()
+        grid = tk.grid_size
         timesig = '4/4'
-        tk = getattr(self, 'tokenizer', None)
         ts_prefix = getattr(tk, 'TIMESIG', '<TimeSig')
         for tid in tokens[:64]:          # 拍号只在头部，扫前 64 个足够
             try:

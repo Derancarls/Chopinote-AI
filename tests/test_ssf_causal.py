@@ -271,6 +271,7 @@ def test_dataset_builds_36_dim_ssf(ssf_mod, tk):
     class _Fake:
         tokenizer = tk
         _build_ssf_causal = TokenDataset._build_ssf_causal
+        _section_start_bars_for = TokenDataset._section_start_bars_for
 
     toks = _seq(tk, [[(0, 0, 4), (4, 4, 4)]])
     out = _Fake()._build_ssf_causal(toks)
@@ -290,6 +291,7 @@ def test_dataset_ssf_cache_returns_same_object(ssf_mod, tk):
     class _Fake:
         tokenizer = tk
         _build_ssf_causal = TokenDataset._build_ssf_causal
+        _section_start_bars_for = TokenDataset._section_start_bars_for
 
     ds = _Fake()
     toks = _seq(tk, [[(0, 0, 4)]])
@@ -341,6 +343,7 @@ def test_inference_and_training_ssf_agree(ssf_mod, tk):
     class _Fake:
         tokenizer = tk
         _build_ssf_causal = TokenDataset._build_ssf_causal
+        _section_start_bars_for = TokenDataset._section_start_bars_for
 
     toks = _seq(tk, [[(0, 0, 4), (4, 4, 4), (8, 7, 4)], [(0, 2, 4)]])
     training_side = _Fake()._build_ssf_causal(toks)

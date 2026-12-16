@@ -602,3 +602,49 @@ def test_incremental_is_faster_for_stepwise_generation(tk):
 
     assert dt_new < dt_old / 5, (
         f'增量版未体现优势：旧 {dt_old:.3f}s vs 新 {dt_new:.3f}s')
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  ⑨ 回归：TokenDataset 不持有 tokenizer 属性（v0.4.2-fix24）
+# ═══════════════════════════════════════════════════════════════════
+
+def test_dataset_has_no_self_tokenizer_reference():
+    """dataset.py 不得在运行时引用 self.tokenizer。
+
+    TokenDataset 从未在 __init__ 里设置 self.tokenizer（各处都是临时创建
+    REMITokenizer 实例）。我在加 _section_start_bars_for 时误用了
+    self.tokenizer，导致 5 个测试报
+    `'TokenDataset' object has no attribute 'tokenizer'`。
+
+    这条用 AST 扫描，确保不再有运行时引用。
+    """
+    src = (ROOT / 'chopinote_model' / 'dataset.py').read_text(encoding='utf-8')
+    tree = ast.parse(src)
+    bad = []
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == 'self'
+                and node.attr == 'tokenizer'):
+            bad.append(node.lineno)
+    assert not bad, (
+        f'dataset.py 第 {bad} 行引用了不存在的 self.tokenizer')
+
+
+def test_section_start_bars_works_without_tokenizer_attr(tk):
+    """_section_start_bars_for 必须能在没有 self.tokenizer 的对象上工作。
+
+    这正是 CI 失败的场景：方法内部自建 tokenizer，不依赖宿主属性。
+    """
+    fn = _extract_section_fn()
+
+    class _Bare:
+        """只有 tokenizer 之外的任何东西都没有。"""
+
+    toks = [tk.bos_token_id, tk.bar_token_id,
+            tk.encode_token('<Section exposition>'),
+            tk.encode_token('<Tonic C>'), tk.bar_token_id,
+            tk.encode_token('<Section development>'),
+            tk.encode_token('<Tonic G>')]
+
+    assert fn(_Bare(), toks) == [0, 1]
