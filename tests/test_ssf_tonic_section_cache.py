@@ -97,8 +97,9 @@ def test_ssf_shifts_with_tonic_change(tk):
 def test_cross_tonic_notes_are_converted(tk):
     """跨转调累积时，旧音符必须换算到新主音坐标系。
 
-    C 段弹 C-E-G，转 G 段后若不换算，TonicField 里 C 调的音会原样保留；
-    正确行为是它们被换算成相对 G 的音级（C→5、E→9、G→0）。
+    注意：本测试的断言较宽松（只检查归一化与部分音级非零），真正精确的
+    音级映射验证在 test_cross_tonic_pitch_class_mapping_exact()。保留本条
+    是为了覆盖「不传段落边界、跨调累积」这条路径本身不崩。
     """
     from scripts.generate_ssf import compute_ssf_causal
 
@@ -108,15 +109,11 @@ def test_cross_tonic_notes_are_converted(tk):
     for _ in range(2):
         toks += _bar(tk, 'G', [(0, 0, 4), (4, 4, 4), (8, 7, 4)])
 
-    # 不传段落边界 → TonicField 跨调累积，正是检验换算的场景
     ssf = compute_ssf_causal(toks, section_start_bars=None)
     last = ssf[-1][0:12]
 
-    # G 段当前主音是 G，本段 G-B-D 落在音级 0/4/7
-    assert last[0] > 0 and last[4] > 0 and last[7] > 0
-    # C 调的音被换算后落到 5(C)、9(E)、0(G)，不应再出现在 0/4/7 之外的
-    # 原样位置 —— 具体验证：音级 0 的含量应高于「全是 C 段」时
-    assert sum(last) == pytest.approx(1.0, abs=1e-6)
+    assert sum(last) == pytest.approx(1.0, abs=1e-6), 'TonicField 必须归一化'
+    assert sum(1 for v in last if v > 0) >= 3, '跨调累积应包含多个音级'
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -224,3 +221,384 @@ def test_demonstrate_old_cache_collision():
 
     # 新方案不碰撞
     assert hash(tuple(a)) != hash(tuple(b))
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  ④ 转调坐标一致性（强化版：断言具体音级，而非弱不等式）
+# ═══════════════════════════════════════════════════════════════════
+
+def test_cross_tonic_pitch_class_mapping_exact(tk):
+    """精确验证跨转调的音级换算。
+
+    C 调弹 C-E-G（interval 0/4/7，主音 pc=0），转到 G 调（主音 pc=7）后，
+    这些旧音符必须被换算成相对 G 的音级：
+
+        C(pc 0) → (0-7)%12 = 5
+        E(pc 4) → (4-7)%12 = 9
+        G(pc 7) → (7-7)%12 = 0
+
+    修复前直接用 iv%12，会原样保留在 0/4/7 —— 那正是 C 调的形状。
+    本条断言精确的音级位置，弱不等式抓不住这个区别。
+    """
+    from scripts.generate_ssf import compute_ssf_causal
+
+    toks = [tk.bos_token_id]
+    # C 段：只弹 C-E-G
+    for _ in range(2):
+        toks += _bar(tk, 'C', [(0, 0, 4), (4, 4, 4), (8, 7, 4)])
+    # 转 G 段：一个音都不弹（这样最后 TonicField 只反映 C 段的存量）
+    for _ in range(2):
+        toks += _bar(tk, 'G', [])
+
+    ssf = compute_ssf_causal(toks, section_start_bars=None)
+    last = ssf[-1][0:12]
+
+    # 相对 G 主音，C-E-G 应落在 5 / 9 / 0
+    assert last[5] == pytest.approx(1 / 3, abs=1e-6), f'C 应换算到音级 5，实际 {last}'
+    assert last[9] == pytest.approx(1 / 3, abs=1e-6), f'E 应换算到音级 9，实际 {last}'
+    assert last[0] == pytest.approx(1 / 3, abs=1e-6), f'G 应换算到音级 0，实际 {last}'
+    # 修复前的错误结果：原样留在 4 和 7
+    assert last[4] == pytest.approx(0.0, abs=1e-6), '音级 4 不该有内容（那是未换算的痕迹）'
+    assert last[7] == pytest.approx(0.0, abs=1e-6), '音级 7 不该有内容（那是未换算的痕迹）'
+
+
+def test_same_absolute_pitch_under_different_tonic(tk):
+    """同一个绝对音高在不同调下必须落到不同音级。
+
+    C 调下弹 G（interval 7），与 G 调下弹 G（interval 0）是同一个音，
+    但因为主音不同，音级分别是 7 和 0。
+    """
+    from scripts.generate_ssf import compute_ssf_causal
+
+    seq_c = [tk.bos_token_id] + _bar(tk, 'C', [(0, 7, 4)])
+    seq_g = [tk.bos_token_id] + _bar(tk, 'G', [(0, 0, 4)])
+
+    ssf_c = compute_ssf_causal(seq_c)[-1][0:12]
+    ssf_g = compute_ssf_causal(seq_g)[-1][0:12]
+
+    assert ssf_c[7] == pytest.approx(1.0), 'C 调下 G 音 → 音级 7'
+    assert ssf_g[0] == pytest.approx(1.0), 'G 调下 G 音 → 音级 0（主音）'
+    assert ssf_c != ssf_g
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  ⑤ 多段落重置（3+ 段）
+# ═══════════════════════════════════════════════════════════════════
+
+def test_tonic_field_resets_across_three_sections(tk):
+    """三段（C→G→D）时，每一段开头都必须重置。
+
+    只测两段容易漏掉「第二段之后不再重置」这类边界 bug。
+    """
+    from scripts.generate_ssf import compute_ssf_causal
+
+    toks = [tk.bos_token_id]
+    plan = [('C', 1), ('G', 1), ('D', 1)]
+    for tonic, _ in plan:
+        toks += _bar(tk, tonic, [(0, 0, 4)])
+
+    starts = [0, 1, 2]
+    ssf = compute_ssf_causal(toks, section_start_bars=starts)
+
+    # 每段的第一个 Note_ON 位置
+    bar_cnt, hits = 0, []
+    for i, t in enumerate(toks):
+        if t == tk.bar_token_id:
+            bar_cnt += 1
+        if t == tk.encode_token('<Note_ON 0>'):
+            hits.append((bar_cnt, i))
+    assert len(hits) == 3
+
+    for bar_no, idx in hits:
+        seg = ssf[idx][0:12]
+        # 每段开头只弹了本段主音（相对本段是音级 0）
+        assert seg[0] == pytest.approx(1.0, abs=1e-6), (
+            f'第 {bar_no} 小节（段首）TonicField 应只含本段音，实际 {seg}')
+
+
+def test_local_field_resets_every_bar_regardless_of_section(tk):
+    """LocalField 每小节重置，与段落边界无关。"""
+    from scripts.generate_ssf import compute_ssf_causal
+
+    toks = [tk.bos_token_id]
+    toks += _bar(tk, 'C', [(0, 0, 4)])     # 第 0 小节弹 C
+    toks += _bar(tk, 'C', [(0, 7, 4)])     # 第 1 小节弹 G
+
+    ssf = compute_ssf_causal(toks, section_start_bars=[0])   # 同一段
+
+    bar_cnt, idx1 = 0, None
+    for i, t in enumerate(toks):
+        if t == tk.bar_token_id:
+            bar_cnt += 1
+        if bar_cnt == 2 and t == tk.encode_token('<Note_ON 7>'):
+            idx1 = i
+            break
+    assert idx1 is not None
+    local = ssf[idx1][12:24]
+    assert local[7] == pytest.approx(1.0, abs=1e-6), 'LocalField 应只含本小节'
+    assert local[0] == pytest.approx(0.0, abs=1e-6), '不该含上一小节的音'
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  ⑥ 长序列性能（防 O(T²) 退化到不可用）
+# ═══════════════════════════════════════════════════════════════════
+
+def _make_long_seq(tk, n_bars):
+    toks = [tk.bos_token_id]
+    for _ in range(n_bars):
+        toks += [tk.bar_token_id, tk.encode_token('<Tonic C>'),
+                 tk.encode_token('<TimeSig 4/4>')]
+        for beat in range(4):
+            for iv in (0, 4, 7):
+                toks += [tk.encode_token(f'<Position {beat * 4}>'),
+                         tk.encode_token('<Voice 0>'),
+                         tk.encode_token(f'<Note_ON {iv}>'),
+                         tk.encode_token('<Velocity 4>'),
+                         tk.encode_token('<Duration 4>')]
+    return toks
+
+
+def test_long_sequence_completes_in_reasonable_time(tk):
+    """32 小节必须在合理时间内算完。
+
+    当前实现是 O(T·N)：每个 token 遍历全部音符。实测 32 小节 2017 token
+    约 0.6s，64 小节 4033 token 约 2.5s —— 明显超线性。
+    本测试设一个宽松上限，防止将来退化成完全不可用。
+    """
+    import time
+
+    from scripts.generate_ssf import compute_ssf_causal
+
+    toks = _make_long_seq(tk, 32)
+    t0 = time.perf_counter()
+    out = compute_ssf_causal(toks)
+    elapsed = time.perf_counter() - t0
+
+    assert len(out) == len(toks)
+    assert elapsed < 5.0, (
+        f'32 小节耗时 {elapsed:.2f}s，超过 5s 上限 —— '
+        f'复杂度可能退化了')
+
+
+def test_complexity_is_not_quadratic(tk):
+    """token 数翻倍时，耗时不应增长超过 4 倍（O(T²) 的界限）。
+
+    实测当前实现接近 O(T²)。这条给出明确的可接受边界：如果真退化成
+    O(T²) 且常数变大，这里会失败，提示需要改成滚动窗口。
+    """
+    import time
+
+    from scripts.generate_ssf import compute_ssf_causal
+
+    seq_small = _make_long_seq(tk, 8)
+    seq_big = _make_long_seq(tk, 16)      # 约 2 倍 token
+
+    t0 = time.perf_counter()
+    compute_ssf_causal(seq_small)
+    dt_small = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    compute_ssf_causal(seq_big)
+    dt_big = time.perf_counter() - t0
+
+    ratio = dt_big / max(dt_small, 1e-9)
+    assert ratio < 6.0, (
+        f'token 翻倍后耗时增长 {ratio:.1f}x，超出预期（应接近 4x 以内）')
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  ⑦ 增量计算（v0.4.2-fix23）
+# ═══════════════════════════════════════════════════════════════════
+
+def _seq(tk, n_bars=2):
+    toks = [tk.bos_token_id]
+    for _ in range(n_bars):
+        toks += [tk.bar_token_id, tk.encode_token('<Tonic C>'),
+                 tk.encode_token('<TimeSig 4/4>')]
+        for beat in range(4):
+            for iv in (0, 4, 7):
+                toks += [tk.encode_token(f'<Position {beat * 4}>'),
+                         tk.encode_token('<Voice 0>'),
+                         tk.encode_token(f'<Note_ON {iv}>'),
+                         tk.encode_token('<Velocity 4>'),
+                         tk.encode_token('<Duration 4>')]
+    return toks
+
+
+def test_incremental_matches_batch(tk):
+    """增量计算必须与一次性计算逐位一致。
+
+    这是最核心的验收：训练用一次性、推理用增量，两者口径必须相同，
+    否则模型训练时学到的条件分布与生成时看到的不同。
+    """
+    from scripts.generate_ssf import IncrementalSSF, compute_ssf_causal
+
+    toks = _seq(tk, 3)
+    ref = compute_ssf_causal(toks, time_signature='4/4')
+    inc = IncrementalSSF(tk, time_signature='4/4')
+    got = inc.feed_many(toks)
+
+    assert len(got) == len(ref)
+    for i, (a, b) in enumerate(zip(ref, got)):
+        assert a == pytest.approx(b, abs=1e-9), f'第 {i} 个 token 不一致'
+
+
+@pytest.mark.parametrize('case', ['bos_only', 'no_notes', 'sustain',
+                                  'multi_voice', 'six_eight', 'sections'])
+def test_incremental_matches_batch_edge_cases(tk, case):
+    """边界场景下增量与一次性也必须一致。"""
+    from scripts.generate_ssf import IncrementalSSF, compute_ssf_causal
+
+    secs, ts = None, '4/4'
+    if case == 'bos_only':
+        toks = [tk.bos_token_id]
+    elif case == 'no_notes':
+        toks = [tk.bos_token_id, tk.bar_token_id, tk.encode_token('<Tonic C>')]
+    elif case == 'sustain':
+        toks = [tk.bos_token_id]
+        toks += [tk.bar_token_id, tk.encode_token('<Tonic C>'),
+                 tk.encode_token('<TimeSig 4/4>'),
+                 tk.encode_token('<Position 12>'), tk.encode_token('<Voice 0>'),
+                 tk.encode_token('<Note_ON 0>'), tk.encode_token('<Velocity 4>'),
+                 tk.encode_token('<Duration 8>')]
+        toks += [tk.bar_token_id, tk.encode_token('<Tonic C>'),
+                 tk.encode_token('<TimeSig 4/4>'),
+                 tk.encode_token('<Position 0>'), tk.encode_token('<Voice 0>'),
+                 tk.encode_token('<Note_ON 4>'), tk.encode_token('<Velocity 4>'),
+                 tk.encode_token('<Duration 4>')]
+    elif case == 'multi_voice':
+        toks = [tk.bos_token_id, tk.bar_token_id, tk.encode_token('<Tonic C>'),
+                tk.encode_token('<TimeSig 4/4>')]
+        for v, iv in [(0, -12), (1, -5), (3, -36)]:
+            toks += [tk.encode_token('<Position 0>'),
+                     tk.encode_token(f'<Voice {v}>'),
+                     tk.encode_token(f'<Note_ON {iv}>'),
+                     tk.encode_token('<Velocity 4>'),
+                     tk.encode_token('<Duration 4>')]
+    elif case == 'six_eight':
+        ts = '6/8'
+        toks = [tk.bos_token_id, tk.bar_token_id, tk.encode_token('<Tonic C>'),
+                tk.encode_token('<TimeSig 6/8>')]
+        for pos in (0, 2, 4):
+            toks += [tk.encode_token(f'<Position {pos}>'),
+                     tk.encode_token('<Voice 0>'),
+                     tk.encode_token('<Note_ON 0>'),
+                     tk.encode_token('<Velocity 4>'),
+                     tk.encode_token('<Duration 2>')]
+    else:  # sections
+        secs = [0, 1, 2]
+        toks = [tk.bos_token_id]
+        for t in ('C', 'G', 'D'):
+            toks += [tk.bar_token_id, tk.encode_token(f'<Tonic {t}>'),
+                     tk.encode_token('<TimeSig 4/4>'),
+                     tk.encode_token('<Position 0>'), tk.encode_token('<Voice 0>'),
+                     tk.encode_token('<Note_ON 0>'), tk.encode_token('<Velocity 4>'),
+                     tk.encode_token('<Duration 4>')]
+
+    ref = compute_ssf_causal(toks, section_start_bars=secs, time_signature=ts)
+    inc = IncrementalSSF(tk, time_signature=ts, section_start_bars=secs)
+    got = inc.feed_many(toks)
+
+    assert len(got) == len(ref)
+    for i, (a, b) in enumerate(zip(ref, got)):
+        assert a == pytest.approx(b, abs=1e-9), f'[{case}] 第 {i} 个 token 不一致'
+
+
+def test_incremental_autodetects_timesig(tk):
+    """time_signature=None 时增量版应从流中读取 <TimeSig>。"""
+    from scripts.generate_ssf import IncrementalSSF
+
+    toks = [tk.bos_token_id, tk.bar_token_id, tk.encode_token('<Tonic C>'),
+            tk.encode_token('<TimeSig 6/8>')]
+    inc = IncrementalSSF(tk, time_signature=None)
+    assert inc.bar_cap == 16          # 默认先按 4/4
+    inc.feed_many(toks)
+    assert inc.bar_cap == 12, '读完 <TimeSig 6/8> 后应更新为 12 帧'
+    assert inc.beat_frames == 2, '6/8 每拍 2 帧'
+
+
+def test_incremental_last_rows(tk):
+    """last_rows(n) 必须返回最后 n 行，供推理侧取用。"""
+    from scripts.generate_ssf import IncrementalSSF
+
+    toks = _seq(tk, 2)
+    inc = IncrementalSSF(tk, time_signature='4/4')
+    inc.feed_many(toks)
+    assert len(inc.last_rows(3)) == 3
+    assert inc.last_rows(3) == inc.out[-3:]
+
+
+def test_incremental_cache_is_bounded(tk):
+    """prefix 缓存必须有容量上限。"""
+    from scripts.generate_ssf import IncrementalSSF
+
+    inc = IncrementalSSF(tk, time_signature='4/4', cache_capacity=4)
+    inc.feed_many(_seq(tk, 2))
+    assert inc.cache_size <= 4, f'缓存无界增长: {inc.cache_size}'
+
+
+def test_incremental_reset(tk):
+    """reset 后应能重新开始，不残留旧状态。"""
+    from scripts.generate_ssf import IncrementalSSF
+
+    inc = IncrementalSSF(tk, time_signature='4/4')
+    inc.feed_many(_seq(tk, 1))
+    assert len(inc.out) > 0
+    inc.reset()
+    assert len(inc.out) == 0 and len(inc.tokens) == 0
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  ⑧ 性能基准脚本可运行性
+# ═══════════════════════════════════════════════════════════════════
+
+def test_bench_script_runs():
+    """scripts/bench_ssf_perf.py 必须能跑通并输出两种场景。
+
+    基准脚本是判断「增量优化是否真的有效」的唯一依据，SSF 实现改动后
+    若它挂了，就没人能重新验证那个结论。
+    """
+    import os
+    import subprocess
+    import sys as _sys
+
+    proc = subprocess.run(
+        [_sys.executable, str(ROOT / 'scripts' / 'bench_ssf_perf.py'), '--quick'],
+        capture_output=True, text=True, timeout=600, cwd=str(ROOT),
+        env={**os.environ,
+             'PYTHONPATH': f"{ROOT}:{os.environ.get('PYTHONPATH', '')}"})
+    assert proc.returncode == 0, f'基准脚本失败:\n{proc.stderr[-2000:]}'
+    out = proc.stdout
+    assert '场景 A' in out, '缺少一次性喂入场景'
+    assert '场景 B' in out, '缺少逐步生成场景'
+    assert '加速' in out, '缺少加速比输出'
+
+
+def test_incremental_is_faster_for_stepwise_generation(tk):
+    """逐步生成时，增量版必须显著快于「每步重算完整前缀」。
+
+    这是增量优化的全部意义：把 O(T²) 降到 O(T)。
+    本测试用较小规模（避免 CI 超时），但仍能体现数量级差异。
+    """
+    import time
+
+    from scripts.generate_ssf import IncrementalSSF, compute_ssf_causal
+
+    n = 256
+    toks = _seq(tk, max(1, n // 60))[:n]
+    if len(toks) < 64:
+        pytest.skip('序列太短，不足以体现复杂度差异')
+
+    t0 = time.perf_counter()
+    for i in range(1, len(toks) + 1):
+        compute_ssf_causal(toks[:i])
+    dt_old = time.perf_counter() - t0
+
+    inc = IncrementalSSF(tk, time_signature='4/4')
+    t0 = time.perf_counter()
+    for t in toks:
+        inc.feed(t)
+    dt_new = time.perf_counter() - t0
+
+    assert dt_new < dt_old / 5, (
+        f'增量版未体现优势：旧 {dt_old:.3f}s vs 新 {dt_new:.3f}s')

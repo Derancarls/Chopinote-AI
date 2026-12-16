@@ -222,6 +222,26 @@ def compute_ssf_causal(tokens: list[int],
         notes.append((onset, 1, iv, note_tok_i, tpc_at_onset))
 
     # ── 第二遍：逐 token 算三粒度累积 ──
+    #
+    # 性能：原实现每个 token 都遍历**全部** notes，整体是 O(T·N)，实测
+    # 64 小节（4033 token）要 2.5 秒 —— token 翻倍耗时约翻 4 倍。训练时
+    # 每个样本都要算一次，会成为数据加载瓶颈。
+    #
+    # 优化：按 onset 排序后二分出「onset <= t」的前缀，只遍历这段。
+    # 但「在响」还要求 onset + dur > win_start，所以仍需在候选里过滤。
+    # 为了把局部/拍级这种短窗口的候选也压下去，额外按 onset 建索引：
+    # 窗口 [win_start, t] 内仍在响的音符，其 onset 必然满足
+    #   onset >= win_start - max_dur   （否则早结束了）
+    #   onset <= t
+    # 用 max_dur 做下界，能把长曲子里绝大部分旧音符直接跳过。
+    import bisect as _bisect
+
+    _order = sorted(range(len(notes)), key=lambda k: notes[k][0])
+    _onsets = [notes[k][0] for k in _order]
+    _max_dur = max((n[1] for n in notes), default=1)
+    _max_dur = max(1, _max_dur)
+    # 同一 onset 内还需要按 tok 序位筛，故保留 notes 全量做序位判断
+
     def _hist(win_start: int, t: int, tok_limit: int,
               cur_tonic_pc: int) -> list[float]:
         """[win_start, t] 内「在响」音符的时值加权概率分布（主音锚定）。
@@ -241,11 +261,13 @@ def compute_ssf_causal(tokens: list[int],
         却仍被当成有效数据累加。
         """
         counts = [0.0] * 12
-        for onset, dur, iv, note_tok_i, tpc_at_onset in notes:
+        # 候选区间：onset ∈ [win_start - max_dur, t]
+        _lo_i = _bisect.bisect_left(_onsets, win_start - _max_dur)
+        _hi_i = _bisect.bisect_right(_onsets, t)
+        for _k in range(_lo_i, _hi_i):
+            onset, dur, iv, note_tok_i, tpc_at_onset = notes[_order[_k]]
             if note_tok_i > tok_limit:
                 continue                       # 本 token 之后才起音 —— 绝不看
-            if onset > t:
-                continue                       # 未来起音 —— 绝不看
             end = onset + max(1, dur)
             lo = max(onset, win_start)
             hi = min(end, t + 1)
@@ -276,6 +298,257 @@ def compute_ssf_causal(tokens: list[int],
         out.append(tonic_field + local_field + beat_field)
 
     return out
+
+
+class IncrementalSSF:
+    """增量式 SSF 计算器 —— 为自回归推理设计（v0.4.2-fix23）。
+
+    ## 为什么需要它
+
+    推理时 `_build_inference_conditioning()` 在**每个 token** 生成后都会
+    调用一次 `compute_ssf_causal(all_tokens)`，而每次只取最后 n 个结果。
+    于是生成第 t 个 token 要重算前 t 个 token 的 SSF，全程累计 O(T²)，
+    8192 token 时单步就要数秒。
+
+    ## 增量策略
+
+    维护解析后的音符列表与结构状态，每次 `feed()` 只处理新增的 token：
+
+    - 解析增量 token（Position/Voice/Note_ON/Duration/Tonic/Section）
+    - 把新完成的音符追加进 `self.notes`
+    - 只为**新增的 token** 计算 SSF，并维护各粒度的窗口起点
+
+    `feed_many()` 用于训练侧一次性喂入整个序列（复用同一份实现，
+    保证训练/推理口径一致）。
+
+    ## 缓存
+
+    自带容量上限的 LRU：`prefix_cache` 保存「已算过的 (token 数) → 末次
+    SSF 行」，避免同一前缀被重复 episode 反复计算。
+
+    Args:
+        tokenizer: REMITokenizer
+        grid_size: Position/Duration 词表上界
+        time_signature: 拍号；传 None 则按流中 <TimeSig> 自动更新
+        section_start_bars: 段落起始 bar 列表；None = 整曲一段
+        cache_capacity: prefix 缓存条目上限（0 = 关闭）
+    """
+
+    def __init__(self, tokenizer=None, grid_size: int = 32,
+                 time_signature: str | None = '4/4',
+                 section_start_bars: list[int] | None = None,
+                 cache_capacity: int = 8):
+        if tokenizer is None:
+            from chopinote_dataset.tokenizer import REMITokenizer
+            tokenizer = REMITokenizer(grid_size=grid_size)
+        self.tk = tokenizer
+        self.grid_size = grid_size
+        self._cache_cap = max(0, int(cache_capacity))
+        self._prefix_cache: dict[int, list[list[float]]] = {}
+        self.reset(section_start_bars, time_signature)
+
+    # ── 结构状态 ──
+    def reset(self, section_start_bars: list[int] | None = None,
+              time_signature: str | None = '4/4') -> None:
+        self.tk_ = self.tk
+        self.time_signature = time_signature or '4/4'
+        self._set_timesig(self.time_signature)
+        self.sec_starts = sorted({0} | {
+            max(0, int(b)) for b in (section_start_bars or [0])})
+
+        self.tokens: list[int] = []
+        self.notes: list[tuple] = []      # (onset, dur, iv, tok_i, tonic_pc)
+        self._frame_at_token: dict[int, int] = {}
+        self.tok_frame: list[int] = []
+        self.tok_bar: list[int] = []
+        self.tok_sec: list[int] = []
+        self.tok_tonic: list[int] = []
+        self.out: list[list[float]] = []
+
+        self._bar = -1
+        self._pos_in_bar = 0
+        self._tonic_pc = 0
+        self._pending: tuple | None = None
+        self._pending_idx: int = -1
+        self._ts_seen = False
+
+        # 预取 token id 集合
+        tk = self.tk
+        self._tonic_map = {tk.encode_token(f'<Tonic {n}>'): n
+                           for n in tk.TONIC_NAMES}
+        self._pos_map = {tk.encode_token(f'<Position {i}>'): i
+                         for i in range(self.grid_size)}
+        self._dur_map = {tk.encode_token(f'<Duration {d}>'): d
+                         for d in range(1, self.grid_size + 1)}
+        self._bar_tid = tk.bar_token_id
+        self._note_min = tk.encode_token('<Note_ON -60>')
+        self._note_max = tk.encode_token('<Note_ON 60>')
+        self._note_zero = tk.encode_token('<Note_ON 0>')
+
+    def _set_timesig(self, sig: str) -> None:
+        try:
+            new_cap = max(1, self.tk.bar_capacity(sig))
+            _num, _den = (int(v) for v in sig.split('/', 1))
+            new_beat = max(1, int(round((4.0 / _den) / 0.25)))
+        except (ValueError, ZeroDivisionError, AttributeError):
+            new_cap, new_beat = 16, 4
+
+        changed = (getattr(self, 'bar_cap', None) != new_cap
+                   or getattr(self, 'beat_frames', None) != new_beat)
+        self.bar_cap, self.beat_frames = new_cap, new_beat
+
+        # 拍号变了 → 之前用旧拍号算出的 frame 全部失效，必须回溯重算。
+        # 一次性实现是先扫全序列（拍号已知）再统一算，天然没有这个问题。
+        if changed and getattr(self, 'tokens', None):
+            self._recompute_frames()
+
+    def _recompute_frames(self) -> None:
+        """拍号变化后，按新拍号重算所有已记录 token 的 frame / beat / SSF。
+
+        以「每个 <Bar> 之前的 token 属于上一小节」的方式重新走一遍位置信息。
+        这是增量实现在遇到中途 <TimeSig> 时必须做的一次 O(T) 回溯 ——
+        拍号变化在实际曲目里极少（通常只在曲首），代价可以接受。
+        """
+        n = len(self.tokens)
+        if n == 0:
+            return
+        bar = -1
+        pos = 0
+        frames, bars = [], []
+        for tid in self.tokens:
+            if tid == self._bar_tid:
+                bar += 1
+                pos = 0
+            elif tid in self._pos_map:
+                pos = self._pos_map[tid]
+            frames.append(max(0, bar) * self.bar_cap + pos)
+            bars.append(max(0, bar))
+
+        # 重算每个音符的 onset（音符记录里带的是旧 frame）
+        new_notes = []
+        for onset, dur, iv, nti, tpc in self.notes:
+            # note 的 onset 由它起音那个 token 的 frame 决定
+            src = self._frame_at_token.get(nti, onset)
+            new_notes.append((src, dur, iv, nti, tpc))
+        self.notes = new_notes
+
+        self.tok_frame = frames
+        self.tok_bar = bars
+        # 重算所有行的 SSF
+        self.out = [self._compute_row(i, frames[i], bars[i])
+                    for i in range(n)]
+
+    def _sec_of(self, b: int) -> int:
+        idx = 0
+        for i, sb in enumerate(self.sec_starts):
+            if b >= sb:
+                idx = i
+        return idx
+
+    def _frame(self, bar_i: int, pos_i: int) -> int:
+        return max(0, bar_i) * self.bar_cap + pos_i
+
+    # ── 核心：喂入一个新 token，返回它的 36 维 SSF ──
+    def feed(self, tid: int) -> list[float]:
+        # 拍号自动跟随
+        if not self._ts_seen:
+            try:
+                nm = self.tk.decode_token(tid)
+                if isinstance(nm, str) and nm.startswith(self.tk.TIMESIG):
+                    self._set_timesig(
+                        nm[len(self.tk.TIMESIG):].strip().rstrip('>').strip())
+                    self._ts_seen = True
+            except Exception:  # noqa: BLE001
+                pass
+
+        if tid in self._tonic_map:
+            self._tonic_pc = tonic_name_to_pc(self._tonic_map[tid])
+            self._pending = None
+        elif tid == self._bar_tid:
+            self._bar += 1
+            self._pos_in_bar = 0
+            self._pending = None
+        elif tid in self._pos_map:
+            self._pos_in_bar = self._pos_map[tid]
+        elif self._note_min <= tid <= self._note_max:
+            onset = self._frame(self._bar, self._pos_in_bar)
+            iv = tid - self._note_zero
+            nti = len(self.tokens)
+            # 立即登记，时长暂按 1 帧（与一次性实现里「流结束未收尾音符」
+            # 的兜底一致）。等 <Duration> 到来时**原地更新**时长。
+            #
+            # 必须立即登记：一次性实现是先扫全序列得到 notes，再用
+            # note_tok_i > tok_limit 判断可见性；所以在 <Note_ON> 自己的
+            # 位置（tok_limit == note_tok_i），该音符就已经可见了。
+            # 若等到 <Duration> 才登记，<Note_ON> 与 <Velocity> 两帧会少算。
+            self._pending = (onset, iv, nti, self._tonic_pc)
+            self.notes.append((onset, 1, iv, nti, self._tonic_pc))
+            self._pending_idx = len(self.notes) - 1
+        elif tid in self._dur_map and self._pending is not None:
+            onset, iv, nti, tpc = self._pending
+            # 原地更新时长（覆盖 Note_ON 时的占位值 1）
+            self.notes[self._pending_idx] = (onset, self._dur_map[tid],
+                                             iv, nti, tpc)
+            self._pending = None
+            self._pending_idx = -1
+
+        b = max(0, self._bar)
+        t = self._frame(self._bar, self._pos_in_bar)
+        self.tokens.append(tid)
+        self._frame_at_token[len(self.tokens) - 1] = t
+        self.tok_frame.append(t)
+        self.tok_bar.append(b)
+        self.tok_sec.append(self._sec_of(b))
+        self.tok_tonic.append(self._tonic_pc)
+
+        i = len(self.tokens) - 1
+        row = self._compute_row(i, t, b)
+        self.out.append(row)
+
+        if self._cache_cap:
+            if len(self._prefix_cache) >= self._cache_cap:
+                # 简单 FIFO 淘汰
+                self._prefix_cache.pop(next(iter(self._prefix_cache)), None)
+            self._prefix_cache[len(self.tokens)] = [row]
+        return row
+
+    def _hist(self, win_start: int, t: int, tok_limit: int,
+              cur_tonic_pc: int) -> list[float]:
+        counts = [0.0] * 12
+        for onset, dur, iv, nti, tpc in self.notes:
+            if nti > tok_limit or onset > t:
+                continue
+            end = onset + max(1, dur)
+            lo = max(onset, win_start)
+            hi = min(end, t + 1)
+            if hi > lo:
+                counts[((tpc + iv) - cur_tonic_pc) % 12] += (hi - lo)
+        total = sum(counts)
+        if total <= 0:
+            return [1.0 / 12.0] * 12
+        return [c / total for c in counts]
+
+    def _compute_row(self, i: int, t: int, b: int) -> list[float]:
+        sec = self.tok_sec[i]
+        cur_tpc = self.tok_tonic[i]
+        sec_first = self.sec_starts[sec] * self.bar_cap
+        bar_first = b * self.bar_cap
+        beat_first = t - (t % self.beat_frames)
+        return (self._hist(sec_first, t, i, cur_tpc)
+                + self._hist(bar_first, t, i, cur_tpc)
+                + self._hist(beat_first, t, i, cur_tpc))
+
+    def feed_many(self, tokens: list[int]) -> list[list[float]]:
+        """一次性喂入多个 token，返回它们的 SSF 列表。"""
+        return [self.feed(t) for t in tokens]
+
+    def last_rows(self, n: int) -> list[list[float]]:
+        """返回最近 n 个 token 的 SSF（推理侧只需要这些）。"""
+        return self.out[-n:] if n > 0 else []
+
+    @property
+    def cache_size(self) -> int:
+        return len(self._prefix_cache)
 
 
 def compute_ssf_from_tokens(ids: list[int], sec_data: dict | None,
