@@ -346,18 +346,54 @@ def test_c_octave_bans_accepts_cache():
 #  ⑬ v0.4.2-fix28~30 — GPT 第二轮审查发现的 4 项
 # ═══════════════════════════════════════════════════════════════════
 
-def test_packed_mask_degrades_instead_of_crashing():
-    """超限稠密掩码必须自动降级（返回 None），不再抛 MemoryError。
+def test_packed_mask_no_cross_sequence_leak():
+    """Packing 掩码不得让不同曲目之间发生注意力泄漏（验收 1）。
 
-    GPT P1-2：默认 batch_size=32、max_seq_len=4096 时掩码 5.37 亿元素
-    （float32 约 2.15GB），远超 64M 上限 —— 开启 packing 的训练会直接中断。
+    修复前我用的「降级返回 None」方案会让模型走普通 causal 路径，
+    packed chunk 里的曲目 A 能看到曲目 B 的 token —— 比 OOM 更糟。
+    现改为 bool 掩码（省 4 倍内存），不再降级。
+    """
+    pytest.importorskip('torch')
+    import torch
+    from chopinote_model.train import _build_packed_mask
+
+    seq_ids = torch.tensor([[0, 0, 0, 1, 1, 1, 2, 2, 2]])
+    m = _build_packed_mask(seq_ids)
+    assert m is not None, '不应降级（降级会导致注意力泄漏）'
+    assert m.dtype == torch.bool
+    mm = m[0, 0]
+    leak = 0
+    for i in range(9):
+        for j in range(9):
+            if seq_ids[0, i] != seq_ids[0, j] and bool(mm[i, j]):
+                leak += 1
+    assert leak == 0, f'跨曲目注意力泄漏 {leak} 处'
+
+
+def test_packed_mask_bool_saves_memory():
+    """bool 掩码比 float32 省 4 倍内存（验收 1 的内存依据）。"""
+    pytest.importorskip('torch')
+    import torch
+    from chopinote_model.train import _build_packed_mask
+
+    m = _build_packed_mask(torch.zeros((2, 128), dtype=torch.long))
+    assert m.dtype == torch.bool
+    assert m.element_size() == 1, 'bool 应为 1 字节/元素（float32 是 4）'
+
+
+def test_packed_mask_does_not_degrade_on_large_batch():
+    """B=32、T=4096 的默认配置必须能构造掩码，不能降级或崩溃。
+
+    float32 时是 5.37 亿元素 / 2.15 GB；bool 只要 0.54 GB。
     """
     pytest.importorskip('torch')
     import torch
     from chopinote_model.train import _build_packed_mask
 
     seq_ids = torch.zeros((32, 4096), dtype=torch.long)
-    assert _build_packed_mask(seq_ids) is None
+    m = _build_packed_mask(seq_ids)
+    assert m is not None, '默认配置不应降级'
+    assert m.dtype == torch.bool
 
 
 def test_cadence_contrastive_accepts_seq_ids():

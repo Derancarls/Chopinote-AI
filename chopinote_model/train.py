@@ -65,18 +65,27 @@ def _build_packed_mask(seq_ids: torch.Tensor) -> torch.Tensor:
     不在本轮范围。
     """
     B, T = seq_ids.shape
-    # The current implementation materializes a dense B×T×T mask.
-    # Refuse pathological allocations before they trigger an allocator OOM.
-    max_mask_elements = 64 * 1024 * 1024
+    # v0.4.2-fix31: 不再降级 —— 降级会让 packed chunk 里不同曲目之间
+    # 互相看到对方的 token（注意力泄漏），这比 OOM 更糟：训练会静默地
+    # 学到跨曲目的依赖。
+    #
+    # 内存分析（batch=32, T=4096, heads=16）：
+    #   注意力 scores  B×H×T×T = 8590M 元素 = 17.2 GB (bf16) ← 真正的瓶颈
+    #   packed mask    B×T×T   =  537M 元素
+    # mask 只占 scores 的 1/H。原先用 float32 存（2.15 GB）并设 64M 上限，
+    # 是把 mask 当成了瓶颈；改用 **bool**（1 字节/元素）后只需 0.54 GB，
+    # SDPA 原生接受 bool mask（True=保留），内部会处理类型转换。
+    #
+    # 上限改为按字节算：bool mask 最多 1.5 GB（约 1.5e9 元素），
+    # 超过才拒绝 —— 那时 scores 本身（16 倍）早已 OOM，这个上限只是
+    # 防止极端参数下的无意义分配。
+    max_mask_elements = 1536 * 1024 * 1024
     if B * T * T > max_mask_elements:
-        # 自动降级：返回 None，调用方改用「忽略 seq_ids」的普通 causal 路径。
-        # 之前这里是 raise MemoryError，会让开启 packing 的训练直接中断。
-        logger.warning(
-            'packed 稠密掩码 %s 元素超过上限 %s（B=%d, T=%d）——'
-            ' 自动降级为普通 causal 注意力（不再按序列隔离）。'
-            ' 如需真正隔离，请降低 batch_size/序列长度，或改用 varlen attention。',
-            f'{B * T * T:,}', f'{max_mask_elements:,}', B, T)
-        return None
+        raise MemoryError(
+            f'packed bool 掩码 {B*T*T:,} 元素超过上限 {max_mask_elements:,}。'
+            f'注意此时注意力 scores（{B}×heads×{T}×{T}）会是它的十余倍，'
+            f'必然先 OOM。请降低 batch_size 或序列长度。'
+        )
     device = seq_ids.device
     # 同一序列内允许注意力 + causal
     same_seq = (seq_ids.unsqueeze(-1) == seq_ids.unsqueeze(-2))  # (B, T, T)
@@ -92,7 +101,8 @@ def _build_packed_mask(seq_ids: torch.Tensor) -> torch.Tensor:
     if bool(pad_rows.any()):
         eye = torch.eye(T, device=device, dtype=torch.bool).unsqueeze(0)
         allow = allow | (pad_rows.unsqueeze(-1) & eye)
-    return torch.where(allow, 0.0, float('-inf')).unsqueeze(1)  # (B, 1, T, T)
+    # 返回 bool（True=保留）。SDPA 原生接受 bool mask，比 float32 省 4 倍内存。
+    return allow.unsqueeze(1)  # (B, 1, T, T) bool
 
 
 def _get_collate_fn(train_config, max_seq_len: int = 4096):

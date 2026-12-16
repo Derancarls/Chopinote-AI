@@ -199,7 +199,15 @@ class CausalSelfAttention(nn.Module):
             attn_mask = bias
 
         if is_packed:
-            packed_mask = mask.to(dtype=q.dtype)
+            # v0.4.2-fix31: _build_packed_mask 现在返回 **bool**（True=保留），
+            # 比 float32 省 4 倍内存。但加性掩码需要 float：0=allow、-inf=block。
+            # 直接 .to(dtype) 会得到 1.0/0.0 —— 语义完全相反且不屏蔽任何东西，
+            # 所以必须显式用 where 转换。
+            if mask.dtype == torch.bool:
+                packed_mask = torch.where(
+                    mask, 0.0, float('-inf')).to(dtype=q.dtype)
+            else:
+                packed_mask = mask.to(dtype=q.dtype)
             if packed_mask.size(-1) > T_kv:
                 packed_mask = packed_mask[..., -T_kv:]
             attn_mask = (

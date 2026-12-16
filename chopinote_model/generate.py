@@ -1651,6 +1651,8 @@ def _stage3_generate_once(
         b_feedback = BFeedback()
         # v0.4.2-fix17: 上一小节的 {voice: 末音 interval}，供跨小节乐理约束使用
         prev_bar_note_map: dict[int, int] | None = None
+        # v0.4.2-fix31: 本小节各声部已采出的音程（候选级约束用）
+        _cur_bar_voice_notes: dict[int, int] = {}
         hard_bans = BHardBans()
         hard_bans.ban_inactive_voices(voice_plan, tokenizer)
 
@@ -1848,10 +1850,24 @@ def _stage3_generate_once(
         current_tonic_midi = key_name_to_tonic_midi(
             current_section.key if current_section else _detect_seed_key(
                 seed_tokens, tokenizer))
-        # v0.4.2-fix26: 当前 GM 音色，供音域硬约束查表。
-        # 取 seed 里出现的第一个音色；生成过程中遇到新的 <Program> 会更新。
-        _current_program: int | None = (
-            seed_programs[0] if seed_programs else None)
+        # v0.4.2-fix31: 当前 GM 音色，供音域硬约束查表。
+        #
+        # 修复前这里引用了 `seed_programs`，但那是外层
+        # `_stage3_iterative_generate_impl` 的局部变量，本函数
+        # (`_stage3_generate_once`) 里不存在 → NameError。
+        # 这里就地扫描 seed 取第一个音色。
+        _current_program: int | None = None
+        for _tid in seed_tokens:
+            try:
+                _ts = tokenizer.decode_token(_tid)
+            except Exception:  # noqa: BLE001
+                continue
+            if _ts.startswith(tokenizer.PROGRAM):
+                try:
+                    _current_program = _parse_program(_ts)
+                except Exception:  # noqa: BLE001
+                    pass
+                break
         # v0.4.2-fix27: 音域禁令缓存 {(tonic_midi, program): set[int]}
         _range_ban_cache: dict = {}
         # v0.4.2-fix27: 待填的乐理禁令（bar 边界记录，clear() 之后填充）
@@ -2051,6 +2067,7 @@ def _stage3_generate_once(
                         affect_target = None
 
                 pitch_tracker.feed(ftok)
+                _cur_bar_voice_notes = {}      # v0.4.2-fix31
                 hard_bans.clear()
                 hard_bans.ban_inactive_voices(voice_plan, tokenizer)
                 # v0.4.2-fix27: clear() 之后再填乐理禁令，否则立刻被清掉。
@@ -2160,6 +2177,17 @@ def _stage3_generate_once(
                         _apply_range_bans(
                             hard_bans, tokenizer, current_tonic_midi,
                             _current_program, _range_ban_cache)
+
+                    # ── v0.4.2-fix31: 候选级乐理约束（采样前）──
+                    # 屏蔽会与本小节已采出声部形成平行五/八度的候选音程。
+                    # 事后检测（_apply_theory_bans）只能记录违规、无法阻止，
+                    # 因为那时 token 已经采出来了。
+                    if (gen_params.use_theory_bans
+                            and prev_bar_note_map is not None
+                            and state == 'start'):
+                        _candidate_theory_bans(
+                            hard_bans, current_voice, prev_bar_note_map,
+                            _cur_bar_voice_notes, tokenizer)
 
                     if hard_bans.has_bans():
                         for bid in hard_bans.merge_all():
@@ -2279,6 +2307,14 @@ def _stage3_generate_once(
                     pitch_tracker.feed(tid)
 
                     ts = tokenizer.decode_token(tid)
+                    # v0.4.2-fix31: 记录本小节各声部已采出的音程，
+                    # 供候选级约束判断平行进行。
+                    if ts.startswith(tokenizer.NOTE_ON):
+                        try:
+                            _cur_bar_voice_notes[current_voice] = int(
+                                ts[len(tokenizer.NOTE_ON) + 1:-1])
+                        except ValueError:
+                            pass
                     saw_note = saw_note or ts.startswith(tokenizer.NOTE_ON)
                     saw_velocity = saw_velocity or ts.startswith(tokenizer.VELOCITY)
                     saw_rest = saw_rest or ts.startswith(tokenizer.REST)
@@ -2606,6 +2642,74 @@ def _apply_range_bans(hard_bans, tokenizer, tonic_midi: int = 60,
         hard_bans.add_out_of_range(banned)
 
 
+def _candidate_theory_bans(hard_bans, current_voice: int,
+                           prev_notes: dict[int, int],
+                           cur_bar_notes: dict[int, int],
+                           tokenizer) -> None:
+    """候选级乐理约束：采样前屏蔽**会形成**平行五/八度的候选音程。
+
+    v0.4.2-fix31。
+
+    ## 为什么需要它
+
+    `_apply_theory_bans` 走 `constraints.py` 的**事后检测**：拿本小节已经
+    采出的 token 比对，返回的 `banned_token_ids` 是 `[ca[0][0], cb[0][0]]`
+    —— 那是**已生成**的 token id。事后才知道违规，已经无法屏蔽。
+
+    真正的 B1 硬约束必须在采样前回答：「当前声部若采出音程 X，会不会和
+    另一声部形成平行五/八度？」是则屏蔽 X。
+
+    ## 判据
+
+    当前声部 v 即将采样。上一小节末音 pv。另一声部 w 本小节已采出 iw_now
+    （上一小节末音 pw）。若：
+
+      1. |pv - pw| mod 12 ∈ {7, 0}   上一小节两者是五度/八度
+      2. w 确实移动了（iw_now ≠ pw）
+      3. |iv_cand - iw_now| mod 12 等于同一音程类
+
+    则 iv_cand 会与 w 形成平行五/八度 → 屏蔽 `<Note_ON iv_cand>`。
+
+    条件 2 是关键：w 保持不动时，v 无论怎么走都不构成平行进行。
+
+    Args:
+        current_voice: 正在采样的声部号
+        prev_notes:    上一小节各声部末音 {voice: interval}
+        cur_bar_notes: 本小节已采出的 {voice: interval}
+    """
+    pv = prev_notes.get(current_voice)
+    if pv is None:
+        return
+    banned: set[int] = set()
+    for w, iw_now in cur_bar_notes.items():
+        if w == current_voice:
+            continue
+        pw = prev_notes.get(w)
+        if pw is None or iw_now == pw:
+            continue                      # w 未移动 → 不构成平行
+        iv_prev = abs(pv - pw) % 12
+        if iv_prev not in (0, 7):
+            continue                      # 上一小节不是五度/八度
+        # w 的移动方向与幅度（音程带符号）
+        move_w = iw_now - pw
+        # v0 若以**同方向、同音程类**移动，就会与 w 平行。
+        # 平行进行要求两个声部同向移动（反向是 Contrary motion，不算）。
+        move_mod = abs(move_w) % 12
+        if move_mod != iv_prev:
+            continue
+        sign = 1 if move_w > 0 else -1
+        for octaves in range(-6, 7):
+            iv_cand = pv + sign * move_mod + 12 * octaves
+            if not (-60 <= iv_cand <= 60) or iv_cand == pv:
+                continue
+            try:
+                banned.add(tokenizer.encode_token(f'<Note_ON {iv_cand}>'))
+            except Exception:  # noqa: BLE001
+                continue
+    if banned:
+        hard_bans.parallel_fifths.update(banned)
+
+
 def _apply_theory_bans(hard_bans, bar_tokens: list[int],
                        prev_notes: dict[int, int] | None,
                        tokenizer, logger=None) -> None:
@@ -2613,6 +2717,9 @@ def _apply_theory_bans(hard_bans, bar_tokens: list[int],
 
     这些字段此前恒为空：constraints.py 实现了检查、文档写明"B1 层使用"，
     但生产代码从未调用。
+
+    v0.4.2-fix31: 另加候选级约束（`_candidate_theory_bans`），在采样前
+    屏蔽会形成平行五/八度的候选音程 —— 事后检测只能记录、无法阻止。
     """
     try:
         from chopinote_abc import constraints as _cons

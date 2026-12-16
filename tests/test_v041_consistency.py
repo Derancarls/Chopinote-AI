@@ -670,19 +670,26 @@ def test_packed_mask_rejects_pathological_dense_allocations():
     """
     from chopinote_model.train import _build_packed_mask
 
+    # v0.4.2-fix31: 上限放宽到 bool 掩码 1.5 GB；真正会 OOM 的规模
+    # （注意力 scores 是它的 H 倍）由显存本身兜住。
     seq_ids = torch.zeros((1, 8193), dtype=torch.long)
     out = _build_packed_mask(seq_ids)
-    assert out is None, '超限时应返回 None（降级），而不是抛异常或分配'
+    assert out is not None, '8193 长度应能正常构造 bool 掩码'
+    assert out.dtype == torch.bool
 
 
 def test_packed_mask_normal_size_still_returns_mask():
-    """正常规模仍必须返回真正的 block-diagonal 掩码（降级只针对超限）。"""
+    """正常规模必须返回真正的 block-diagonal 掩码，且不泄漏跨序列注意力。"""
     from chopinote_model.train import _build_packed_mask
 
-    seq_ids = torch.zeros((2, 64), dtype=torch.long)
+    seq_ids = torch.tensor([[0, 0, 1, 1], [2, 2, 2, 2]])
     out = _build_packed_mask(seq_ids)
-    assert out is not None, '正常规模不应降级'
-    assert out.shape == (2, 1, 64, 64)
+    assert out is not None
+    assert out.shape == (2, 1, 4, 4)
+    m = out[0, 0]
+    # 跨序列必须屏蔽（这正是 fix31 修掉的泄漏）
+    assert bool(m[2, 1]) is False, '序列 0 与序列 1 之间发生了注意力泄漏'
+    assert bool(m[3, 0]) is False
 
 
 def test_sequence_packing_is_opt_in_by_default():
@@ -726,16 +733,18 @@ def test_full_forward_matches_incremental_kv_cache_logits(tokenizer):
 
 
 def test_packed_mask_is_block_diagonal_and_causal():
+    """v0.4.2-fix31: 掩码改为 **bool**（True=保留），比 float32 省 4 倍内存。"""
     from chopinote_model.train import _build_packed_mask
 
     seq_ids = torch.tensor([[0, 0, 1, 1, -1]])
     mask = _build_packed_mask(seq_ids)[0, 0]
+    assert mask.dtype == torch.bool, '掩码应为 bool（True=保留）'
     # Causal within a sequence.
-    assert mask[1, 0].item() == 0.0
-    assert torch.isneginf(mask[0, 1])
+    assert bool(mask[1, 0]) is True
+    assert bool(mask[0, 1]) is False
     # No attention across sequence boundaries.
-    assert torch.isneginf(mask[2, 1])
-    assert mask[3, 2].item() == 0.0
+    assert bool(mask[2, 1]) is False
+    assert bool(mask[3, 2]) is True
 
 
 def test_packed_mask_has_no_fully_masked_row():
@@ -751,12 +760,12 @@ def test_packed_mask_has_no_fully_masked_row():
     seq_ids = torch.tensor([[0, 0, 1, 1, -1]])
     mask = _build_packed_mask(seq_ids)[0, 0]
     # The padding query attends only to itself.
-    assert mask[4, 4].item() == 0.0
+    assert bool(mask[4, 4]) is True
     for j in range(4):
-        assert torch.isneginf(mask[4, j])
-    # Every row has at least one finite entry.
+        assert bool(mask[4, j]) is False
+    # Every row has at least one allowed entry（否则 softmax 出 NaN）.
     for i in range(seq_ids.size(1)):
-        assert torch.isfinite(mask[i]).any()
+        assert bool(mask[i].any())
 
 
 def test_measure_in_section_is_zero_based_at_each_section_start():

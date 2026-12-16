@@ -73,6 +73,19 @@ def compute_beat_field(note_intervals: list[int], tonic_name: str) -> list[float
     return compute_tonic_field(note_intervals, tonic_name)
 
 
+def _beat_frames_of(sig: str, quarter_per_position: float = 0.25) -> int:
+    """每拍帧数：一拍 = 4/den 个 quarter，帧 = quarter_per_position。
+
+    v0.4.2-fix32: 提到模块级，供 compute_ssf_causal 与 IncrementalSSF 共用
+    （此前它定义在 compute_ssf_causal 内部，增量实现访问不到）。
+    """
+    try:
+        _num, _den = (int(v) for v in sig.split('/', 1))
+        return max(1, int(round((4.0 / _den) / quarter_per_position)))
+    except (ValueError, ZeroDivisionError):
+        return 4
+
+
 def compute_ssf_causal(tokens: list[int],
                        section_start_bars: list[int] | None = None,
                        time_signature: str = '4/4',
@@ -143,12 +156,27 @@ def compute_ssf_causal(tokens: list[int],
 
     bar_cap = max(1, tk.bar_capacity(time_signature))
 
-    # 每拍帧数：一拍 = 4/den 个 quarter，帧 = quarter_per_position
-    try:
-        _num, _den = (int(v) for v in time_signature.split('/', 1))
-        beat_frames = max(1, int(round((4.0 / _den) / quarter_per_position)))
-    except (ValueError, ZeroDivisionError):
-        beat_frames = 4
+    beat_frames = _beat_frames_of(time_signature, quarter_per_position)
+
+    # ── v0.4.2-fix32: 逐小节拍号 ────────────────────────────────
+    #
+    # 修复前用**单一** bar_cap 算全局帧坐标（frame = bar * bar_cap + pos）。
+    # 曲子中途换拍号会让后半段坐标整体错位：例如 4/4(16帧) → 6/8(12帧)，
+    # 第 5 小节的真实起点是 16*4+12=76，而公式给出 5*16=80。
+    #
+    # 现在按小节维护容量与累计帧起点。
+    _ts_token_to_sig: dict[int, str] = {}
+    for _sig in ('2/2', '2/4', '3/4', '4/4', '5/4', '6/4', '6/8', '9/8',
+                 '12/8', '3/8', '4/2', '3/2'):
+        try:
+            _ts_token_to_sig[tk.encode_token(f'<TimeSig {_sig}>')] = _sig
+        except Exception:  # noqa: BLE001
+            continue
+    # bar → 该小节的 (容量, 起始帧)；随扫描增量填充
+    _bar_cap_of: dict[int, int] = {}
+    _bar_start_frame: dict[int, int] = {}
+    _sig_of_bar: dict[int, str] = {}
+    _cur_sig = time_signature
 
     sec_starts = sorted({0} | {
         max(0, int(b)) for b in (section_start_bars or [0])})
@@ -188,7 +216,13 @@ def compute_ssf_causal(tokens: list[int],
         return idx
 
     def _frame(bar_i: int, pos_i: int) -> int:
-        return max(0, bar_i) * bar_cap + pos_i
+        """全局帧 = 该小节的累计起点 + 小节内 position（v0.4.2-fix32）。"""
+        b = max(0, bar_i)
+        start = _bar_start_frame.get(b)
+        if start is None:
+            # 尚未登记（扫描顺序保证只在 bar 开头登记）→ 兜底按单拍号算
+            return b * bar_cap + pos_i
+        return start + pos_i
 
     # v0.4.2-fix25: 检测单曲内的变拍号。
     #
@@ -224,6 +258,35 @@ def compute_ssf_causal(tokens: list[int],
             bar += 1
             pos_in_bar = 0
             pending = None
+            # v0.4.2-fix32: 登记本小节的容量与累计起始帧
+            _cap = max(1, tk.bar_capacity(_cur_sig))
+            _bar_cap_of[bar] = _cap
+            _sig_of_bar[bar] = _cur_sig
+            _prev_start = _bar_start_frame.get(bar - 1)
+            if _prev_start is None:
+                _bar_start_frame[bar] = max(0, bar) * bar_cap
+            else:
+                _bar_start_frame[bar] = _prev_start + _bar_cap_of.get(
+                    bar - 1, bar_cap)
+        elif tid in _ts_token_to_sig:
+            # v0.4.2-fix32: TimeSig 作用于**它所在的小节**。
+            #
+            # <Bar> 先于 <TimeSig> 出现，所以登记小节容量时用的还是上一小节
+            # 的拍号。这里必须覆盖成本小节的拍号，并**重算本小节起点**
+            # （起点依赖上一小节容量，本小节容量变化不影响自己的起点，
+            # 但要保证后续小节累加正确）。
+            _cur_sig = _ts_token_to_sig[tid]
+            if bar >= 0:
+                _bar_cap_of[bar] = max(1, tk.bar_capacity(_cur_sig))
+                _sig_of_bar[bar] = _cur_sig
+                # 重新推导本小节起点（上一小节起点 + 上一小节容量）
+                if bar == 0:
+                    _bar_start_frame[0] = 0
+                else:
+                    _prev_start = _bar_start_frame.get(bar - 1)
+                    if _prev_start is not None:
+                        _bar_start_frame[bar] = _prev_start + _bar_cap_of.get(
+                            bar - 1, bar_cap)
         elif tid in pos_map:
             pos_in_bar = pos_map[tid]
         elif note_min <= tid <= note_max:
@@ -306,14 +369,30 @@ def compute_ssf_causal(tokens: list[int],
             return [1.0 / 12.0] * 12           # 空窗口 → 均匀先验
         return [c / total for c in counts]
 
+    # v0.4.2-fix32: 段落起点也要用累计帧（段落内可能含不同拍号的小节）
+    def _bar_start(b: int) -> int:
+        return _bar_start_frame.get(b, max(0, b) * bar_cap)
+
+    def _beat_frames_at(bar_i: int) -> int:
+        """该小节每拍帧数（变拍号时逐小节不同）。"""
+        _cap = _bar_cap_of.get(bar_i, bar_cap)
+        _sig = time_signature
+        for _b in sorted(_bar_cap_of, reverse=True):
+            if _b <= bar_i:
+                _sig = _sig_of_bar.get(_b, time_signature)
+                break
+        return _beat_frames_of(_sig)
+
     out: list[list[float]] = []
     for i in range(len(tokens)):
         t = tok_frame[i]
         b = tok_bar[i]
         sec = tok_sec[i]
-        sec_first_frame = sec_starts[sec] * bar_cap
-        bar_first_frame = b * bar_cap
-        beat_first_frame = t - (t % beat_frames)
+        # 段落首小节的累计帧起点
+        sec_first_frame = _bar_start(sec_starts[sec])
+        bar_first_frame = _bar_start(b)
+        _bf = _beat_frames_at(b)
+        beat_first_frame = t - (t % _bf)
 
         # 位置 i 处的「当前主音」= 该 token 之前最近一次 <Tonic> 的值。
         # 用 tok_tonic 逐 token 记录，保证与音符的换算口径一致。
@@ -394,6 +473,19 @@ class IncrementalSSF:
               time_signature: str | None = '4/4') -> None:
         self.tk_ = self.tk
         self.time_signature = time_signature or '4/4'
+        # v0.4.2-fix32: 逐小节拍号所需的初始签名与 token 映射
+        self._init_sig = self.time_signature
+        self._ts_map = {}
+        for _sig in ('2/2', '2/4', '3/4', '4/4', '5/4', '6/4', '6/8', '9/8',
+                     '12/8', '3/8', '4/2', '3/2'):
+            try:
+                self._ts_map[self.tk.encode_token(f'<TimeSig {_sig}>')] = _sig
+            except Exception:  # noqa: BLE001
+                continue
+        self._bar_start_frame: dict[int, int] = {}
+        self._bar_cap_of: dict[int, int] = {}
+        self._beat_frames_of_bar: dict[int, int] = {}
+        self._cur_sig = self.time_signature
         self._set_timesig(self.time_signature)
         self.sec_starts = sorted({0} | {
             max(0, int(b)) for b in (section_start_bars or [0])})
@@ -462,14 +554,34 @@ class IncrementalSSF:
         bar = -1
         pos = 0
         frames, bars = [], []
+        # v0.4.2-fix32: 逐小节容量（与一次性实现同口径）。
+        # 修复前这里用单一 self.bar_cap 乘小节号，中途变拍号时后半段
+        # 坐标整体错位，与 compute_ssf_causal 的结果不一致。
+        _cur_sig = self._init_sig
+        _cap_of: dict[int, int] = {}
+        _start_of: dict[int, int] = {}
         for tid in self.tokens:
             if tid == self._bar_tid:
                 bar += 1
                 pos = 0
+                _cap = max(1, self.tk.bar_capacity(_cur_sig))
+                _cap_of[bar] = _cap
+                if bar == 0:
+                    _start_of[bar] = 0
+                else:
+                    _start_of[bar] = _start_of.get(
+                        bar - 1, 0) + _cap_of.get(bar - 1, self.bar_cap)
+            elif tid in self._ts_map:
+                _cur_sig = self._ts_map[tid]
+                if bar >= 0:
+                    _cap_of[bar] = max(1, self.tk.bar_capacity(_cur_sig))
             elif tid in self._pos_map:
                 pos = self._pos_map[tid]
-            frames.append(max(0, bar) * self.bar_cap + pos)
+            _start = _start_of.get(max(0, bar), max(0, bar) * self.bar_cap)
+            frames.append(_start + pos)
             bars.append(max(0, bar))
+        self._bar_start_frame = _start_of
+        self._bar_cap_of = _cap_of
 
         # 重算每个音符的 onset（音符记录里带的是旧 frame）
         new_notes = []
@@ -493,7 +605,12 @@ class IncrementalSSF:
         return idx
 
     def _frame(self, bar_i: int, pos_i: int) -> int:
-        return max(0, bar_i) * self.bar_cap + pos_i
+        """全局帧 = 该小节累计起点 + 小节内 position（v0.4.2-fix32）。"""
+        b = max(0, bar_i)
+        start = self._bar_start_frame.get(b)
+        if start is None:
+            return b * self.bar_cap + pos_i
+        return start + pos_i
 
     # ── 核心：喂入一个新 token，返回它的 36 维 SSF ──
     def feed(self, tid: int) -> list[float]:
@@ -515,6 +632,24 @@ class IncrementalSSF:
             self._bar += 1
             self._pos_in_bar = 0
             self._pending = None
+            # v0.4.2-fix32: 登记本小节容量与累计起点
+            _cap = max(1, self.tk.bar_capacity(self._cur_sig))
+            self._bar_cap_of[self._bar] = _cap
+            self._beat_frames_of_bar[self._bar] = _beat_frames_of(self._cur_sig)
+            if self._bar == 0:
+                self._bar_start_frame[0] = 0
+            else:
+                self._bar_start_frame[self._bar] = (
+                    self._bar_start_frame.get(self._bar - 1, 0)
+                    + self._bar_cap_of.get(self._bar - 1, self.bar_cap))
+        elif tid in self._ts_map:
+            # v0.4.2-fix32: TimeSig 作用于它所在的小节
+            self._cur_sig = self._ts_map[tid]
+            if self._bar >= 0:
+                self._bar_cap_of[self._bar] = max(
+                    1, self.tk.bar_capacity(self._cur_sig))
+                self._beat_frames_of_bar[self._bar] = _beat_frames_of(
+                    self._cur_sig)
         elif tid in self._pos_map:
             self._pos_in_bar = self._pos_map[tid]
         elif self._note_min <= tid <= self._note_max:
@@ -626,9 +761,17 @@ class IncrementalSSF:
         sec = self.tok_sec[i]
         self._cur_tonic = self.tok_tonic[i]
         self._cur_tok_index = i
-        sec_first = self.sec_starts[sec] * self.bar_cap
-        bar_first = b * self.bar_cap
-        beat_first = t - (t % self.beat_frames)
+        # v0.4.2-fix32: 窗口起点用逐小节累计帧（与一次性实现同口径）
+        sec_first = self._bar_start_frame.get(
+            self.sec_starts[sec], self.sec_starts[sec] * self.bar_cap)
+        bar_first = self._bar_start_frame.get(b, b * self.bar_cap)
+        # 拍帧数也逐小节取
+        _bf = self.beat_frames
+        for _b in sorted(self._bar_cap_of, reverse=True):
+            if _b <= b:
+                _bf = self._beat_frames_of_bar.get(_b, self.beat_frames)
+                break
+        beat_first = t - (t % max(1, _bf))
         return (self._hist(sec_first, t)
                 + self._hist(bar_first, t)
                 + self._hist(beat_first, t))
