@@ -633,3 +633,113 @@ def test_block_requires_majority_chord_positions():
     block = [[(iv, pos) for pos in range(8) for iv in (0, 4, 7)]]
     assert FG.classify_window(block, 4) == FG.FIG_BLOCK, (
         f'柱式和弦未被判 block: {FG.classify_window(block, 4)}')
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  fix39：synctopation 统计对象 / chord 指标跳过 / PAC 判据
+# ═══════════════════════════════════════════════════════════════════
+
+def test_syncopation_counts_note_onsets_not_position_tokens():
+    """切分音必须统计**有音符起音**的 position，不是所有 Position token。
+
+    A1 框架每小节发出全部 position（0..capacity-1），所以统计 Position
+    token 时弱拍占比恒为 (capacity-1)/capacity ≈ 0.75，永远 > 0.35 →
+    恒返回 0.0。实测 6 首曲目 syncopation_ratio 全是 0.0 或接近 0。
+    """
+    pytest.importorskip('torch')
+    from chopinote_abc.metrics import syncopation_ratio
+    from chopinote_dataset.tokenizer import REMITokenizer
+
+    tk = REMITokenizer()
+
+    # 只有 pos 0/4/8/12（强拍）有音符，其余 position 空着
+    toks = [tk.bos_token_id, tk.encode_token('<TimeSig 4/4>')]
+    for bar in range(3):
+        toks.append(tk.bar_token_id)
+        for pos in range(16):
+            toks.append(tk.encode_token(f'<Position {pos}>'))
+            if pos % 4 == 0:
+                toks += [tk.encode_token('<Voice 0>'),
+                         tk.encode_token(f'<Note_ON {pos}>'),
+                         tk.encode_token('<Velocity 4>'),
+                         tk.encode_token('<Duration 4>')]
+    score = syncopation_ratio(toks, tk)
+    # 全在强拍 → 不是切分，但也不该是原来的恒定 0.0 逻辑
+    assert score != 0.0, (
+        '全强拍起音仍返回 0.0 —— 说明仍在统计 Position token')
+
+
+def test_syncopation_beat_frames_from_timesig():
+    """beat_frames 必须按拍号算，不能硬编码 4。"""
+    pytest.importorskip('torch')
+    from chopinote_abc.metrics import _beat_frames_from_tokens
+    from chopinote_dataset.tokenizer import REMITokenizer
+
+    tk = REMITokenizer()
+    for sig, want in (('4/4', 4), ('6/8', 2), ('3/4', 4), ('4/2', 8)):
+        toks = [tk.encode_token(f'<TimeSig {sig}>'), tk.bar_token_id]
+        assert _beat_frames_from_tokens(toks, tk) == want, f'{sig} 应为 {want}'
+
+    # 没有 TimeSig → 默认 4
+    assert _beat_frames_from_tokens([tk.bar_token_id], tk) == 4
+
+
+def test_chord_dependent_metrics_skipped():
+    """依赖已删除 `<Chord>` token 的指标必须跳过，不伪装成有效分数。
+
+    v0.3.0 已把 Chord token 从词表删除（vocab 里 0 个 <Chord>），这三个
+    指标必然走空序列早退 → 恒返回 0.5，被 token_mean 等权计入稀释信号。
+    """
+    pytest.importorskip('torch')
+    from chopinote_abc.metrics import compute_all_metrics
+    from chopinote_dataset.tokenizer import REMITokenizer
+
+    tk = REMITokenizer()
+    toks = [tk.bos_token_id, tk.bar_token_id,
+            tk.encode_token('<Position 0>'), tk.encode_token('<Voice 0>'),
+            tk.encode_token('<Note_ON 0>'), tk.encode_token('<Velocity 4>'),
+            tk.encode_token('<Duration 4>')]
+    m = compute_all_metrics(toks, tk)
+
+    for name in ('chord_melody_alignment', 'progression_validity',
+                 'harmonic_rhythm'):
+        assert name not in m, f'{name} 应被跳过（依赖已删除的 <Chord> token）'
+
+
+def test_pac_requires_major_triad():
+    """PAC 要求大三和弦三个音齐全，不只是含主音。
+
+    `field[0]` 是「相对主音的音级 0 强度」，高只说明「含主音」，不说明
+    「以主音为根音」。实测 clara_opus17_mv3 bar27 pos0 音级 B-C#-E-G
+    （e 小调 III），field[0]=0.667，旧判据据此判 PAC（conf 1.3，最高）。
+    """
+    pytest.importorskip('torch')
+    import scripts.annotate_cadence as AC
+
+    # 主大三和弦齐全（root/三音/五音）→ PAC
+    full = [1.0, 0, 0, 0, 0.8, 0, 0, 0.9, 0, 0, 0, 0]
+    assert AC._classify_auth(0, 0, {}, {'0': {'0': full}}) == 'PAC'
+
+    # 只有主音（无三音/五音）→ 不该是 PAC
+    root_only = [1.0, 0, 0, 0, 0.0, 0, 0, 0.0, 0, 0, 0, 0]
+    assert AC._classify_auth(0, 0, {}, {'0': {'0': root_only}}) != 'PAC'
+
+    # 含主音但三音缺失（如 e 小调 III 的转位）→ 不该是 PAC
+    partial = [0.667, 0, 0, 0, 0.0, 0, 0, 0.0, 0, 0, 0, 0]
+    assert AC._classify_auth(0, 0, {}, {'0': {'0': partial}}) != 'PAC'
+
+
+def test_pac_fallback_removed():
+    """没有 beat_field 时保守判 IAC，不用 ratio 猜。
+
+    `ratio` 只表示「分类器对 T 这个判定有多确定」，与「和弦是否含主音
+    根音」无关。实测 clara_opus17_mv3 bar26 pos11：ratio=7.018（极高）
+    但 field[0]=0.000 → 旧 fallback 判 PAC（conf 1.3），实际是 Em→D#dim。
+    """
+    pytest.importorskip('torch')
+    import scripts.annotate_cadence as AC
+
+    high_ratio = {'func': 'T', 'ratio': 7.018}
+    got = AC._classify_auth(0, 0, high_ratio, {})
+    assert got == 'IAC', (
+        f'无 beat_field 时应保守判 IAC，实际 {got}')

@@ -288,6 +288,12 @@ def _viterbi_segmentation(signal: np.ndarray,
     #
     # 现在强制：选作终点的边界 i 必须满足 `n - i >= min_bars`（即末段
     # 至少 min_bars 小节）。
+    #
+    # v0.4.2-fix39: 试过「末段允许短到 3 小节」的例外，实测**无效** ——
+    # BWV846 的 bar33 PAC 落在全曲**最后一个小节**（n=34，末段长度
+    # 34-33=1），任何 min_bars > 1 的约束都会排除它。这不是「终止段被
+    # 并入前段」，而是终止式本身在乐曲末尾，没有后续内容可分段。
+    # 属于正常情况，不放宽。
     reachable = np.nonzero(np.isfinite(dp))[0]
     reachable = reachable[(n - reachable) >= min_bars]
     if reachable.size == 0:

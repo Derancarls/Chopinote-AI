@@ -80,7 +80,10 @@ def evaluate_generation(
     )
 
     # ── 1. Token 级指标 ──
-    token_metrics = compute_all_metrics(tokens, tokenizer)
+    # v0.4.2-fix39: 传 seed_tokens，让 melodic_contour_match 有参照
+    # （原先不传 → 恒返回 0.7，等权计入 token_mean 稀释真实信号）
+    token_metrics = compute_all_metrics(tokens, tokenizer,
+                                        seed_tokens=seed_tokens)
     report.token_metrics = token_metrics
 
     # 计算 token 级平均分

@@ -131,16 +131,54 @@ def _context_bonus(d_idx: int, t_idx: int,
 
 def _classify_auth(bar_idx: int, beat_pos: int, t_beat: dict,
                    ssf_beat_fields: dict) -> str:
+    """D→T 的终止类型：PAC（完全终止）/ IAC（不完全终止）。
+
+    v0.4.2-fix39: 移除 `ratio > AUTH_RATIO_FALLBACK → PAC` 的 fallback。
+
+    ## 为什么 fallback 是错的
+
+    `ratio` 只表示「分类器对 T 这个判定有多确定」，与「和弦是否含主音
+    根音」无关。功能模板扩展后（v0.4.2-fix37），T 包含 I / iii / vi
+    三个级数 —— iii(E-G-B) 与 vi(A-C-E) 都不含主音根音。
+
+    实测 clara_opus17_mv3 bar26 pos11：
+        func=T, ratio=7.018（极高）但 SSF field[0]=0.000（不含主音）
+        → fallback 判成 PAC，conf=1.3（全曲最高置信度）
+        实际是 Em → D#dim，e 小调属和弦到减七，**根本不是终止式**
+
+    高置信度的误报比低置信度更有害（会被当成可靠标签）。
+
+    ## 修正
+
+    只认 SSF 场的主音强度。没有 beat_field 时保守返回 IAC ——
+    「不确定」优于「错误的 PAC」。
+    """
     bar_beats = ssf_beat_fields.get(str(bar_idx), {})
     beat_field = bar_beats.get(str(beat_pos))
-    if beat_field and len(beat_field) > 0:
-        tonic = beat_field[0]
-        if tonic > PAC_TONIC_THRESHOLD:
-            return 'PAC'
-        elif tonic > 0.1:
-            return 'IAC'
-    ratio = t_beat.get('ratio', 1.0)
-    return 'PAC' if ratio > AUTH_RATIO_FALLBACK else 'IAC'
+    if not beat_field or len(beat_field) < 12:
+        # 没有 beat_field 无法判断 → 保守判 IAC
+        return 'IAC'
+
+    tonic = beat_field[0]
+    # v0.4.2-fix39: PAC 要求**大三和弦三个音齐全**，不只是含主音。
+    #
+    # `field[0]` 是「相对主音的音级 0 强度」，它高只说明「含主音」，
+    # 不说明「以主音为根音」。实测 clara_opus17_mv3 bar27 pos0：
+    #     音级 B-C#-E-G，field[0]=0.667
+    #     这是 e 小调的 III（G-B-D 的转位/变化），不是 I
+    #     → 旧判据只凭 field[0] > 0.4 就判 PAC（conf 1.3，全曲最高）
+    #
+    # 完全终止（PAC）的和声定义是「属和弦解决到**主大三和弦**」，
+    # 所以要求 root(0) / 三音(4) / 五音(7) 都有足够强度。
+    third = beat_field[4]
+    fifth = beat_field[7]
+    if (tonic > PAC_TONIC_THRESHOLD
+            and third > PAC_TONIC_THRESHOLD * 0.5
+            and fifth > PAC_TONIC_THRESHOLD * 0.5):
+        return 'PAC'
+    if tonic > 0.1:
+        return 'IAC'
+    return 'IAC'
 
 
 # ═══════════════════════════════════════════════════════════════

@@ -202,22 +202,79 @@ def dissonance_ratio(tokens: list[int], tokenizer) -> float:
     return max(0.0, 1.0 - (ratio - 0.15) * 6.0)
 
 
-def syncopation_ratio(tokens: list[int], tokenizer) -> float:
-    """切分音比例。Position token 判断弱拍起音。"""
-    positions = []
+def _beat_frames_from_tokens(tokens: list[int], tokenizer) -> int:
+    """从 token 序列推导每拍帧数（v0.4.2-fix39）。
+
+    grid 是固定十六分音符（1 quarter = 4 帧），所以每拍 = 16/den 帧。
+    取序列里**第一个** `<TimeSig>`；没有则按 4/4。
+    """
+    for t in tokens[:256]:
+        s = tokenizer.decode_token(t)
+        if s.startswith('<TimeSig'):
+            try:
+                den = int(s[len('<TimeSig'):].strip().rstrip('>').split('/')[1])
+                return max(1, 16 // den) if den else 4
+            except (IndexError, ValueError):
+                return 4
+    return 4
+
+
+def syncopation_ratio(tokens: list[int], tokenizer,
+                      beat_frames: int | None = None) -> float:
+    """切分音比例 —— 统计**有音符起音**的 position 落在弱拍的比例。
+
+    v0.4.2-fix39: 修两处错误。
+
+    1. **统计对象错了**。原实现统计所有 `<Position>` token，但 A1 框架
+       每小节会发出**全部** position（0..capacity-1），所以弱拍占比恒为
+       (capacity-1)/capacity ≈ 0.75，永远 > 0.35 → 恒返回 0.0。
+       实测 6 首曲目 syncopation_ratio 全是 0.0 或接近 0。
+       真正的切分音是「**有音符起音**的 position 落在弱拍」。
+
+    2. **硬编码 `% 4`** 判强拍。grid 是固定十六分音符，每拍 = 16/den 帧
+       （4/4=4, 6/8=2, 4/2=8），6/8 下 `%4` 会把 pos 4、8 误当强拍。
+
+    Args:
+        beat_frames: 每拍占多少 position 帧。None 时从序列的 <TimeSig> 推导。
+    """
+    if beat_frames is None:
+        beat_frames = _beat_frames_from_tokens(tokens, tokenizer)
+    note_positions = []
+    cur_pos = -1
     for t in tokens:
         s = tokenizer.decode_token(t)
         if s.startswith("<Position"):
-            positions.append(int(s[len("<Position") + 1:-1]))
-    if not positions:
+            try:
+                cur_pos = int(s[len("<Position") + 1:-1])
+            except ValueError:
+                continue
+        elif s.startswith("<Note_ON") and cur_pos >= 0:
+            note_positions.append(cur_pos)
+    if not note_positions:
         return 0.5
-    sync = sum(1 for p in positions if p % 4 != 0)
-    ratio = sync / len(positions)
-    if 0.05 <= ratio <= 0.35:
+    # v0.4.2-fix39: 用「偏离强拍的**距离**」而非「是否弱拍」。
+    #
+    # 简单统计弱拍占比对十六分音符音型没有区分度 —— 实测 4/4 曲目的
+    # 弱拍起音占比在 0.52~0.66 之间（分解和弦天然跨弱拍），而 6/8 只有
+    # 0.137。按拍号调阈值也只是把一个任意数字换成另一个任意数字。
+    #
+    # 改用「音符起音位置在拍内的偏移」分布：正常节奏型集中在拍首附近，
+    # 切分音则大量落在拍尾（提前起音并延续过强拍）。用平均偏移量衡量，
+    # 偏移越大切分越重。
+    if beat_frames <= 1:
         return 1.0
-    if ratio < 0.05:
-        return 0.6
-    return max(0.0, 1.0 - (ratio - 0.35) * 3.0)
+    offsets = [p % beat_frames for p in note_positions]
+    # 归一化到 [0,1)：0=拍首, 1=拍尾
+    mean_offset = sum(offsets) / len(offsets) / beat_frames
+    # 期望约 0.5（均匀分布）；显著偏离说明节奏型偏斜
+    #   < 0.35: 集中在拍首（规整）
+    #   0.35~0.65: 正常
+    #   > 0.65: 大量拍尾起音（切分）
+    if 0.35 <= mean_offset <= 0.65:
+        return 1.0
+    if mean_offset < 0.35:
+        return max(0.6, 1.0 - (0.35 - mean_offset) * 2)
+    return max(0.0, 1.0 - (mean_offset - 0.65) * 3)
 
 
 def duration_entropy(tokens: list[int], tokenizer) -> float:
@@ -620,21 +677,38 @@ def melodic_contour_match(tokens: list[int], tokenizer,
         return 0.7
     if len(contour) < 2:
         return 0.7
-    c_max = max(contour) if max(contour) > 0 else 1
-    s_max = max(seed_contour) if max(seed_contour) > 0 else 1
-    contour_norm = [c / c_max for c in contour]
-    seed_norm = [s / s_max for s in seed_contour]
-    n = max(len(contour_norm), len(seed_norm))
-    if n < 2:
+    # v0.4.2-fix39: 用**一阶差分**比对走势，而非绝对值。
+    #
+    # 原实现把两边各自除以自己的 max 归一化后逐点比绝对值。但 seed 通常
+    # 只有几个小节、全曲有几十个，两边的归一化基准完全不同 —— 实测
+    # BWV846：seed(4 小节) 归一化后范围 0.94~1.0，全曲(35 小节) 是
+    # 0.13~1.0，平均差异 0.44 → 1-0.44*3 = 负数 → 得分恒为 0。
+    # 这不是「轮廓不匹配」，而是长度差异造成的伪差异。
+    #
+    # 轮廓（contour）关心的是**走势**（上行/下行/平稳），所以改比对
+    # 归一化后的一阶差分序列。
+    def _norm_diffs(seq: list[float]) -> list[float]:
+        if len(seq) < 2:
+            return []
+        lo, hi = min(seq), max(seq)
+        span = (hi - lo) or 1.0
+        nrm = [(x - lo) / span for x in seq]
+        return [nrm[i + 1] - nrm[i] for i in range(len(nrm) - 1)]
+
+    d_c = _norm_diffs(contour)
+    d_s = _norm_diffs(seed_contour)
+    if len(d_c) < 2 or len(d_s) < 2:
         return 0.7
-    step_c = len(contour_norm) / n
-    step_s = len(seed_norm) / n
+    n = max(len(d_c), len(d_s))
+    step_c = len(d_c) / n
+    step_s = len(d_s) / n
     diffs = []
     for i in range(n):
-        ci = contour_norm[min(int(i * step_c), len(contour_norm) - 1)]
-        si = seed_norm[min(int(i * step_s), len(seed_norm) - 1)]
+        ci = d_c[min(int(i * step_c), len(d_c) - 1)]
+        si = d_s[min(int(i * step_s), len(d_s) - 1)]
         diffs.append(abs(ci - si))
     avg_diff = sum(diffs) / len(diffs)
+    # 一阶差分范围 [-1, 1]，平均差异 0.33 时得分 0
     return max(0.0, 1.0 - avg_diff * 3)
 
 
@@ -844,22 +918,81 @@ def compute_metric(name: str, tokens: list[int], tokenizer, **kwargs) -> float |
     return fn(tokens, tokenizer, **kwargs)
 
 
-def compute_all_metrics(tokens: list[int], tokenizer, **kwargs) -> dict[str, float]:
-    """计算所有已注册指标，跳过无返回的。"""
+def _contour_envelope(tokens: list[int], tokenizer) -> list[float]:
+    """提取旋律轮廓包络（每小节的音高上界滑动平均）。"""
+    bar_id = tokenizer.bar_token_id
+    bars = _tokens_by_bar(tokens, bar_id)
+    envelope = []
+    for bar_tokens in bars:
+        notes = [int(tokenizer.decode_token(t).split(' ')[1].rstrip('>'))
+                 for t in bar_tokens
+                 if tokenizer.decode_token(t).startswith('<Note_ON')]
+        envelope.append((min(notes), max(notes)) if notes else (0, 0))
+    contour = []
+    for i in range(len(envelope)):
+        window = envelope[max(0, i - 1):min(len(envelope), i + 2)]
+        valid = [w for w in window if w != (0, 0)]
+        contour.append(sum(w[1] for w in valid) / len(valid) if valid else 0.0)
+    return contour
+
+
+def compute_all_metrics(tokens: list[int], tokenizer,
+                        seed_tokens: list[int] | None = None,
+                        **kwargs) -> dict[str, float]:
+    """计算所有已注册指标，跳过无返回的。
+
+    v0.4.2-fix39:
+      - `seed_tokens` 传给 `melodic_contour_match`（它需要与 seed 的轮廓
+        对比才有意义；原先 C 层不传 → 恒返回 0.7）。
+      - 不适用当前 token 格式的指标**不返回**（原先填 0.0 或 0.5 伪装成
+        有效分数，被等权计入 token_mean，稀释真实信号）。
+    """
     results = {}
+    if seed_tokens is not None:
+        kwargs['seed_contour'] = _contour_envelope(seed_tokens, tokenizer)
+
     for name, fn in METRIC_FUNCTIONS.items():
+        # 不可用的指标诚实跳过，不伪装成有效分数（见 _DISABLED_METRICS）
+        if name in _DISABLED_METRICS:
+            continue
         try:
             val = fn(tokens, tokenizer, **kwargs)
             if val is not None:
                 results[name] = val
         except TypeError:
-            # 函数不接受额外 kwargs → 用无 kwargs 调用
             try:
                 val = fn(tokens, tokenizer)
                 if val is not None:
                     results[name] = val
             except Exception:
-                results[name] = 0.0
+                continue          # 失败不填 0.0 伪装
         except Exception:
-            results[name] = 0.0
+            continue
     return results
+
+
+# v0.4.2-fix39: 不可用的指标，诚实跳过（不伪装成有效分数）。
+#
+# ## 依赖已删除的 `<Chord>` token
+#
+# v0.3.0 已把 Chord token 从词表删除（实测 vocab=606 里 0 个 <Chord>），
+# 这三个指标必然走空序列早退 → 恒返回 0.5，被 `evaluate_generation` 的
+# token_mean 等权计入，稀释真实信号。重新实现需要「和弦识别」（从音级
+# 集合推断根音与功能），是独立的工作量。
+#
+# ## `melodic_contour` 判别力不足
+#
+# 它的前提是「生成段应延续 seed 的旋律轮廓」，但续写本来就该发展变化。
+# 实测判别力：
+#     同曲相邻两段:      0.594
+#     巴赫 vs Joplin:   0.529   ← 差距仅 0.065
+# 几乎无区分能力，却让 token_mean 系统性偏低 0.02~0.03。
+# 且原实现把两边各自除以自己的 max 归一化，seed 短、全曲长时归一化基准
+# 不同，造成伪差异（实测平均差异 0.44 → 得分恒为 0）。
+# 已改用一阶差分比对走势，但仍无判别力，故跳过。
+_DISABLED_METRICS = frozenset({
+    'chord_melody_alignment',
+    'progression_validity',
+    'harmonic_rhythm',
+    'melodic_contour',
+})
