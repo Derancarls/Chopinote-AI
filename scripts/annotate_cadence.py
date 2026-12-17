@@ -176,9 +176,23 @@ def _classify_auth(bar_idx: int, beat_pos: int, t_beat: dict,
             and third > PAC_TONIC_THRESHOLD * 0.5
             and fifth > PAC_TONIC_THRESHOLD * 0.5):
         return 'PAC'
-    if tonic > 0.1:
+    # v0.4.2-fix41: IAC 同样要求**主和弦有足够音级**，不能只凭含主音。
+    #
+    # 与 fix39 的 PAC 是同一类缺陷（当时只修了 PAC）。`field[0]` 高只说明
+    # 「含主音」，单音 D 也能让它 = 1.0。
+    #
+    # 实测 clara_polonaise3 bar47（m48，全曲结尾）：
+    #     p4/p7 只有单个 D 音 → field[0]=1.0，但三音/五音都是 0
+    #     → 旧判据判 IAC（conf 1.3，最高）
+    #     实际乐曲结束在 G 大三和弦（D 大调的 IV），是**半终止**
+    #
+    # 全曲目 10 个 IAC 里 8 个的 T 拍只有 1~2 个活跃音级 —— 都不是真和弦。
+    # 要求「活跃音级 >= 3」才认 IAC，否则返回空（不是终止式）。
+    active = sum(1 for v in beat_field if v > 0.3)
+    if tonic > 0.1 and active >= 3:
         return 'IAC'
-    return 'IAC'
+    # 不是主和弦 → 不是终止式。返回空串让调用方跳过。
+    return ''
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -229,7 +243,9 @@ def detect_cadences(beat_funcs: list[dict],
                 ct, conf = 'PC', _conf(cur_beats[j], cur_beats[j + 1])
             else:
                 continue
-            if conf >= CADENCE_MIN_CONF:
+            # v0.4.2-fix41: _classify_auth 可能返回空串（不是主和弦 →
+            # 不是终止式），此时跳过而不是写入 type='' 的终止式。
+            if ct and conf >= CADENCE_MIN_CONF:
                 cadences.append(dict(bar=cur_idx, type=ct, cross_bar=False,
                     beat_v=cur_beats[j].get('pos', 0),
                     beat_i=cur_beats[j + 1].get('pos', 0),
@@ -276,7 +292,8 @@ def detect_cadences(beat_funcs: list[dict],
                         beat_i=cur_beats[-1].get('pos', 0),
                         confidence=round(min(0.5, d_ratio / 6.0), 4)))
             continue
-        if conf >= CADENCE_MIN_CONF:
+        # v0.4.2-fix41: 同上，跳过空类型
+        if ct and conf >= CADENCE_MIN_CONF:
             cadences.append(dict(bar=bar_indices[i + 1], type=ct, cross_bar=True,
                 beat_v=cur_beats[-1].get('pos', 0),
                 beat_i=next_beats[0].get('pos', 0),

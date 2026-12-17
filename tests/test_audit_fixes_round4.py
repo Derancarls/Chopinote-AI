@@ -826,3 +826,52 @@ def test_beat_templates_stay_single_minor_free():
     t = AF.BEAT_TEMPLATES['T']
     assert isinstance(t[0], (int, float)), (
         'BEAT_TEMPLATES 应保持单模板格式（每功能一个向量）')
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  fix41：IAC 判据（与 fix39 的 PAC 同类缺陷）
+# ═══════════════════════════════════════════════════════════════════
+
+def test_iac_requires_enough_active_pitch_classes():
+    """IAC 同样要求主和弦有足够音级，不能只凭含主音。
+
+    与 fix39 的 PAC 是同一类缺陷（当时只修了 PAC）。`field[0]` 高只说明
+    「含主音」，单音 D 也能让它 = 1.0。
+
+    实测 clara_polonaise3 bar47（m48，全曲结尾）：p4/p7 只有单个 D 音
+    → field[0]=1.0 但三音/五音都是 0 → 旧判据判 IAC（conf 1.3，最高），
+    实际乐曲结束在 G 大三和弦（D 大调的 IV），是半终止。
+
+    全曲目 10 个 IAC 里 8 个的 T 拍只有 1~2 个活跃音级。
+    """
+    pytest.importorskip('torch')
+    import scripts.annotate_cadence as AC
+
+    # 主音 + 三音但缺五音（3 个活跃音级，非大三和弦）→ IAC
+    no_fifth = [1.0, 0, 0, 0, 0.8, 0, 0, 0, 0, 0.6, 0, 0]
+    assert AC._classify_auth(0, 0, {}, {'0': {'0': no_fifth}}) == 'IAC'
+
+    # 只有单音（1 个活跃音级）→ 不是终止式
+    single = [1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert AC._classify_auth(0, 0, {}, {'0': {'0': single}}) == '', (
+        '单音不应判 IAC')
+
+
+def test_no_empty_cadence_type():
+    """detect_cadences 不能产出 type='' 的终止式。
+
+    _classify_auth 返回空串表示「不是终止式」，调用方必须跳过。
+    """
+    pytest.importorskip('torch')
+    import scripts.annotate_cadence as AC
+
+    # D → T，但 T 拍只有单音（不是真和弦）
+    beat_funcs = [
+        {'bar': 0, 'pos': 0, 'func': 'D', 'ratio': 2.0},
+        {'bar': 0, 'pos': 4, 'func': 'T', 'ratio': 2.0},
+    ]
+    single_field = [1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    cads = AC.detect_cadences(beat_funcs, {'0': {'0': single_field,
+                                                 '4': single_field}})
+    for c in cads:
+        assert c['type'], f"产出了空类型终止式: {c}"
