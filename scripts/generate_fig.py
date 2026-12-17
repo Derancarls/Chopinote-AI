@@ -96,8 +96,8 @@ def classify_window(bar_notes_list: list[list[tuple[int, int]]]) -> int:
     if len(intervals) >= 4 and sum(1 for i in intervals if abs(i) <= 1) >= len(intervals) * 0.7:
         return FIG_TREMOLO
 
-    # 4. Alberti: 3-4 音周期
-    if _is_alberti(intervals):
+    # 4. Alberti: 3-4 音周期 + 锯齿交替 + 极值音重复
+    if _is_alberti(pitches):
         return FIG_ALBERTI
 
     # 5. Broken octave
@@ -105,11 +105,11 @@ def classify_window(bar_notes_list: list[list[tuple[int, int]]]) -> int:
         return FIG_BROKEN_OCTAVE
 
     # 6. Stride: 强拍单音 + 弱拍多音, 低音跳跃大
-    if _is_stride(notes):
+    if _is_stride(bar_notes_list):
         return FIG_STRIDE
 
     # 7. Waltz: 低音-和弦-和弦
-    if _is_waltz(notes):
+    if _is_waltz(bar_notes_list):
         return FIG_WALTZ
 
     # 8. Walking bass: 级进
@@ -128,36 +128,166 @@ def classify_window(bar_notes_list: list[list[tuple[int, int]]]) -> int:
     return FIG_ARPEGGIO
 
 
-def _is_alberti(intervals: list[int]) -> bool:
-    if len(intervals) < 6:
+def _is_alberti(pitches: list[int]) -> bool:
+    """Alberti bass 判据（v0.4.2-fix37）。
+
+    ## 为什么原判据不够
+
+    原实现只看「周期 3/4 的重复音型」：
+
+        for period in (3, 4):
+            ... abs(intervals[i] - intervals[i+period]) > 1 ...
+
+    但 BWV846 的分解和弦（G-C-E 循环）周期也是 3，**于是所有分解和弦都被
+    判成 alberti**。实测 bach_bwv846 有 94% 的小节被判 alberti，而它
+    实际上是最典型的 arpeggio。
+
+    ## Alberti 的本质特征
+
+    Alberti bass 是「低-高-中-高」锯齿形伴奏型（1-5-3-5），与分解和弦
+    （1-3-5 单向上行）的区别有两点：
+
+    1. **上下行均衡**：锯齿形交替上下行；分解和弦以上行为主。
+    2. **最高/最低音重复出现**：伴奏型会反复回到同一个最高音
+       （如 C-G-E-G 的 G），分解和弦的极值音只出现一次。
+
+    实测特征值：
+
+        类型                      上/下行均衡  最高音出现
+        真 Alberti (C-G-E-G)         0.75          4
+        真 Alberti (C-E-G-E)         0.75          2
+        BWV846 分解 (G-C-E)          0.40          2
+        折返分解 (F3-A3-C4-F4)       0.75          1
+
+    三个条件同时满足才判 alberti：周期性 + 均衡 >= 0.6 + 极值音重复 >= 2。
+    """
+    n = len(pitches)
+    if n < 6:
         return False
+
+    # 1. 周期性（3 或 4 音一组重复）
+    periodic = False
+    best_period = 0
     for period in (3, 4):
         for offset in range(period):
             errors = 0
-            for i in range(offset, len(intervals) - period, period):
-                if abs(intervals[i] - intervals[i+period]) > 1:
+            cnt = 0
+            for i in range(offset, n - period, period):
+                cnt += 1
+                if abs(pitches[i] - pitches[i + period]) > 1:
                     errors += 1
-            if errors <= len(intervals) // (period * 3):
-                return True
+            if cnt and errors <= cnt // 3:
+                periodic = True
+                best_period = period
+                break
+        if periodic:
+            break
+    if not periodic:
+        return False
+
+    # 2. 周期内必须含 >= 3 个不同音高（Alberti 是三和弦的三个音轮流）
+    #
+    # BWV846 voice3 的 `0,4,4` 循环周期内只有 2 个音高 —— 那是左手伴奏的
+    # 重复音型，不是 Alberti。
+    if len(set(pitches[:best_period])) < 3:
+        return False
+
+    # 3. 上下行均衡（锯齿形交替），阈值 0.7
+    #
+    # 真 Alberti 均衡约 0.75；BWV846 voice0 的 `-5,0,5` 分解和弦是 0.63，
+    # 阈值取 0.6 时会误判，故提到 0.7。
+    dirs = [1 if pitches[i + 1] > pitches[i]
+            else (-1 if pitches[i + 1] < pitches[i] else 0)
+            for i in range(n - 1)]
+    up = sum(1 for d in dirs if d > 0)
+    down = sum(1 for d in dirs if d < 0)
+    if max(up, down) == 0:
+        return False
+    if min(up, down) / max(up, down) < 0.7:
+        return False
+
+    # 4. 极值音重复出现（伴奏型反复回到同一最高/最低音）
+    hi = max(pitches)
+    lo = min(pitches)
+    hi_cnt = sum(1 for x in pitches if x == hi)
+    lo_cnt = sum(1 for x in pitches if x == lo)
+    return hi_cnt >= 2 or lo_cnt >= 2
+
+
+def _is_stride(bar_notes_list: list[list[tuple[int, int]]]) -> bool:
+    """Stride（跨步低音）判据（v0.4.2-fix37）。
+
+    ## 为什么原判据会误报
+
+    原实现接收**扁平化**后的 notes（`classify_window` 把 4 个小节的音符
+    拼成一条），把窗口内所有强拍（`pos % 4 == 0`）串成序列找 >12 半音
+    的跳变。但**跨小节边界的跳变本质是和声进行**：
+
+        BWV846 bar31 强拍 -7 → bar32 强拍 14，跳 21 半音
+        实际是 C7 → F 的和声运动，不是 stride 伴奏型
+
+    实测 bach_bwv846 有 4 个小节被误判为 stride（真实织体是 arpeggio）。
+
+    ## 修正
+
+    只统计**同一小节内**的强拍跳变，并要求强拍落在该小节的低音区
+    （stride 的强拍是低音根音，弱拍才是和弦）。
+    """
+    for bar_notes in bar_notes_list:
+        if len(bar_notes) < 4:
+            continue
+        strong = [n for n in bar_notes if n[1] % 4 == 0]
+        if len(strong) < 2:
+            continue
+        strong_pitches = [x[0] for x in strong]
+        jumps = [abs(strong_pitches[i + 1] - strong_pitches[i])
+                 for i in range(len(strong_pitches) - 1)]
+        if not any(j > 12 for j in jumps):
+            continue
+        # 强拍应是该小节的低音区（stride 的低音根音）
+        lo = min(x[0] for x in bar_notes)
+        if any(sp <= lo + 12 for sp in strong_pitches):
+            return True
     return False
 
 
-def _is_stride(notes: list) -> bool:
-    strong = [n for n in notes if n[1] % 4 == 0]
-    if len(strong) < 2:
-        return False
-    strong_pitches = [s[0] for s in strong]
-    jumps = [abs(strong_pitches[i+1] - strong_pitches[i]) for i in range(len(strong_pitches) - 1)]
-    return any(j > 12 for j in jumps)
+def _is_waltz(bar_notes_list: list[list[tuple[int, int]]]) -> bool:
+    """Waltz（华尔兹伴奏）判据（v0.4.2-fix37）。
 
+    ## 为什么原判据会误报
 
-def _is_waltz(notes: list) -> bool:
-    pos_groups = {}
-    for n in notes:
-        pos_groups.setdefault(n[1], []).append(n[0])
-    if len(pos_groups) < 2:
-        return False
-    return max(len(v) for v in pos_groups.values()) >= 2
+    原实现只看「某个 position 上有 >= 2 个音」：
+
+        return max(len(v) for v in pos_groups.values()) >= 2
+
+    而它接收的是**扁平化**的 notes（`classify_window` 把 4 个小节拼成一条），
+    于是**不同小节的同一个 position** 会被合并统计 —— 任何分解和弦都满足
+    「某 position ≥2 音」。实测 bach_bwv846 修复后 100% 被判成 waltz。
+
+    ## 修正
+
+    真 waltz 是「首拍单低音 + 后续拍位和弦」，且首拍低音是小节最低音。
+    必须按小节判断，且不能只看 position 重复。
+    """
+    for bar_notes in bar_notes_list:
+        if len(bar_notes) < 4:
+            continue
+        posc = Counter(p for _, p in bar_notes)
+        positions = sorted(posc)
+        if len(positions) < 2:
+            continue
+        # 最早的 position 必须是单音（低音根音）
+        if posc[positions[0]] != 1:
+            continue
+        # 后续必须有和弦（>=2 音同 position）
+        if not any(posc[p] >= 2 for p in positions[1:]):
+            continue
+        # 该单音应是小节最低音
+        first_pitch = [iv for iv, p in bar_notes if p == positions[0]][0]
+        if first_pitch != min(iv for iv, _ in bar_notes):
+            continue
+        return True
+    return False
 
 
 def _pitch_variance(pitches: list[int]) -> float:

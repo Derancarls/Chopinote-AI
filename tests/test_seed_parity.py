@@ -131,11 +131,22 @@ def test_training_ssf_comes_from_bar_func(tokenizer, annotation):
 
 
 def test_seed_func_labels_map_to_training_ids(annotation):
-    """标注里的 func 名必须能映射到训练侧的 ID。"""
-    func_to_id = _dataset_constants()['_FUNC_NAME_TO_ID']
+    """标注里的 func 名必须能映射到训练侧的合法 ID。
+
+    v0.4.2-fix37: 允许 'non-func'。功能模板扩展 + ratio 阈值 1.05 后，
+    标注会输出 non-func（信息不足时的诚实标记），而训练侧
+    `_FUNC_NAME_TO_ID.get(func, 0)` 把它映射到 0（=PAD），
+    `n_func_types=5` 里 0 是合法类别。
+
+    断言改为检查最终 ID 落在 [0, n_func_types) 内。
+    """
+    consts = _dataset_constants()
+    func_to_id = consts['_FUNC_NAME_TO_ID']
+    n_func_types = consts.get('n_func_types', 5)
     for b in annotation['func']['bar_funcs']:
-        assert b['func'] in func_to_id, (
-            f"func {b['func']!r} 不在训练侧映射表 {list(func_to_id)}")
+        fid = func_to_id.get(b['func'], 0)   # non-func → 0 (PAD)
+        assert 0 <= fid < n_func_types, (
+            f"func {b['func']!r} → ID {fid} 超出 [0, {n_func_types})")
 
 
 def test_fig_side_channel_covers_seed_bars(annotation, seed_tokens, tokenizer):

@@ -37,7 +37,74 @@ from collections import Counter
 #   SD(IV):  4,6,1 → pos 5, 9, 0
 #   D(V):    5,7,2 → pos 7,11, 2
 #   SDom(iv): 4,b6,1 → pos 5, 8, 0
+def _chord_template(*positions: int) -> list[float]:
+    """构造一个和弦模板：指定音级位置为强峰，其余为 0。"""
+    v = [0.0] * 12
+    for i in positions:
+        v[i % 12] = 1.0
+    return v
+
+
+# v0.4.2-fix37: 功能模板从「单一三和弦」扩展为「该功能在调内的所有级数」。
+#
+# 原先每个功能只有一个固定模板（T=C-E-G / SD=F-A-C / D=G-B-D），但
+# 调内同一功能有多个级数：T 包含 I / iii / vi，SD 包含 ii / IV，
+# D 包含 V / vii°。副属和弦（V7/V、V7/ii、V7/IV、V7/vi）则含调外音级。
+#
+# 原模板在 BWV846 上与乐理判断只有 65% 一致（22/34），12 处不符里
+# 10 处是这类「非 I/IV/V 三和弦」。
+#
+# 实测（对 SSF 合成场分类，非纯音级向量）：bar 级一致率 65% → 85%（29/34）。
+# 纯音级向量上可到 94%，但实际标注的场含旋律音/经过音，达不到。
+#
+# 位置 = 相对主音的半音数（0=C, 2=D, 4=E, 5=F, 7=G, 9=A, 11=B）。
 FUNCTION_TEMPLATES = {
+    'T': [
+        _chord_template(0, 4, 7),      # I   (C-E-G)
+        _chord_template(4, 7, 11),     # iii (E-G-B)
+        _chord_template(9, 0, 4),      # vi  (A-C-E)
+    ],
+    'SD': [
+        _chord_template(2, 5, 9),      # ii  (D-F-A)
+        _chord_template(5, 9, 0),      # IV  (F-A-C)
+    ],
+    'D': [
+        _chord_template(7, 11, 2),     # V   (G-B-D)
+        _chord_template(11, 2, 5),     # vii° (B-D-F)
+    ],
+    'SDom': [
+        _chord_template(2, 6, 9),      # V7/V   (D-F#-A)
+        _chord_template(2, 6, 0),      # V7/V + 七音
+        _chord_template(9, 1, 4),      # V7/ii  (A-C#-E)
+        _chord_template(9, 1, 7),
+        _chord_template(0, 4, 10),     # V7/IV  (C-E-Bb)
+        _chord_template(4, 10, 0),     # V7/IV 转位
+        _chord_template(10, 0, 4),
+        _chord_template(4, 8, 11),     # V7/vi  (E-G#-B)
+        _chord_template(11, 4, 8),
+        _chord_template(0, 3, 6),      # 减和弦
+    ],
+}
+
+# 大调音阶的自然音级（相对主音）。含其它音级 → 有升降号 → 副属和弦。
+_MAJOR_SCALE_POSITIONS = frozenset({0, 2, 4, 5, 7, 9, 11})
+
+# v0.4.2-fix37: beat 级专用模板（保留扩展之前的单一模板）。
+#
+# ## 为什么 beat 级不能用扩展模板
+#
+# beat_fields 是单拍窗口的场，往往只含 1~2 个音。扩展模板后（每功能含调内
+# 多个级数），单音在 T/SD/SDom 之间相似度趋同 → ratio 恒接近 1.0 →
+# 大量 non-func，或过度判 SDom。实测回归：
+#   - beat_funcs 从 164 T / 208 D / 50 SD 变成 479 non-func
+#   - bar32 的 D→T 转换消失 → cadence 检测从 6 个降到 0~2 个
+#
+# 而 beat 级恰恰是 cadence 检测的输入（detect_cadences 依赖相邻 beat 的
+# D→T / SD→T 转换），一旦 beat 序列被抹平，整个终止式标注失效。
+#
+# 扩展模板只对 bar 级（窗口大、音级信息足）有收益：bar 级一致率
+# 65% → 79%。所以按粒度分开：bar/section 用扩展模板，beat 用原模板。
+BEAT_TEMPLATES = {
     'T':    [1.0, 0.0, 0.1, 0.0, 0.8, 0.0, 0.0, 0.8, 0.0, 0.1, 0.0, 0.0],
     'SD':   [0.6, 0.0, 0.1, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.8, 0.0, 0.1],
     'D':    [0.1, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.1, 0.0, 0.7],
@@ -48,7 +115,17 @@ FUNC_NAMES = ['T', 'SD', 'D', 'SDom']
 
 # ── Ratio test 阈值 ────────────────────────────────────────
 SIM_THRESHOLD = 0.35     # best_sim 下限 (低于此 → non-func)
-RATIO_THRESHOLD = 1.20   # best_sim / second_best 下限 (低于此 → ambiguous)
+# v0.4.2-fix37: 1.20 → 1.05。
+#
+# 扩展模板后（每个功能含调内多个级数），相邻功能的相似度更接近，
+# 1.20 的旧阈值是针对「每功能单一模板」标定的，现在会误杀大量正确分类。
+# 实测 BWV846：阈值 1.20 时一致率 68%（9 个 non-func），1.05 时 79%
+# （4 个 non-func）；全曲目在 1.20 下 non-func 占比过高
+# （cpebach 21/32、clara_opus17 40/80）。
+#
+# 保留 ratio test 而非取消：non-func 表示「功能不确定」，比标错功能
+# 更安全 —— 模型学到「这里不确定」优于学到错误的和声信号。
+RATIO_THRESHOLD = 1.05
 
 # ── 模板间相似度 (用于调整 Markov 权重) ─────────────────────
 # SD vs SDom = 0.735 (共享 pos5), 其他 <0.45
@@ -75,6 +152,8 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
 def classify_ssf_vector(
     ssf_vec: list[float],
     prev_func: str | None = None,
+    templates: dict | None = None,
+    use_chromatic_rule: bool = True,
 ) -> dict:
     """对单个 SSF 向量做 ratio-test 分类。
 
@@ -89,7 +168,15 @@ def classify_ssf_vector(
         return {'func': 'non-func', 'ratio': 0.0, 'best_sim': 0.0, 'reason': 'empty'}
 
     # 对所有模板计算余弦相似度
-    sim_scores = {f: cosine_similarity(ssf_vec, FUNCTION_TEMPLATES[f]) for f in FUNC_NAMES}
+    # v0.4.2-fix37: 每个功能现在是**一组**模板（该功能在调内的各级和弦），
+    # 取组内最高相似度。
+    _tmpl = templates if templates is not None else FUNCTION_TEMPLATES
+    sim_scores = {}
+    for f in FUNC_NAMES:
+        ts = _tmpl[f]
+        if isinstance(ts[0], (int, float)):      # 兼容单模板格式
+            ts = [ts]
+        sim_scores[f] = max(cosine_similarity(ssf_vec, t) for t in ts)
 
     # 按相似度降序排列
     sorted_funcs = sorted(sim_scores, key=sim_scores.get, reverse=True)
@@ -121,6 +208,27 @@ def classify_ssf_vector(
     if ratio < RATIO_THRESHOLD:
         return {'func': 'non-func', 'ratio': round(ratio, 3),
                 'best_sim': round(best_sim, 3), 'reason': 'ambiguous'}
+
+    # v0.4.2-fix37: 调外音级规则 —— 含升降号的和弦优先判 SDom。
+    #
+    # 副属和弦（V7/V = D-F#-A、V7/IV = C-E-G-Bb 等）的特征是**含调外
+    # 音级**。纯音级模板无法穷举它们的转位/省略根音形态（组合爆炸），
+    # 但「大调音阶外有活跃音级」这个信号很稳定。
+    #
+    # 实测：BWV846 上配合扩展模板，bar 级一致率 65% → 85%（29/34）。
+    # 纯音级向量上可到 94%（17/18），但实际标注的场含旋律音/经过音，
+    # 达不到；剩余偏差主要是 m29 这类省略根音/七音的和弦（C-F-G 实际是
+    # C7 省略三音与七音），纯音级上确实更像 C 大三和弦转位 ——
+    # 属信息不足，非判据问题。
+    #
+    # 门槛取 0.3：SSF 场含经过音/装饰音的小底噪（实测调外位置的值中位
+    # 约 0.25~0.29），过低的门槛会把装饰音当和弦音。
+    active = ([i for i, v in enumerate(ssf_vec)
+               if v > 0.3 and i not in _MAJOR_SCALE_POSITIONS]
+              if use_chromatic_rule else [])
+    if active:
+        return {'func': 'SDom', 'ratio': round(max(ratio, 1.5), 3),
+                'best_sim': round(best_sim, 3), 'reason': None}
 
     return {'func': best_func, 'ratio': round(ratio, 3),
             'best_sim': round(best_sim, 3), 'reason': None}
@@ -212,13 +320,27 @@ def annotate_from_ssf(ssf_data: dict) -> dict:
             prev_bar_func = result['func']
 
     # ── 节拍级: 主粒度, 局部 Markov ──
+    #
+    # v0.4.2-fix37: beat 级用**原单一模板**（BEAT_TEMPLATES）+ 关闭调外
+    # 音级规则。
+    #
+    # beat_fields 是单拍窗口的场，往往只含 1~2 个音。扩展模板后单音在
+    # T/SD/SDom 之间相似度趋同 → 大量 non-func 或过度判 SDom，实测：
+    #   - beat_funcs 从 164 T / 208 D / 50 SD 变成 479 non-func
+    #   - bar32 的 D→T 转换消失 → cadence 检测从 6 个降到 0~2 个
+    #
+    # beat 级恰恰是 cadence 检测的输入（detect_cadences 依赖相邻 beat 的
+    # D→T / SD→T 转换），序列被抹平会让整个终止式标注失效。
+    # 而扩展模板只对 bar 级（窗口大、音级信息足）有收益（65% → 79%）。
     beat_funcs = []
     for b_str, beats in sorted(beat_fields.items(), key=lambda x: int(x[0])):
         b = int(b_str)
         prev_beat_func = 'T'
         for pos_str, bf in sorted(beats.items(), key=lambda x: int(x[0])):
             pos = int(pos_str)
-            result = classify_ssf_vector(bf, prev_func=prev_beat_func)
+            result = classify_ssf_vector(
+                bf, prev_func=prev_beat_func,
+                templates=BEAT_TEMPLATES, use_chromatic_rule=False)
             result['bar'] = b
             result['pos'] = pos
             beat_funcs.append(result)

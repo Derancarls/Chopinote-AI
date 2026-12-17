@@ -55,7 +55,13 @@ def test_bar_indexed_consumers_map_bars_to_the_right_section():
     module = _load_script('annotate_function')
 
     tonic_0 = [0.0] * 12                      # no peak -> non-func
-    tonic_1 = [1.0] + [0.0] * 11              # strong tonic peak -> T
+    # v0.4.2-fix37: 用完整 C 大三和弦（C-E-G）而非单峰。
+    #
+    # 功能模板扩展后（每个功能含调内多个级数），单个根音峰在 T/SD/SDom
+    # 之间相似度相同（都是 0.577），ratio=1.0 → 判 non-func。这个 fixture
+    # 的目的是验证 bar → section 的映射（后两个 bar 必须走 section 1），
+    # 需要 section 1 的场能明确分类。
+    tonic_1 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
     ssf = {
         'schema_version': 3,
         'tonic_fields': [tonic_0, tonic_1],
