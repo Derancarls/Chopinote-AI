@@ -1,17 +1,17 @@
-# AGENTS.md — Chopinote-AI v0.4.X
+# AGENTS.md — Chopinote-AI v0.4.2
 
 This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
 
 ## Current State
 
-- **Stable baseline**: v0.3.4 (`6cfa7c2a`, tagged, not trained)
+- **Version**: v0.4.2 (latest fix: `v0.4.2-fix43`)
 - **Active branch**: `v0.4.X`
 - **v0.2.x**: abandoned at step ~51000/166000
 - **v0.3.4 training**: not started — curriculum/data readiness still pending
 - **v0.4.0-fix1**: completed inference-contract, KV-cache, Tonic, side-channel and ABC fixes
 - **v0.4.0-fix2** (`3adcf5ae`): attention-level voice bias and documentation/version synchronization
-- **Current working tree**: second full-audit fixes for KV rolling, DurSat voice alignment, Stage3 retry hygiene, content grammar, C feedback and MusicXML review
-- **Next**: review and commit the current fixes, then validate a real 1.21B checkpoint on GPU
+- **v0.4.2-fix1~fix43**: pitch-position/grid, causal SSF, affect wiring, B1/B2 constraints, annotation quality and corpus self-calibration (validated on 111 pieces / 13269 bars)
+- **Next**: validate a real 1.21B checkpoint on GPU; recalibrate annotation parameters on the real corpus
 
 ## Commands
 
