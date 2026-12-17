@@ -941,3 +941,61 @@ def test_calibrate_from_corpus_exists():
     assert out['ratio_threshold'] > 1.0, '阈值必须 > 1.0（平局是硬下限）'
     assert out['n_bars'] == 4
     assert 'tie_frac' in out
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  fix43：Markov 转移概率语料自校准 / waltz 样本量标注
+# ═══════════════════════════════════════════════════════════════════
+
+def test_markov_calibration_function_exists():
+    """必须提供 Markov 转移概率的语料自校准函数。
+
+    原先的 MARKOV_TRANSITION 是凭乐理直觉手写的（"副属和弦必然解决到
+    属和弦" → SDom→D = 0.80），实测只有 0.21 —— 在 111 首抽样语料
+    （8056 个转移）上最大偏差 0.59。
+    """
+    pytest.importorskip('torch')
+    import scripts.annotate_function as AF
+
+    assert callable(AF.calibrate_markov_from_corpus)
+
+    ssf = {
+        'schema_version': 3,
+        'tonic_fields': [[1.0, 0, 0, 0, 1.0, 0, 0, 1.0, 0, 0, 0, 0]],
+        'section_start_bars': [0],
+        'num_bars': 4,
+        'local_fields': {},
+        'beat_fields': {},
+    }
+    out = AF.calibrate_markov_from_corpus([ssf])
+    assert 'transition' in out
+    assert set(out['transition']) == set(AF.FUNC_NAMES)
+    # 每行概率和为 1
+    for a in AF.FUNC_NAMES:
+        tot = sum(out['transition'][a].values())
+        assert abs(tot - 1.0) < 1e-3, f'{a} 行概率和 {tot} ≠ 1'
+
+
+def test_markov_weight_reduced():
+    """_MARKOV_WEIGHT 必须是 0.1（实测 0~0.1 区间分布不变）。"""
+    pytest.importorskip('torch')
+    import scripts.annotate_function as AF
+
+    assert AF._MARKOV_WEIGHT <= 0.1, (
+        f'_MARKOV_WEIGHT={AF._MARKOV_WEIGHT}，实测 0~0.1 区间分布不变，'
+        '权重应 <= 0.1')
+
+
+def test_markov_transition_matches_corpus_reality():
+    """默认 MARKOV_TRANSITION 不能有「副属必然解决到属」这类极端值。
+
+    原值 SDom→D = 0.80，实测 0.21。任何 >0.5 的转移概率都说明它来自
+    乐理直觉而非语料实测。
+    """
+    pytest.importorskip('torch')
+    import scripts.annotate_function as AF
+
+    for a in AF.FUNC_NAMES:
+        for b, prob in AF.MARKOV_TRANSITION[a].items():
+            assert prob <= 0.5, (
+                f'{a}→{b} = {prob} > 0.5 —— 疑似乐理直觉值而非语料实测')

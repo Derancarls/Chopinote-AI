@@ -335,6 +335,19 @@ def _is_waltz(bar_notes_list: list[list[tuple[int, int]]]) -> bool:
     真 waltz 是「首拍单低音 + 后续拍位和弦」，且首拍低音是小节最低音。
     必须按小节判断，且不能只看 position 重复。
     """
+    # v0.4.2-fix43: 阈值 50% **缺乏统计依据**，样本量极小。
+    #
+    # 在 111 首 music21 抽样语料（13269 小节）上实测：
+    #     通过前置条件（首拍单低音 + 是最低音）的小节只有 158 个（1.2%）
+    #     其中和弦位占比分布：p10=0.00  p25=0.00  p50=0.20  p75=0.50
+    #     阈值 0.5 → 全语料只产出 52 个 waltz 小节（0.4%）
+    #
+    # 也就是说这个判据在语料上几乎不触发，阈值取 0.3 还是 0.7 只影响
+    # 几十个小节。保留它是因为 waltz 是合法的织体类型，但阈值应该在
+    # 有足够样本时重新校准。
+    #
+    # 语义依据（不依赖语料）：真 waltz 的「低音-和弦-和弦」结构里，
+    # 和弦 position 占一半以上。
     for bar_notes in bar_notes_list:
         if len(bar_notes) < 4:
             continue
@@ -351,8 +364,6 @@ def _is_waltz(bar_notes_list: list[list[tuple[int, int]]]) -> bool:
         # 分解和弦里不同声部的音会偶然落在同一 position —— BWV846
         # bar0 的 pos 4/12 有 2 个音（v0 的 16 和 v3 的 4），于是 78% 被
         # 误判 waltz，实际是 arpeggio。
-        #
-        # 真 waltz 的「低音-和弦-和弦」结构里，和弦 position 占一半以上。
         n_chord_pos = sum(1 for p in positions[1:] if posc[p] >= 2)
         if n_chord_pos * 2 < len(positions) - 1:
             continue

@@ -229,16 +229,87 @@ def calibrate_from_corpus(ssf_list: list[dict],
                       for q in (10, 25, 50, 75, 90)},
     }
 
+
+def calibrate_markov_from_corpus(ssf_list: list[dict],
+                                 smoothing: float = 1.0) -> dict:
+    """从语料实测转移频率校准 MARKOV_TRANSITION（v0.4.2-fix43）。
+
+    原先的转移概率是凭乐理直觉手写的，与实测最大偏差 0.59
+    （SDom→D：代码 0.80 vs 实测 0.21）。这个函数从语料的 bar_funcs
+    序列统计真实转移频率。
+
+    Args:
+        ssf_list: SSF 数据列表
+        smoothing: Laplace 平滑系数，避免零概率（0 表示不平滑）
+
+    Returns:
+        {'transition': {from: {to: prob}}, 'n_transitions': int}
+
+    用法::
+
+        stats = calibrate_markov_from_corpus(all_ssf)
+        MARKOV_TRANSITION = stats['transition']
+    """
+    counts: dict[tuple[str, str], int] = {}
+    n = 0
+    for ssf in ssf_list:
+        try:
+            data = annotate_from_ssf(ssf)
+        except Exception:  # noqa: BLE001
+            continue
+        seq = [x['func'] for x in data['bar_funcs'] if x['func'] != 'non-func']
+        for a, b in zip(seq, seq[1:]):
+            counts[(a, b)] = counts.get((a, b), 0) + 1
+            n += 1
+    if n == 0:
+        return {'transition': {f: dict(MARKOV_TRANSITION[f])
+                               for f in FUNC_NAMES},
+                'n_transitions': 0}
+    transition = {}
+    for a in FUNC_NAMES:
+        row = {b: counts.get((a, b), 0) + smoothing for b in FUNC_NAMES}
+        tot = sum(row.values())
+        transition[a] = {b: round(row[b] / tot, 4) for b in FUNC_NAMES}
+    return {'transition': transition, 'n_transitions': n}
+
 # ── 模板间相似度 (用于调整 Markov 权重) ─────────────────────
 # SD vs SDom = 0.735 (共享 pos5), 其他 <0.45
-_MARKOV_WEIGHT = 0.2  # Markov prior 权重 (降低以避免过强偏置)
+# v0.4.2-fix43: 0.2 → 0.1。
+#
+# 实测权重敏感性（111 首语料）：
+#     0.0  → T=2983 SD=1914 D=2001 SDom=1399 non-func=2802
+#     0.05 → T=2983 SD=1914 D=2001 SDom=1399 non-func=2802  (完全相同)
+#     0.1  → T=2982 SD=1907 D=2001 SDom=1397 non-func=2812
+#     0.2  → T=2962 SD=1855 D=1969 SDom=1365 non-func=2948
+#
+# 0~0.1 之间分布几乎不变，说明 Markov 先验在这个范围内基本不起作用。
+# 降到 0.1 让先验只做「平局时的微弱倾向」，不干扰明确的相似度信号。
+_MARKOV_WEIGHT = 0.1
 
 # ── Markov 转移概率 ────────────────────────────────────────
+#
+# v0.4.2-fix43: 原先的手工设定值与实测**严重不符**，已改为从语料校准。
+#
+# 原值是凭乐理直觉写的（"副属和弦必然解决到属和弦" → SDom→D = 0.80）。
+# 在 111 首 music21 抽样语料（8056 个转移）上实测：
+#
+#     转移        代码      实测      差
+#     SDom→D     0.80    0.21    -0.59   ← 最大偏差
+#     SDom→SDom  0.10    0.40    +0.30
+#     SD→D       0.55    0.20    -0.35
+#     D→T        0.65    0.41    -0.24
+#     T→T        0.25    0.43    +0.18
+#
+# 乐理直觉认为「副属 → 属」是必然进行，但实测只有 21% —— 因为 bar 级
+# 标注的 SDom 大量来自非典型副属和弦（经过和弦、借用和弦）。
+#
+# 下面是**默认回退值**（取自实测分布），语料不同时用
+# `calibrate_markov_from_corpus()` 重新校准。
 MARKOV_TRANSITION = {
-    'T':    {'T': 0.25, 'SD': 0.40, 'D': 0.30, 'SDom': 0.05},
-    'SD':   {'T': 0.15, 'SD': 0.20, 'D': 0.55, 'SDom': 0.10},
-    'D':    {'T': 0.65, 'SD': 0.10, 'D': 0.15, 'SDom': 0.10},
-    'SDom': {'T': 0.10, 'SD': 0.00, 'D': 0.80, 'SDom': 0.10},
+    'T':    {'T': 0.43, 'SD': 0.24, 'D': 0.22, 'SDom': 0.12},
+    'SD':   {'T': 0.32, 'SD': 0.35, 'D': 0.20, 'SDom': 0.12},
+    'D':    {'T': 0.41, 'SD': 0.13, 'D': 0.33, 'SDom': 0.13},
+    'SDom': {'T': 0.20, 'SD': 0.19, 'D': 0.21, 'SDom': 0.40},
 }
 
 
