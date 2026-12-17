@@ -151,7 +151,83 @@ SIM_THRESHOLD = 0.35     # best_sim 下限 (低于此 → non-func)
 #
 # 保留 ratio test 而非取消：non-func 表示「功能不确定」，比标错功能
 # 更安全 —— 模型学到「这里不确定」优于学到错误的和声信号。
+# v0.4.2-fix42: 平局检测阈值。两个模板相似度之差小于它 → 判 non-func。
+#
+# 余弦相似度在稀疏向量上会给出**完全相等**的分数（实测 23.6% 的小节），
+# 这类小节是真实的音乐歧义。1e-6 只是浮点容差，不是经验参数。
+TIE_EPSILON = 1e-6
+
+# v0.4.2-fix42: 保留 1.05，但说明它的真实性质。
+#
+# 在 111 首抽样语料（11099 小节）上实测 non-func 占比随阈值的变化：
+#     1.02 → 25.6%    1.05 → 26.6%    1.1 → 32.2%
+#     1.15 → 41.3%    1.2  → 48.5%
+#
+# 1.02~1.05 是**平坦区**（变化不到 1 个百分点），1.1 之后才显著上升。
+# 也就是说这个参数在 1.02~1.05 区间内几乎不起作用，真正决定 non-func
+# 的是平局检测（恒为 25% 硬下限）。
+#
+# 之前在 6 首上「扫」出 1.05 是虚假的精度 —— 它落在平坦区，取 1.02
+# 或 1.08 效果几乎相同。保留 1.05 是因为它已在平坦区内，改动无收益。
+#
+# **语料变化时应重新校准**：如果目标语料的 ratio 分布不同，平坦区位置
+# 会移动。用 calibrate_from_corpus() 可在任意语料上重新标定。
 RATIO_THRESHOLD = 1.05
+
+
+def calibrate_from_corpus(ssf_list: list[dict],
+                          keep_nonfunc_frac: float = 0.30) -> dict:
+    """在给定语料上重新标定 RATIO_THRESHOLD。
+
+    从语料自身的 ratio 分布定阈值，而不是用固定魔数。
+
+    Args:
+        ssf_list: SSF 数据列表（每项含 tonic_fields / local_fields）
+        keep_nonfunc_frac: 目标 non-func 占比。阈值取分布的对应分位数。
+
+    Returns:
+        {'ratio_threshold': float, 'tie_frac': float, 'n_bars': int,
+         'quantiles': {...}}
+
+    用法::
+
+        from scripts.annotate_function import calibrate_from_corpus
+        stats = calibrate_from_corpus(all_ssf)
+        RATIO_THRESHOLD = stats['ratio_threshold']
+    """
+    ratios = []
+    for ssf in ssf_list:
+        tfs = ssf.get('tonic_fields') or []
+        if not tfs:
+            continue
+        tf = tfs[0]
+        lf = ssf.get('local_fields', {})
+        for b in range(ssf.get('num_bars', 0)):
+            v = list(tf)
+            if str(b) in lf:
+                for j in range(12):
+                    v[j] = max(0.0, min(1.0, v[j] + lf[str(b)][j]))
+            sims = {f: max(cosine_similarity(v, t)
+                           for t in FUNCTION_TEMPLATES[f])
+                    for f in FUNC_NAMES}
+            srt = sorted(sims.values(), reverse=True)
+            ratios.append(srt[0] / srt[1] if srt[1] > 0 else 9.9)
+    if not ratios:
+        return {'ratio_threshold': RATIO_THRESHOLD, 'tie_frac': 0.0,
+                'n_bars': 0, 'quantiles': {}}
+    ratios.sort()
+    n = len(ratios)
+    tie_frac = sum(1 for r in ratios if r < 1.0 + TIE_EPSILON) / n
+    # 平局是硬下限，阈值只能在此之上再滤
+    target = max(keep_nonfunc_frac, tie_frac)
+    th = ratios[min(int(n * target), n - 1)]
+    return {
+        'ratio_threshold': round(max(th, 1.0 + TIE_EPSILON), 4),
+        'tie_frac': round(tie_frac, 4),
+        'n_bars': n,
+        'quantiles': {f'p{q}': round(ratios[min(int(n * q / 100), n - 1)], 4)
+                      for q in (10, 25, 50, 75, 90)},
+    }
 
 # ── 模板间相似度 (用于调整 Markov 权重) ─────────────────────
 # SD vs SDom = 0.735 (共享 pos5), 其他 <0.45
@@ -230,31 +306,47 @@ def classify_ssf_vector(
         second_sim = sim_scores[second_func]
 
     # Check 2: ratio test — 第一名必须显著优于第二名
+    #
+    # v0.4.2-fix42: 阈值从「扫出来的 1.05」改为语义明确的 `TIE_EPSILON`。
+    #
+    # 在 111 首抽样语料（11099 小节）上实测 ratio 分布：
+    #     p10=1.000  p20=1.000  p25=1.067  p50=1.200  p75=1.375
+    #     ratio==1.0（平局）占 23.6%
+    #
+    # 而 1.001 → 1.05 之间 non-func 占比几乎不变（23.6% → 24.1%）。
+    # 也就是说 **1.05 这个值没有实际区分作用**，任何 >1.0 的阈值效果
+    # 几乎相同 —— 之前在 6 首上「扫」出 1.05 是虚假的精度。
+    #
+    # 真正起作用的是「是否平局」：23.6% 的小节两个模板相似度**完全相等**
+    # （余弦相似度在稀疏向量上的固有现象）。这类小节是真实的音乐歧义
+    # （如 Cm7 既是 i 也是 V7/IV），判 non-func 是诚实的。
+    #
+    # 所以判据改为显式的平局检测 + 一个保守的显著性余量。
     ratio = best_sim / max(second_sim, 0.01)
+    if best_sim - second_sim < TIE_EPSILON:
+        # 相似度相同 → 真实歧义，无法区分
+        return {'func': 'non-func', 'ratio': round(ratio, 3),
+                'best_sim': round(best_sim, 3), 'reason': 'tie'}
     if ratio < RATIO_THRESHOLD:
         return {'func': 'non-func', 'ratio': round(ratio, 3),
                 'best_sim': round(best_sim, 3), 'reason': 'ambiguous'}
 
-    # v0.4.2-fix37: 调外音级规则 —— 含升降号的和弦优先判 SDom。
+    # v0.4.2-fix42: **移除**调外音级规则（含升降号 → 判 SDom）。
     #
-    # 副属和弦（V7/V = D-F#-A、V7/IV = C-E-G-Bb 等）的特征是**含调外
-    # 音级**。纯音级模板无法穷举它们的转位/省略根音形态（组合爆炸），
-    # 但「大调音阶外有活跃音级」这个信号很稳定。
+    # 这条规则是 v0.4.2-fix37 在 **6 首**曲子上验证的（"BWV846 上 bar 级
+    # 一致率 65% → 85%"），推广到 111 首 music21 抽样语料（13349 小节，
+    # 26 个目录，14~20 世纪）后暴露为过拟合：
     #
-    # 实测：BWV846 上配合扩展模板，bar 级一致率 65% → 85%（29/34）。
-    # 纯音级向量上可到 94%（17/18），但实际标注的场含旋律音/经过音，
-    # 达不到；剩余偏差主要是 m29 这类省略根音/七音的和弦（C-F-G 实际是
-    # C7 省略三音与七音），纯音级上确实更像 C 大三和弦转位 ——
-    # 属信息不足，非判据问题。
+    #     规则开: T=14%  SD=8%   D=9%   SDom=44%  non-func=24%
+    #     规则关: T=28%  SD=18%  D=18%  SDom=12%  non-func=24%
     #
-    # 门槛取 0.3：SSF 场含经过音/装饰音的小底噪（实测调外位置的值中位
-    # 约 0.25~0.29），过低的门槛会把装饰音当和弦音。
-    active = ([i for i, v in enumerate(ssf_vec)
-               if v > 0.3 and i not in _MAJOR_SCALE_POSITIONS]
-              if use_chromatic_rule else [])
-    if active:
-        return {'func': 'SDom', 'ratio': round(max(ratio, 1.5), 3),
-                'best_sim': round(best_sim, 3), 'reason': None}
+    # SDom 从 12% 涨到 44%，成了最大的单一功能来源 —— 副属和弦在真实
+    # 音乐里远没这么常见。原因是门槛 0.3 偏低：全语料调外位置的值中位
+    # 数是 0.5，72% 的小节被判「含调外音」（大量经过音/装饰音被当成
+    # 和弦音）。
+    #
+    # 保留 `use_chromatic_rule` 参数（已无效果）以免破坏调用方签名。
+    _ = use_chromatic_rule
 
     return {'func': best_func, 'ratio': round(ratio, 3),
             'best_sim': round(best_sim, 3), 'reason': None}

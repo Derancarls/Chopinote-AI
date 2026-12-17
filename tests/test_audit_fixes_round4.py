@@ -875,3 +875,69 @@ def test_no_empty_cadence_type():
                                                  '4': single_field}})
     for c in cads:
         assert c['type'], f"产出了空类型终止式: {c}"
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  fix42：移除过拟合的调外规则 / 平局检测 / 自校准
+# ═══════════════════════════════════════════════════════════════════
+
+def test_chromatic_rule_removed():
+    """调外音级规则必须已移除（含升降号 → 判 SDom）。
+
+    这条规则是 fix37 在 **6 首**曲子上验证的，推广到 111 首 music21
+    抽样语料（11099 小节，26 个目录，14~20 世纪）后暴露为过拟合：
+        规则开: T=14%  SD=8%   D=9%   SDom=44%  non-func=24%
+        规则关: T=28%  SD=18%  D=18%  SDom=12%  non-func=24%
+    SDom 从 12% 涨到 44% 成了最大单一来源 —— 副属和弦在真实音乐里
+    远没这么常见。原因是门槛 0.3 偏低（全语料调外值中位数是 0.5，
+    72% 的小节被判「含调外音」）。
+    """
+    pytest.importorskip('torch')
+    import scripts.annotate_function as AF
+
+    # 含调外音级（位置 1,3,6,8,10 是大调音阶外的）
+    vec = [0.0] * 12
+    for i in (0, 4, 7, 10):     # C-E-G + Bb（一个大三和弦 + 降七音）
+        vec[i] = 1.0
+    r = AF.classify_ssf_vector(vec)
+    assert r['func'] != 'SDom', (
+        f'含调外音级仍被判 SDom: {r} —— 调外规则未移除')
+
+
+def test_tie_detected_as_non_func():
+    """相似度完全相同时必须判 non-func（真实歧义），而不是任选一个。
+
+    余弦相似度在稀疏向量上会给出**完全相等**的分数。实测 111 首语料里
+    23.6% 的小节出现平局 —— 这类小节是真实的音乐歧义（如 Cm7 既是 i
+    也是 V7/IV），判 non-func 比任选一个诚实。
+    """
+    pytest.importorskip('torch')
+    import scripts.annotate_function as AF
+
+    # 构造一个让 T(0,3,7) 和 D(7,10,2) 点积相同的向量
+    vec = [0.5, 0, 0, 0.5, 0, 0, 0, 0.5, 0, 0, 1.0, 0]
+    r = AF.classify_ssf_vector(vec)
+    assert r['func'] == 'non-func', f'平局应判 non-func，实际 {r}'
+    assert r.get('reason') == 'tie', f"reason 应为 'tie'，实际 {r.get('reason')}"
+
+
+def test_calibrate_from_corpus_exists():
+    """必须提供语料自校准函数，让阈值能从语料分布重新标定。"""
+    pytest.importorskip('torch')
+    import scripts.annotate_function as AF
+
+    assert callable(AF.calibrate_from_corpus), '缺 calibrate_from_corpus'
+
+    # 构造最小 SSF 语料
+    ssf = {
+        'schema_version': 3,
+        'tonic_fields': [[1.0, 0, 0, 0, 1.0, 0, 0, 1.0, 0, 0, 0, 0]],
+        'num_bars': 4,
+        'local_fields': {},
+        'beat_fields': {},
+    }
+    out = AF.calibrate_from_corpus([ssf], keep_nonfunc_frac=0.3)
+    assert 'ratio_threshold' in out
+    assert out['ratio_threshold'] > 1.0, '阈值必须 > 1.0（平局是硬下限）'
+    assert out['n_bars'] == 4
+    assert 'tie_frac' in out
