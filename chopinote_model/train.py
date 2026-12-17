@@ -177,11 +177,21 @@ class Trainer:
         self._data_generator.manual_seed(int(torch.randint(0, 2**31 - 1, (1,)).item()))
 
         # ── EMA 权重追踪 ────────────────────────────────────
+        #
+        # v0.4.2-fix34: EMA 副本必须存 **fp32**。
+        #
+        # 模型是 bf16（run_curriculum_training.py: .bfloat16()），所以
+        # `state_dict()` 的值也是 bf16。默认 ema_beta=0.999 → 每次更新量是
+        # 0.001 × (p − e)。bf16 在 |w|≈0.02 附近的 ulp ≈ 6.1e-5，要产生一次
+        # 1-ulp 变化需要 |p − e| > 0.03 —— 即参数与 EMA 相差超过自身幅度的
+        # 150%，训练中永远不会发生。**EMA 永久停在初始随机权重**，写进
+        # checkpoint 的 ema_state_dict 是垃圾。
         self._ema_beta = train_config.ema_beta
         self._ema_model: dict | None = None
         if self._ema_beta > 0:
-            self._ema_model = {k: v.detach().cpu().clone()
-                               for k, v in model.state_dict().items()}
+            self._ema_model = {
+                k: v.detach().cpu().float().clone()
+                for k, v in model.state_dict().items()}
 
         # TensorBoard 监控
         self.writer = SummaryWriter(log_dir=train_config.log_dir)
@@ -431,6 +441,9 @@ class Trainer:
                 split_file=phase.data_split_file,
                 data_dir=config.data_dir,
                 max_seq_len=self.model_config.max_seq_len,
+                # v0.4.2-fix34: 不传 use_lmdb 会让 fig/cadence 通道恒为 0
+                use_lmdb=getattr(config, 'use_lmdb', False),
+                lmdb_path=getattr(config, 'lmdb_path', None),
             )
             phase_loader = DataLoader(
                 dataset,
@@ -556,12 +569,10 @@ class Trainer:
                 # ── v0.3.4: Sequence packing mask ──────────────────
                 if config.use_sequence_packing and 'seq_ids' in batch:
                     seq_ids_tensor = batch['seq_ids'].to(self.device)
+                    # v0.4.2-fix34: 不再降级 —— 降级会让 packed chunk 里
+                    # 不同曲目互相看到对方的 token（注意力泄漏）。
+                    # 掩码改用 bool（1 字节/元素），B=32/T=4096 只需 0.54 GB。
                     attention_mask = _build_packed_mask(seq_ids_tensor)
-                    if attention_mask is None:
-                        # v0.4.2-fix28: 自动降级。稠密掩码超限时退回
-                        # 普通 causal 路径（不再按序列隔离）。
-                        # 此时 seq_ids 仍保留用于对比损失等按序列分组的地方。
-                        attention_mask = None
                 else:
                     seq_ids_tensor = None
                 if not _vocab_checked:
@@ -915,6 +926,22 @@ class Trainer:
                         # ── C 进化层：DPO 自动微调 ──
                         self._check_dpo_trigger()
             else:  # DataLoader 自然耗尽 → 新 epoch
+                # v0.4.2-fix34: 空 DataLoader 会无限空转，必须报错。
+                #
+                # `_train_multiphase` 用 `drop_last=True`，若某 phase 的
+                # `len(dataset) < batch_size`（默认 32），DataLoader 产出
+                # **0 个 batch** → for 立即结束 → else 只加 epoch，
+                # local_step 永远为 0 → **死循环，无日志、无 checkpoint、
+                # 无报错**。TokenDataset 只在 valid_indices 完全为空时才抛
+                # 异常，不检查是否够一个 batch。
+                if local_step == 0:
+                    raise RuntimeError(
+                        f'{prefix}DataLoader 在一个 epoch 内没有产出任何 batch '
+                        f'（local_step 仍为 0）。常见原因：'
+                        f'数据集样本数 < batch_size={config.batch_size}'
+                        f'（drop_last=True 会丢弃全部），或 split 文件里'
+                        f'长度 > max_seq_len+1 的文件不足一个 batch。'
+                        f'请检查 phase 的 data_split_file。')
                 epoch += 1
                 logger.info(f'{prefix}DataLoader epoch {epoch} 完成 (step {local_step}/{total_steps}), 启动新 epoch')
 
@@ -1189,14 +1216,24 @@ class Trainer:
         # ── 音符密度过滤：同 Position > max 个 note → mask 整 bar ─
         if note_type_idx >= 0 and cfg.max_notes_per_position > 0:
             note_ids_flat = input_ids.view(-1)
+            # v0.4.2-fix34: 一次性搬到 CPU，避免 2×B×T 次 device→host 同步。
+            #
+            # 原实现每个 (b, t) 都调 `input_ids[b,t].item()` 与
+            # `type_seq[b,t].item()` —— batch 32 × 4096 = 262,144 次同步，
+            # 每 micro-batch 数秒纯 Python 开销，**比模型本身慢一个数量级**。
+            # 这正是本项目在 v0.4.2-fix25 里消除过的反模式，这里漏掉了。
+            _ids_cpu = input_ids.detach().cpu().tolist()
+            _types_cpu = type_seq.detach().cpu().tolist()
             for b in range(B):
                 bar_start = 0
                 pos_note_counts = {}  # position -> count of consecutive note tokens
                 current_pos = -1
                 bar_boundaries = []
+                _row_ids = _ids_cpu[b]
+                _row_types = _types_cpu[b]
                 for t in range(T):
-                    tid = input_ids[b, t].item()
-                    ltype = type_seq[b, t].item()
+                    tid = _row_ids[t]
+                    ltype = _row_types[t]
                     if tid == self.model_config.bar_token_id:
                         bar_boundaries.append(t)
                     if ltype == pos_type_idx:
@@ -1603,9 +1640,6 @@ class Trainer:
                 if self.train_config.use_sequence_packing and 'seq_ids' in batch:
                     seq_ids_tensor = batch['seq_ids'].to(self.device)
                     attention_mask = _build_packed_mask(seq_ids_tensor)
-                    if attention_mask is None:
-                        # v0.4.2-fix28: 自动降级为普通 causal 路径
-                        attention_mask = None
 
                 # 传递 section / voice / measure_in_section 数据
                 model_kwargs = {}

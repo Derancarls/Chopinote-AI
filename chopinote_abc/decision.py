@@ -354,10 +354,18 @@ class BFeedback:
         #   - B1 得分偏低（接近违规）→ 降温度、降复杂度
         #   - 密度持续偏低 → 提高温度鼓励探索
         #   - 密度持续偏高 → 降温度收敛
-        if b1_score is not None and b1_score < 0.5:
+        # v0.4.2-fix34: 阈值对齐 `_compute_b1_proxy` 的**实际取值分布**。
+        #
+        # 实测该 proxy 只产出两个值：0.1（空小节）与 0.75（正常小节）。
+        # 原阈值 `b1_score < 0.35` 只在全空 bar 时成立，而那已经被下面的
+        # `consecutive_empty >= 2` 覆盖 —— 也就是说 `complexity` 调节在
+        # 任何非空 bar 上都不可达，BFeedback 的复杂度反馈从未真正生效。
+        #
+        # 现在改为「低于正常值 0.75 即视为质量不足」，让调节可达；
+        # 幅度仍保持 -0.2（CLAMP 到 [1, 10]）。
+        if b1_score is not None and b1_score < 0.75:
             result['adjustments']['temperature'] = -0.03
-            if b1_score < 0.35:
-                result['adjustments']['complexity'] = -0.2
+            result['adjustments']['complexity'] = -0.2
         if bar_stats is not None:
             density = getattr(bar_stats, 'density', 0.0)
             if self.consecutive_empty >= 2:

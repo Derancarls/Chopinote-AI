@@ -204,8 +204,17 @@ class CausalSelfAttention(nn.Module):
             # 直接 .to(dtype) 会得到 1.0/0.0 —— 语义完全相反且不屏蔽任何东西，
             # 所以必须显式用 where 转换。
             if mask.dtype == torch.bool:
-                packed_mask = torch.where(
-                    mask, 0.0, float('-inf')).to(dtype=q.dtype)
+                # v0.4.2-fix34: 避免 float32 中间态。
+                #
+                # `torch.where(bool, 0.0, -inf)` 的两个分支都是 Python float
+                # 标量，类型提升结果是**默认 float32**：先产生 float32 的
+                # (B,1,T,T)（batch 32/4096 → 2.0 GiB），再 `.to(bf16)` 产生
+                # 1.0 GiB。这发生在**每一层**的 checkpoint 重算里。
+                #
+                # 用 zeros + masked_fill_ 一步到位，直接落在目标 dtype。
+                packed_mask = torch.zeros(
+                    mask.shape, dtype=q.dtype, device=mask.device)
+                packed_mask.masked_fill_(~mask, float('-inf'))
             else:
                 packed_mask = mask.to(dtype=q.dtype)
             if packed_mask.size(-1) > T_kv:
@@ -215,13 +224,21 @@ class CausalSelfAttention(nn.Module):
                 else attn_mask + packed_mask
             )
         elif mask is not None:
-            m = mask[0] if mask.dim() == 2 else mask
+            # v0.4.2-fix34: 每行各自的 padding 位置，不能只取第 0 行。
+            #
+            # 原实现 `m = mask[0] if mask.dim() == 2 else mask` 取 batch 第 0
+            # 行，再 `view(1, 1, 1, -1)` 广播给所有样本 —— 样本 0 的 padding
+            # 位置对**所有**样本都被屏蔽。若样本 0 最短，其他更长样本尾部的
+            # key 全部不可见（它们的 label 仍在算 loss，但模型看不到上下文）。
+            # 不会 NaN（因果掩码保证每行非空），所以是**静默的上下文丢失**。
+            m = mask if mask.dim() == 2 else mask
             pad = torch.where(m.bool(), 0.0, _NEG_INF).to(dtype=q.dtype)
             if pad.size(-1) < T_kv:
                 pad = F.pad(pad, (T_kv - pad.size(-1), 0), value=0.0)
             elif pad.size(-1) > T_kv:
                 pad = pad[..., -T_kv:]
-            pad_4d = pad.view(1, 1, 1, -1)
+            # (B, T) → (B, 1, 1, T)
+            pad_4d = pad.view(pad.size(0), 1, 1, -1)
             attn_mask = pad_4d if attn_mask is None else attn_mask + pad_4d
 
         explicit_causal = use_causal
@@ -259,6 +276,16 @@ class CausalSelfAttention(nn.Module):
                         is_causal=explicit_causal,
                     )
             except RuntimeError as exc:
+                # v0.4.2-fix34: OOM 不能回退到更耗显存的路径。
+                #
+                # `torch.cuda.OutOfMemoryError` 是 RuntimeError 子类。当 SDPA
+                # 因显存不足失败时，回退到 `_manual_attention`，那里
+                # `attn = (q @ k.T) * scale` 会物化 B×H×T×T（batch 32 / 32
+                # heads / 4096 → 17.2G 元素 × bf16 = 34 GiB），softmax 还用
+                # float32 —— **OOM 处理逻辑本身把 OOM 放大成硬崩溃**，
+                # 且报错信息误导排查方向。
+                if type(exc).__name__ == 'OutOfMemoryError' or 'out of memory' in str(exc).lower():
+                    raise
                 if is_packed:
                     raise RuntimeError(
                         'Packed SDPA failed; refusing the dense manual-attention '
@@ -543,11 +570,19 @@ class MusicTransformer(nn.Module):
         same_type = (
             query_st.unsqueeze(-1) == section_types.unsqueeze(1)
         ).to(dtype)
+        # v0.4.2-fix34: 显存优化 —— 先转 dtype 再做差，避免 int64 中间态。
+        #
+        # `measure_ids` 是 int64。直接相减会产生 int64 的 (B,T,T)，`.abs()`
+        # 再产生一份，两者同时存活：默认 B=32/T=4096 时是 4 GiB × 2 = 8 GiB，
+        # 仅这一行表达式就足以让 32GB 卡 OOM。
+        #
+        # 先 `.to(dtype)`（bf16）再做差，峰值降到 1 GiB（8 倍）。
         bar_dist = (
-            query_bar.unsqueeze(-1) - bar_positions.unsqueeze(1)
-        ).abs().to(dtype)
+            query_bar.to(dtype).unsqueeze(-1)
+            - bar_positions.to(dtype).unsqueeze(1)
+        ).abs_()
         boundary_mask = self._compute_boundary_mask_pairs(
-            query_sid, section_ids, query_bar, bar_positions)
+            query_sid, section_ids, query_bar, bar_positions, dtype)
 
         # clamp 标量偏置参数，防止训练过程中梯度爆炸
         _a = self.sec_bias_alpha.clamp(0.0, self.config.sec_bias_param_max)
@@ -597,20 +632,26 @@ class MusicTransformer(nn.Module):
             & voiced_query.unsqueeze(-1)
             & voiced_key.unsqueeze(1)
         )
-        same_measure = torch.ones(
-            B, q_len, T_full, dtype=torch.bool, device=voice_ids.device)
+        # v0.4.2-fix34: 不再先分配再覆盖。
+        #
+        # 原实现无条件 `torch.ones(B, q_len, T_full, bool)`（B=32/T=4096 时
+        # 约 0.5 GiB），紧接着在 `measure_ids is not None` 时整块覆盖 ——
+        # 纯浪费。measure_ids 为 None 时才需要全 True，用广播代替物化。
         if measure_ids is not None:
             same_measure = (
                 measure_ids[:, -q_len:].unsqueeze(-1)
                 == measure_ids.unsqueeze(1)
             )
+        else:
+            same_measure = None
         same_pos_cross_voice = (
             (query_positions.unsqueeze(-1) == position_ids.unsqueeze(1))
-            & same_measure
             & voiced_query.unsqueeze(-1)
             & voiced_key.unsqueeze(1)
             & (query_voices.unsqueeze(-1) != voice_ids.unsqueeze(1))
         )
+        if same_measure is not None:
+            same_pos_cross_voice = same_pos_cross_voice & same_measure
         same_voice_f = same_voice.to(torch.bfloat16)
         same_pos_f = same_pos_cross_voice.to(torch.bfloat16)
 
@@ -636,16 +677,23 @@ class MusicTransformer(nn.Module):
         key_section_ids: torch.Tensor,
         query_bar_positions: torch.Tensor,
         key_bar_positions: torch.Tensor,
+        dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         different_section = (
             query_section_ids.unsqueeze(-1)
             != key_section_ids.unsqueeze(1)
         )
+        # v0.4.2-fix34: 同样避免 float32 中间态。
+        #
+        # 原实现 `.float()` 产生 float32 (B,T,T) = 2 GiB，`.abs()` 再 2 GiB，
+        # 最后 `.float()` 返回值又 2 GiB —— 与 sec_bias 的 bar_dist 同时存活
+        # 时峰值约 5.5 GiB。改用就地方差 + 返回 bool（调用方自行转 dtype）。
+        _dt = dtype if dtype is not None else query_bar_positions.dtype
         bar_diff = (
-            query_bar_positions.float().unsqueeze(-1)
-            - key_bar_positions.float().unsqueeze(1)
-        ).abs()
-        return (different_section & (bar_diff <= 4.0)).float()
+            query_bar_positions.to(_dt).unsqueeze(-1)
+            - key_bar_positions.to(_dt).unsqueeze(1)
+        ).abs_()
+        return different_section & (bar_diff <= 4.0)
 
     # ── v0.3.2: VoiceFig / Cadence ID builders ──────────────
     # _build_voice_ids (dead copy) removed in v0.3.2 audit — live version below

@@ -1,5 +1,6 @@
 """Memory-efficient token sequence dataset。"""
 import json
+import logging
 import random
 from pathlib import Path
 from typing import Optional
@@ -7,6 +8,8 @@ from typing import Optional
 import torch
 from torch.utils.data import Dataset, DataLoader
 from .config import NO_SECTION_ID, NO_SECTION_TYPE_ID
+
+logger = logging.getLogger(__name__)
 
 # ── 声部计数：预计算 Position / Note_ON token ID 集合 ────────────
 _VOICE_POSITION_IDS: set[int] = set()
@@ -1105,7 +1108,9 @@ def collate_fn_packed(batch: list[dict], max_seq_len: int = 4096,
 
 
 def build_voice_position_ids(input_ids: torch.Tensor,
-                             tokenizer=None) -> tuple[torch.Tensor, torch.Tensor]:
+                             tokenizer=None,
+                             seq_ids: torch.Tensor | None = None
+                             ) -> tuple[torch.Tensor, torch.Tensor]:
     """CPU 侧向量化预计算 voice_ids / position_ids（v0.4.2-fix25）。
 
     ## 为什么需要它
@@ -1175,9 +1180,25 @@ def build_voice_position_ids(input_ids: torch.Tensor,
     hit_np = voice_hit.numpy()
     val_np = voice_val.numpy()
     rst_np = is_reset.numpy()
+    # v0.4.2-fix34: 按 seq_ids 边界重置，与 model._build_voice_ids 对齐。
+    #
+    # `collate_fn_packed` 把多条序列直接 torch.cat，**序列之间没有 BOS 分隔**，
+    # 所以 packed chunk 里前一条序列的 Voice/Position 状态会延续到下一条
+    # 开头。模型自建路径（model._build_voice_ids）**是**按 seq 边界重置的，
+    # 而训练时无条件传预计算版本 → 训练与推理的 voice/position bias 输入
+    # 不同。
+    seq_np = None
+    if seq_ids is not None:
+        seq_np = seq_ids.detach().cpu().numpy() if seq_ids.device.type != 'cpu' else seq_ids.numpy()
     for b in range(B):
         cur = 0
+        prev_seq = None
         for t in range(T):
+            if seq_np is not None:
+                sid = int(seq_np[b, t])
+                if prev_seq is not None and sid != prev_seq:
+                    cur = 0          # 跨序列边界 → 重置
+                prev_seq = sid
             if rst_np[b, t]:
                 cur = 0
             elif hit_np[b, t]:
@@ -1199,7 +1220,13 @@ def build_voice_position_ids(input_ids: torch.Tensor,
     ps_np = is_pos.numpy()
     for b in range(B):
         cur = 0
+        prev_seq = None
         for t in range(T):
+            if seq_np is not None:
+                sid = int(seq_np[b, t])
+                if prev_seq is not None and sid != prev_seq:
+                    cur = 0          # 跨序列边界 → 重置
+                prev_seq = sid
             if rst_np[b, t]:
                 cur = 0
             elif ps_np[b, t]:
@@ -1315,12 +1342,16 @@ def collate_fn(batch: list[dict]) -> dict:
     # 这里在 collate（CPU）阶段一次性算好，随 batch 送进模型，模型看到
     # 非 None 就跳过自建。已验证与模型自建结果逐位一致。
     try:
-        voice_ids, position_ids = build_voice_position_ids(input_ids)
+        # v0.4.2-fix34: 透传 seq_ids，让 packed 时按序列边界重置
+        voice_ids, position_ids = build_voice_position_ids(
+            input_ids, seq_ids=result.get('seq_ids'))
         result['voice_ids'] = voice_ids
         result['position_ids'] = position_ids
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         # 预计算失败不影响训练正确性 —— 模型会退回自建。
-        pass
+        # v0.4.2-fix34: 但不能静默 —— 失败后走 GPU Python 循环慢两个
+        # 数量级，用户只会看到吞吐下降而不知道原因。
+        logger.warning('voice/position 预计算失败，退回模型自建（会显著变慢）: %s', e)
 
     return result
 

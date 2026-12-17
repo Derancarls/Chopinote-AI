@@ -130,11 +130,14 @@ def test_extreme_jump_returns_real_ban(tk):
 #  P0-b: 约束必须真的接到 HardBans 上
 # ═══════════════════════════════════════════════════════════════════
 
-def test_apply_theory_bans_fills_hardbans_fields(tk):
-    """_apply_theory_bans 必须填满此前恒为空的 HardBans 字段。
+def test_apply_theory_bans_does_not_write_bans(tk):
+    """v0.4.2-fix33: 事后检测**不得**写 hard_bans。
 
-    这是 P0 的核心验收：修复前 parallel_fifths / voice_crossing /
-    extreme_leap 三个字段的填充点全为 0。
+    `constraints.py` 三个检查返回的 `banned_token_ids` 是本小节**已经采出**
+    的 token id。写进 hard_bans 会在下一小节被 merge_all() 施加 `-inf` ——
+    等于随机禁掉下一小节的某些音高，与平行五度/声部交叉毫无关系。
+
+    约束力改由 `_candidate_theory_bans` 在采样前提供。
     """
     pytest.importorskip('torch')
     from chopinote_abc.decision import BHardBans
@@ -142,30 +145,49 @@ def test_apply_theory_bans_fills_hardbans_fields(tk):
 
     prev = {0: 0, 3: -7}
 
-    hb_par = BHardBans()
-    _apply_theory_bans(hb_par, _bar(tk, [(0, 2), (3, -5)]), prev, tk)
-    assert hb_par.parallel_fifths, 'parallel_fifths 仍为空'
-    assert hb_par.has_bans()
-    assert len(hb_par.merge_all()) > 0
-
-    hb_cross = BHardBans()
-    _apply_theory_bans(hb_cross, _bar(tk, [(0, -20), (3, 10)]), prev, tk)
-    assert hb_cross.voice_crossing, 'voice_crossing 仍为空'
-
-    hb_jump = BHardBans()
-    _apply_theory_bans(hb_jump, _bar(tk, [(0, 30)]), {0: 0}, tk)
-    assert hb_jump.extreme_leap, 'extreme_leap 仍为空'
+    hb = BHardBans()
+    _apply_theory_bans(hb, _bar(tk, [(0, 2), (3, -5)]), prev, tk)
+    assert not hb.parallel_fifths, '事后检测不应写 parallel_fifths'
+    assert not hb.voice_crossing, '事后检测不应写 voice_crossing'
+    assert not hb.extreme_leap, '事后检测不应写 extreme_leap'
+    assert not hb.has_bans(), '事后检测不应产生任何禁令'
 
 
-def test_apply_theory_bans_quiet_on_legal_music(tk):
+def test_candidate_theory_bans_provide_enforcement(tk):
+    """约束力必须由候选级屏蔽提供（采样前）。"""
+    pytest.importorskip('torch')
+    from chopinote_abc.decision import BHardBans
+    from chopinote_model.generate import _candidate_theory_bans
+
+    # 上一小节 v0=C(0) / v3=G(-7) 构成纯五度；本小节 v3 级进到 -5
+    prev = {0: 0, 3: -7}
+    cur = {3: -5}
+
+    hb = BHardBans()
+    banned = _candidate_theory_bans(hb, 0, prev, cur, tk)
+
+    # v0.4.2-fix35: 返回集合，不写 hard_bans（共享 set 会跨声部 union）
+    assert banned, '应返回候选级禁令集合'
+    # v0 若也级进到 2（+2），与 -5 仍构成五度 → 平行五度，必须屏蔽
+    assert tk.encode_token('<Note_ON 2>') in banned, (
+        '级进平行五度未被候选级约束屏蔽')
+    # 保持音不算平行
+    assert tk.encode_token('<Note_ON 0>') not in banned
+    # 反向进行是 contrary motion，不算平行
+    assert tk.encode_token('<Note_ON -2>') not in banned
+    assert not hb.parallel_fifths, '不应写 hard_bans'
+
+
+def test_candidate_theory_bans_quiet_on_legal_music(tk):
     """合法的声部进行不应产生任何禁令（防误伤）。"""
     pytest.importorskip('torch')
     from chopinote_abc.decision import BHardBans
-    from chopinote_model.generate import _apply_theory_bans
+    from chopinote_model.generate import _candidate_theory_bans
 
     hb = BHardBans()
-    _apply_theory_bans(hb, _bar(tk, [(0, 4), (3, 0)]), {0: 0, 3: -7}, tk)
-    assert not hb.has_bans(), f'合法乐句被误判: {hb.merge_all()}'
+    # v3 保持不动 → 任何候选都不构成平行进行
+    banned = _candidate_theory_bans(hb, 0, {0: 0, 3: -7}, {3: -7}, tk)
+    assert not banned, f'合法乐句被误判: {banned}'
 
 
 def test_extract_voice_last_notes(tk):

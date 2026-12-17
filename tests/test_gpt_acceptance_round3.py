@@ -110,15 +110,19 @@ def test_candidate_bans_block_parallel_fifth():
     cur = {1: 14}            # 本小节 v1 上行五度（7→14）
 
     hb = BHardBans()
-    _candidate_theory_bans(hb, current_voice=0, prev_notes=prev,
-                           cur_bar_notes=cur, tokenizer=tk)
+    banned = _candidate_theory_bans(hb, current_voice=0, prev_notes=prev,
+                                    cur_bar_notes=cur, tokenizer=tk)
 
+    # v0.4.2-fix35: 返回集合，不写 hard_bans
+    assert banned, '应返回候选级禁令集合'
     # v0 同向上行五度（0→7）会构成平行五度 → 必须屏蔽
-    assert tk.encode_token('<Note_ON 7>') in hb.parallel_fifths
+    assert tk.encode_token('<Note_ON 7>') in banned
     # 保持音不算平行
-    assert tk.encode_token('<Note_ON 0>') not in hb.parallel_fifths
+    assert tk.encode_token('<Note_ON 0>') not in banned
     # 反向进行（下行五度 0→5）是 contrary motion，不算平行
-    assert tk.encode_token('<Note_ON 5>') not in hb.parallel_fifths
+    assert tk.encode_token('<Note_ON 5>') not in banned
+    # 不应写 hard_bans（共享 set 会跨声部 union 到 118/121）
+    assert not hb.parallel_fifths, '不应写 hard_bans'
 
 
 def test_candidate_bans_no_false_positive_when_other_voice_static():

@@ -89,9 +89,12 @@ def _init_lookups():
     # TimeSig: <TimeSig N/D> → 该拍号下的小节帧数。
     # 用于把「本小节时值是否溢出」判断做准：4/4 是 16、6/4 是 24、4/2 是 32。
     # 找不到拍号时退回 MAX_BAR_CAPACITY（不会低估任何拍号）。
+    #
+    # v0.4.2-fix34: 改为遍历 tokenizer 的 TIME_SIGNATURES（唯一事实源）。
+    # 原先手写 14 个字面量：漏了 5/8（词表里有），又含 12/16（词表里没有，
+    # 每次运行都刷 `未知 token "<TimeSig 12/16>" 被映射为 MASK` 警告）。
     _TIMESIG_VALUES = {}
-    for sig in ('4/4','3/4','2/4','6/8','9/8','12/8','5/4','6/4',
-                '4/2','3/8','7/8','3/2','2/2','12/16'):
+    for sig in getattr(t, 'TIME_SIGNATURES', ()):
         try:
             tid = t.encode_token(f'<TimeSig {sig}>')
             cap = t.bar_capacity(sig)
@@ -295,6 +298,20 @@ def compute_level(texture: int, structure: int, rhythm: int, instr: int) -> int:
 
 def process_file(fpath: str) -> dict:
     """处理单个 .tokens 文件: F1-F5 过滤 → 四指标分类 → Level 分级。"""
+
+    # v0.4.2-fix34: 必须显式初始化 `_bar_capacity_limit`。
+    #
+    # 修复前这里没有初始化，而函数体在遇到 <TimeSig> 时才给它赋值（且没有
+    # `global` 声明 → 是局部变量）。曲子没有显式拍号时（MusicXML 路径
+    # converter.py:272 只有 `if current_timesig is not None:` 才发射
+    # <TimeSig>），读它会 UnboundLocalError 崩溃。实测复现：
+    #   有 TimeSig: status=reject
+    #   无 TimeSig: UnboundLocalError: cannot access local variable
+    #               '_bar_capacity_limit'
+    #
+    # 不依赖模块级残留值：多进程 fork 后语义不清，且模块级那个兜底因为
+    # 同名局部变量永远读不到。
+    _bar_capacity_limit = MAX_BAR_CAPACITY
 
     # 加载 tokens
     try:

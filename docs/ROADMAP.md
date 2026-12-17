@@ -1477,6 +1477,196 @@ TonicField 窗口覆盖全曲，所以仍随曲长超线性增长，但常数显
 修复：两处改为方法内部显式创建 tokenizer；补 3 个 `_Fake` 类缺失的方法。
 新增 2 条回归测试（AST 禁止运行时 `self.tokenizer`；裸对象上也能工作）。
 
+### v0.4.2-fix35 — gen-audit 补充审查：2 个 P0 + 6 个 P1（已实施）
+
+第五个子代理（推理/生成链路）的报告。**8 条全部成立**，其中 2 条是
+「测试全绿但生成会错」。
+
+#### P0-1 段切换的结构状态被 `enable_c_feedback` 门控
+
+```
+section_idx += 1                              ← 门控外
+if ... and gen_params.enable_c_feedback:
+    _apply_section_c_feedback(...)
+    current_section = a1.sections[...]        ← 门控内
+    bar_in_section = 0
+    section_token_buffer = []
+```
+
+关掉 C 反馈做消融时：`section_idx` 已指向下一段而 `current_section` 仍是
+上一段 → `bar_in_section` 持续累加越过 `current_section.bars` →
+`in_cadence` 恒真（整段被当终止区，温度永久被压）、`apply_zone_temperature`
+用错段、`section_token_buffer` 永不重置（a3 段快照混段）。
+
+修复：结构状态移出 C 反馈门控（它们不属于 C 反馈）。
+
+#### P0-2 采样前无 all-(-inf) 守卫
+
+状态白名单 + `hard_bans.merge_all()` + `voice_full` + `c_octave` + `leap` +
+`crossing` + 候选级平行，**七路掩码叠加**后没有任何「至少留一个合法 token」
+的兜底。`top_k` 也救不回来（全 -inf 时 `vals[:, -1:]` 本身是 -inf）。
+softmax 出 NaN → `multinomial` 抛 RuntimeError，整曲崩溃。
+
+修复：加守卫回退到状态白名单 + NaN 概率保险。
+（守卫里**不能**重新调 `_flush_pending()` —— 那一刻 `uncached_tokens`
+已被消费空，会抛 RuntimeError。）
+
+#### P1-1 变拍号时 `<Bar>`/`<Tonic>` 的 BeatField 不一致
+
+一次性版用 `_sig_of_bar[b]`（本小节**最终**拍号 = 未来信息），增量版在
+`<Bar>` 时用当前 `_cur_sig`（上一小节拍号）。实测 6/8→4/2 时一次性给
+`[1.0,0,...]`，增量给均匀先验。
+
+修复：按 token 记录当时的拍帧数（因果）。随机变拍号 40 条全部一致。
+
+#### P1-2 连续 `<Note_ON>` 让两实现完全分叉
+
+生成侧 `_content_ids_for_state('note_pending')` **允许在 `<Note_ON>` 之后再
+采一个 `<Note_ON>`**，生成流必然出现。一次性版 `pending` 被后一个覆盖
+（前一个彻底丢失），增量版两个都进 notes → 实测 4/10 个 token 不一致。
+
+修复：统一为增量口径（每个 Note_ON 立即按 1 帧登记，Duration 更新最后
+一个）。修复后 0/10。
+
+#### P1-3 推理侧段落起点漏加 `seed_bar_count`
+
+`a1.sections` 描述生成区，从 0 累加得到相对 bar 号；但传给 SSF 的 tokens
+是**含 seed 的完整前缀**，而 `sec_starts` 在 SSF 实现里是绝对 bar 号。
+实测：绝对 `[3,5]` → TonicField 0.615；相对 `[0,2]` → 0.541。
+训练侧 `dataset.py` 算的是绝对 bar 号 → 训练/推理口径不一致。
+
+#### P1-5 `parallel_fifths` 跨声部 union —— 与已修的 leap 同型
+
+实测 4 声部 × 16 position 单小节：union **中位数 69/121，p90 109/121，
+18% 的 trial > 100**。修复：改为返回集合，由调用方施加到当前步 logits
+（与 leap / crossing 一致）。
+
+#### P1-4 `bar_cum_dur` 训练/推理口径不一致
+
+推理侧 `max(cum, pos) + dur`，训练侧 `_build_dur_sat_ids` 纯累加。
+稀疏织体里 `<Position>` 跳进大于已消耗时值时，推理侧算出的 `remaining`
+更小 → 时长约束偏紧。统一为训练侧口径。
+
+#### P1-6 retry 复用被污染的 `gen_params`
+
+`_stage3_generate_once` 会原地修改 `gen_params`（`apply_adjustments` /
+`apply_c_feedback_to_bans`）。retry 时 `a3/a2/phrase_state` 都重建了，唯独
+gen_params 复用同一对象 → 重试的 temperature/complexity 是上一轮漂移后的
+值，且 clamp 会让多次 retry 单调收敛到边界。
+
+修复：保存初始快照，retry 前还原。
+
+#### 验证
+
+`tests/test_audit_fixes_round4.py` 增至 22 项（新增 8 项覆盖本轮）。
+
+**529 passed / 45 skipped / 0 failed**。
+
+### v0.4.2-fix34 — 子代理深度审查：5 个并行视角（已实施）
+
+派 5 个子代理并行审查（训练链路 / 推理生成 / 数据管线 / ABC 引擎 / 测试
+有效性），逐条实跑核实。**测试全绿但生产代码是坏的** 是这一轮的主旋律。
+
+#### P0-1 推理侧 SSF 恒为均匀分布 —— 36 维条件通道在推理期完全失效
+
+`_build_inference_conditioning`（模块级函数）引用了 `all_tokens`，那是
+`_stage3_generate_once` 的局部变量 → NameError 被 `except Exception` 吞掉
+→ 走到均匀分布兜底。实测：**216 次 conditioning 调用，SSF 100% 是 36 维
+1/12**。而 `use_ssf` / `ssf_dim=36` 是默认配置。
+
+模型训练时看到真实因果三粒度 SSF，生成时看到常数均匀向量 —— 这个 bug
+是我 fix23 引入的，测试没抓到是因为 `test_inference_and_training_ssf_agree`
+**自己用 `compute_ssf_causal` 手工模拟"推理侧"**，从未调用
+`_build_inference_conditioning`（全仓库 grep = 0 命中）。
+
+修复：`all_tokens` → `tokens`（6 处）。修复后与训练侧逐位一致（偏差 7e-9）。
+
+#### P0-2 跳进禁令跨声部污染 —— 把采样分布推成退化状态
+
+`hard_bans.extreme_leap` 是所有声部共用的 set，每个声部每个 slot 按**自己**
+的上一音塞 ~82 个 token，且只在 bar 边界清空 → 四个声部 union 后
+**118/121**。实测 A/B：
+
+| use_theory_bans | 音符数 |
+|---|---|
+| False | 61 |
+| True | 37（腰斩）|
+
+修复：改为直接改当前步 logits（`_apply_leap_bans`），不留跨声部状态。
+
+#### P0-3 `classify_complexity` 无 `<TimeSig>` 时崩溃
+
+`_bar_capacity_limit` 在函数内赋值但无 `global` 声明 → 是局部变量，
+读它会 UnboundLocalError。MusicXML 路径 `converter.py:272` 只有
+`if current_timesig is not None:` 才发射 `<TimeSig>`。
+
+#### P0-4 `compute_ssf_from_tokens` 转调未归一化 —— 污染三条链路
+
+`compute_tonic_field` 的换算 `(tonic_pc + iv) % 12 - tonic_pc ≡ iv % 12`，
+`tonic_name` 是死参数；`compute_ssf_from_tokens` 把全曲**最后一个**主音
+传给所有段落。这正是 fix21 在 `compute_ssf_causal` 里修掉的问题，但
+LMDB `ssf` 键的这条路径漏了，污染 `annotate_function` →
+`func_*_ids`、`annotate_sections_v2` 的 Tier-3 调性变化检测。
+
+修复：记录每个音产生时的主音，按各自主音归一化。修复后 C 大调段与
+G 大调段的场正确区分。
+
+#### P0-5 Viterbi 的 MIN_SECTION_BARS 约束完全失效
+
+回溯时 `boundaries[j] = 1` 标记的是 `back[i]`（上一状态）而非真正分段点，
+默认"不切分"分支导致每步都标记。实测：两个强信号相隔 1/2/3/5 小节都能
+产出边界（MIN=6）。这会让 `section_ids` 超过 `max_sections=64` →
+**训练时 AssertionError 崩溃**。
+
+修复：重写 DP，`dp[i]` 明确为「i 处是边界」的最优值，阈值移入 DP 内部。
+修复后间距 <6 时只保留一个边界。
+
+#### P0-6 默认配置显存必然爆炸（3 处 B×T×T 展开）
+
+| 位置 | 问题 | 峰值 |
+|---|---|---|
+| `_compute_sec_bias` | int64 减法 + `.abs()` 两份同时存活 | **8 GiB** |
+| `_compute_boundary_mask_pairs` | float32 三份 | **6 GiB** |
+| `_compute_voice_bias` | 先分配再覆盖的 `torch.ones` | 0.5 GiB 浪费 |
+
+默认 `batch_size=32, max_seq_len=4096` → 单行表达式 8 GiB，32GB 卡必然 OOM。
+修复：先 `.to(dtype)` 再做差、`.abs_()` 就地、返回 bool。
+
+#### P1 修复（12 项）
+
+| 问题 | 修复 |
+|---|---|
+| EMA 在 bf16 下完全失效（更新量 < ulp，永久停在初始权重） | 副本存 fp32 |
+| 空 DataLoader 无限空转（drop_last 丢弃全部，无日志无报错） | local_step==0 时报错 |
+| padding mask 只取第 0 行广播 → 静默上下文丢失 | 按行展开 `(B,1,1,T)` |
+| packed 时 voice/position 不按 seq 边界重置 → 训练/推理不一致 | 加 seq_ids 参数 |
+| OOM 被捕获后回退到更耗显存的 `_manual_attention`（34 GiB） | OOM 直接 raise |
+| packed bool mask → float32 → bf16 双重放大 | `zeros + masked_fill_` |
+| `_compute_weighted_loss` 逐元素 `.item()`（26 万次同步） | 一次性 `.cpu().tolist()` |
+| 硬编码 Note_ON 区间 197..317（`<Voice>` 被误当音符） | 动态解析 213..333 |
+| 拍号表漏 5/8、7/8 | 遍历 `TIME_SIGNATURES` |
+| `b1_score < 0.35` 不可达（实际只有 {0.1, 0.75}） | 阈值对齐分布 |
+| 训练入口不传 `use_lmdb` → fig/cadence 通道恒为 0 | 加配置字段 + CLI 参数 |
+| 候选级声部交叉约束缺失 | 新增 `_apply_crossing_bans` |
+
+#### 测试有效性问题（4 个 P0）
+
+| 问题 | 掩盖了什么 |
+|---|---|
+| `test_with_section_data` 断言 `or True` + 路径名不匹配 loader | 段落侧信道零有效覆盖 |
+| 顺序测试用子串匹配，第一条命中**注释行** | 断言结构上不可能失败 |
+| `_Fake` 类带真实类不存在的 `tokenizer` 属性 | "测试和实现犯同一个错误"的温床 |
+| `test_complexity_is_not_quadratic` 依赖墙钟计时 | 共享机器上抖动（单独跑通过、全量跑失败）|
+
+最后一个我改为**确定性操作计数**（统计 token×音符数），不再受机器负载影响。
+
+#### 验证
+
+新增 `tests/test_audit_fixes_round4.py` 14 项（端到端 SSF parity、
+跨声部污染、AST 级顺序断言、显存中间态、EMA、空 DataLoader 等）。
+
+**521 passed / 45 skipped / 0 failed**。
+
 ### v0.4.2-fix31/32 — GPT 第三轮验收：5 项（已实施）
 
 GPT 第三轮给的是**验收标准**，比我上一轮的做法严格。逐条核查后确认：

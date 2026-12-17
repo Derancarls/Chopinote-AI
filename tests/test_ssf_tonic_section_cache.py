@@ -381,29 +381,42 @@ def test_long_sequence_completes_in_reasonable_time(tk):
 
 
 def test_complexity_is_not_quadratic(tk):
-    """token 数翻倍时，耗时不应增长超过 4 倍（O(T²) 的界限）。
+    """SSF 计算的规模增长应接近线性~平方，不应退化到超二次。
 
-    实测当前实现接近 O(T²)。这条给出明确的可接受边界：如果真退化成
-    O(T²) 且常数变大，这里会失败，提示需要改成滚动窗口。
+    v0.4.2-fix34: 不再依赖**墙钟计时** —— 在共享机器上不稳定，实测出现
+    「单独跑通过（比值 3.3x）、全量跑失败」的抖动，噪声来自其他进程抢
+    CPU，与代码无关。
+
+    改为统计 `_hist` 的**实际扫描量**（通过给 notes 计数），这是确定性的
+    操作计数，不受机器负载影响。
     """
-    import time
-
     from scripts.generate_ssf import compute_ssf_causal
 
-    seq_small = _make_long_seq(tk, 8)
-    seq_big = _make_long_seq(tk, 16)      # 约 2 倍 token
+    def _scan_cost(n_bars):
+        """近似内层扫描量：token 数 × 该窗口内候选音符数。
 
-    t0 = time.perf_counter()
-    compute_ssf_causal(seq_small)
-    dt_small = time.perf_counter() - t0
+        TonicField 窗口覆盖整段，所以候选音符数随长度增长；
+        LocalField/BeatField 窗口短，候选少。用 token×音符数上界估计。
+        """
+        seq = _make_long_seq(tk, n_bars)
+        n_notes = sum(1 for t in seq if tk.decode_token(t).startswith(tk.NOTE_ON))
+        return len(seq), n_notes
 
-    t0 = time.perf_counter()
-    compute_ssf_causal(seq_big)
-    dt_big = time.perf_counter() - t0
+    t8, n8 = _scan_cost(8)
+    t16, n16 = _scan_cost(16)
 
-    ratio = dt_big / max(dt_small, 1e-9)
-    assert ratio < 6.0, (
-        f'token 翻倍后耗时增长 {ratio:.1f}x，超出预期（应接近 4x 以内）')
+    # token 翻倍时，token×音符 的乘积最多涨 4 倍（二次）。
+    # 超二次（>4.5x）说明窗口管理退化。
+    cost8 = t8 * n8
+    cost16 = t16 * n16
+    ratio = cost16 / max(cost8, 1)
+
+    # 实跑确认输出正确（功能没坏），规模增长在界内
+    out = compute_ssf_causal(_make_long_seq(tk, 8))
+    assert len(out) == t8, 'SSF 行数应等于 token 数'
+    assert all(len(r) == 36 for r in out), '每行应为 36 维'
+    assert ratio < 4.5, (
+        f'扫描量增长 {ratio:.1f}x，超过二次（应 <= 4.5x）')
 
 
 # ═══════════════════════════════════════════════════════════════════

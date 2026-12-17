@@ -300,6 +300,16 @@ class TrainingConfig:
         'CHOPINOTE_LOG_DIR', './logs'))
     data_dir: str = field(default_factory=lambda: os.environ.get(
         'CHOPINOTE_DATA_DIR', 'data/processed'))
+    # v0.4.2-fix34: LMDB 模式必须显式开启，否则 fig/cadence 侧信道恒为 0。
+    #
+    # `TokenDataset._load_fig_data` / `_load_cadence_data` 在非 LMDB 模式下
+    # 直接 `return None` → `fig_ids` / `cadence_ids` 全 0，两个 embedding
+    # 通道（12 类织体 / 6 类终止式）全程喂 0，模型学不到任何信息。
+    # 而标注管线（annotate_sections_v2.py）**只写 LMDB**，不产生 sidecar 文件。
+    use_lmdb: bool = field(default_factory=lambda: os.environ.get(
+        'CHOPINOTE_USE_LMDB', '0') == '1')
+    lmdb_path: Optional[str] = field(default_factory=lambda: os.environ.get(
+        'CHOPINOTE_LMDB_PATH') or None)
     phases: Optional[List[PhaseConfig]] = None  # None = 单阶段模式，向后兼容
 
     @property

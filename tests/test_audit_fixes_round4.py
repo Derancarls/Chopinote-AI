@@ -1,0 +1,505 @@
+"""v0.4.2-fix34 — 子代理审查发现的 P0 回归测试。
+
+这一轮的 bug 全都是「测试全绿但生产代码是坏的」：
+  P0-1 推理侧 SSF 恒为均匀分布（引用未定义变量，异常被吞）
+  P0-2 跳进禁令跨声部污染（共享 set 被 union 到 118/121）
+  P0-3 段落侧信道测试是恒真断言（`or True` + 路径名不匹配）
+  P0-4 顺序测试匹配到注释行，结构上不可能失败
+"""
+
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _src(rel: str) -> str:
+    return (ROOT / rel).read_text(encoding='utf-8')
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  P0-1：推理侧 SSF 必须与训练侧一致（不能落到均匀兜底）
+# ═══════════════════════════════════════════════════════════════════
+
+@pytest.fixture(scope="module")
+def tk():
+    from chopinote_dataset.tokenizer import REMITokenizer
+    return REMITokenizer()
+
+
+def _make_seq(tk):
+    toks = [tk.bos_token_id]
+    for _ in range(2):
+        toks += [tk.bar_token_id, tk.encode_token('<Tonic C>'),
+                 tk.encode_token('<TimeSig 4/4>')]
+        for pos, iv in ((0, 0), (4, 4), (8, 7)):
+            toks += [tk.encode_token(f'<Position {pos}>'),
+                     tk.encode_token('<Voice 0>'),
+                     tk.encode_token(f'<Note_ON {iv}>'),
+                     tk.encode_token('<Velocity 4>'),
+                     tk.encode_token('<Duration 4>')]
+    return toks
+
+
+def test_inference_conditioning_uses_real_ssf(tk):
+    """推理侧 SSF 不得落到均匀兜底。
+
+    修复前 `_build_inference_conditioning` 引用了未定义的 `all_tokens`
+    （那是 `_stage3_generate_once` 的局部变量），NameError 被
+    `except Exception` 吞掉 → 走到均匀分布兜底。实测 216 次 conditioning
+    调用，SSF 100% 是 36 维 1/12。
+
+    **36 维 SSF 条件通道在推理期完全失效**，而 `use_ssf` 是默认配置。
+    """
+    pytest.importorskip('torch')
+    import torch
+
+    from chopinote_model.config import ModelConfig
+    from chopinote_model.generate import GenerationParams, _build_inference_conditioning
+    from chopinote_model.model import MusicTransformer
+
+    cfg = ModelConfig(vocab_size=tk.vocab_size, d_model=64, n_layers=2,
+                      n_heads=4, d_ff=128, max_seq_len=256, dropout=0.0)
+    m = MusicTransformer(cfg)
+    toks = _make_seq(tk)
+
+    cond = _build_inference_conditioning(toks, tk, m, None, 2, [0],
+                                         GenerationParams())
+    sf = cond.get('ssf_fields')
+    assert sf is not None, '未产出 ssf_fields'
+
+    last = sf[-1]
+    uniform = all(abs(v - 1 / 12) < 1e-6 for v in last.tolist())
+    assert not uniform, (
+        f'推理侧 SSF 是均匀分布（1/12）—— 落到了兜底分支。'
+        f'末行={[round(v, 4) for v in last[:6].tolist()]}')
+
+
+def test_inference_ssf_matches_training(tk):
+    """推理侧 SSF 必须与训练侧 compute_ssf_causal 逐位一致。"""
+    pytest.importorskip('torch')
+
+    from chopinote_model.config import ModelConfig
+    from chopinote_model.generate import GenerationParams, _build_inference_conditioning
+    from chopinote_model.model import MusicTransformer
+    from scripts.generate_ssf import compute_ssf_causal
+
+    cfg = ModelConfig(vocab_size=tk.vocab_size, d_model=64, n_layers=2,
+                      n_heads=4, d_ff=128, max_seq_len=256, dropout=0.0)
+    m = MusicTransformer(cfg)
+    toks = _make_seq(tk)
+
+    cond = _build_inference_conditioning(toks, tk, m, None, 2, [0],
+                                         GenerationParams())
+    ref = compute_ssf_causal(toks)
+    diff = max(abs(a - b) for a, b in zip(cond['ssf_fields'][-1].tolist(),
+                                          ref[-1]))
+    assert diff < 1e-5, f'训练/推理 SSF 不一致，最大偏差 {diff}'
+
+
+def test_no_undefined_all_tokens_in_conditioning():
+    """`_build_inference_conditioning` 内不得引用未定义的 all_tokens。"""
+    import ast
+
+    src = _src('chopinote_model/generate.py')
+    tree = ast.parse(src)
+    fn = next(n for n in tree.body
+              if isinstance(n, ast.FunctionDef)
+              and n.name == '_build_inference_conditioning')
+    names = {a.arg for a in fn.args.args}
+    # 模块级与函数参数里都没有 all_tokens
+    used = {n.id for n in ast.walk(fn)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    assert 'all_tokens' not in used or 'all_tokens' in names, (
+        '_build_inference_conditioning 引用了未定义的 all_tokens')
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  P0-2：跳进禁令不得跨声部累积
+# ═══════════════════════════════════════════════════════════════════
+
+def test_leap_bans_do_not_accumulate_across_voices(tk):
+    """同一 bar 内多声部顺序调用，不得把 Note_ON 屏蔽到接近全覆盖。
+
+    修复前 leap 禁令写进 `hard_bans.extreme_leap`（所有声部共用），
+    每个声部塞 ~82 个 token，四个声部 union 后 118/121 —— 采样分布退化。
+    实测 A/B：use_theory_bans=False → 61 音符；True → 37 音符（腰斩）。
+    """
+    pytest.importorskip('torch')
+    from chopinote_abc.decision import BHardBans
+    from chopinote_model.generate import _candidate_theory_bans
+
+    all_note_on = {tk.encode_token(f'<Note_ON {i}>') for i in range(-60, 61)}
+
+    hb = BHardBans()
+    prev = {0: 0, 1: -12, 2: -24, 3: -36}
+    cur = {}
+    for v in (0, 1, 2, 3):
+        cur[v] = prev[v]
+        _candidate_theory_bans(hb, v, prev, cur, tk)
+
+    masked = len(hb.merge_all() & all_note_on)
+    assert masked < 60, (
+        f'四个声部后屏蔽了 {masked}/121 个 Note_ON —— 跨声部污染未修复')
+
+
+def test_leap_bans_only_affect_current_step(tk):
+    """leap 禁令只影响当前声部的 logits，不留跨声部状态。"""
+    pytest.importorskip('torch')
+    import torch
+
+    from chopinote_model.generate import _apply_leap_bans
+
+    logits = torch.zeros(1, tk.vocab_size)
+    _apply_leap_bans(logits, 0, tk)
+    masked = (logits[0] == float('-inf')).sum().item()
+
+    assert masked > 0, '应屏蔽超过阈值的音程'
+    assert masked < 121, f'屏蔽了 {masked}/121 —— 覆盖过广'
+    # 阈值边界
+    logits2 = torch.zeros(1, tk.vocab_size)
+    _apply_leap_bans(logits2, 0, tk, max_leap=1000)
+    assert (logits2[0] == float('-inf')).sum().item() == 0, (
+        '阈值极大时不应屏蔽任何音程')
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  P0-4：顺序断言不得匹配注释行
+# ═══════════════════════════════════════════════════════════════════
+
+def test_order_assertions_use_ast_not_substring():
+    """顺序类断言必须用 AST 找真实 Call，不能用子串匹配。
+
+    修复前 `test_theory_bans_filled_after_clear_in_generate` 用
+    `'hard_bans.clear()' in l` 匹配，第一条命中的是**注释行**
+    （`# 末尾的 hard_bans.clear() 会立刻把它清空`），断言
+    `any(c > clear_lines[0])` 实际只验证「调用行号 > 注释行号」。
+    把调用挪回真实 clear() 之前，测试照样通过。
+    """
+    import ast
+
+    src = _src('chopinote_model/generate.py')
+    tree = ast.parse(src)
+
+    # 只统计真实的 Call 节点
+    clear_lines = []
+    cand_lines = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            f = node.func
+            if (isinstance(f, ast.Attribute) and f.attr == 'clear'
+                    and isinstance(f.value, ast.Name)
+                    and f.value.id == 'hard_bans'):
+                clear_lines.append(node.lineno)
+            if (isinstance(f, ast.Name)
+                    and f.id in ('_apply_theory_bans', '_candidate_theory_bans')):
+                cand_lines.append(node.lineno)
+
+    assert clear_lines, '未找到真实的 hard_bans.clear() 调用'
+    assert cand_lines, '未找到乐理约束调用'
+
+    # 采样循环里的消费点（merge_all）之前必须有填充
+    merge_lines = [n.lineno for n in ast.walk(tree)
+                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                   and n.func.attr == 'merge_all']
+    assert merge_lines, '未找到 merge_all'
+    assert any(c < merge_lines[0] for c in cand_lines), (
+        f'乐理约束调用 {cand_lines} 全在 merge_all {merge_lines[0]} 之后')
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  train-audit 报告的显存/正确性修复
+# ═══════════════════════════════════════════════════════════════════
+
+def test_sec_bias_avoids_int64_intermediate():
+    """`_compute_sec_bias` 不得产生 int64 的 B×T×T 中间态。
+
+    原实现对 int64 的 measure_ids 直接相减再 .abs()，两份 int64 (B,T,T)
+    同时存活：默认 B=32/T=4096 时是 4 GiB × 2 = 8 GiB，单行表达式即可
+    让 32GB 卡 OOM。现在先 .to(dtype) 再做差。
+    """
+    src = _src('chopinote_model/model.py')
+    assert 'query_bar.to(dtype).unsqueeze(-1)' in src, (
+        'bar_dist 未先转 dtype，仍会产生 int64 中间态')
+    assert '.abs_()' in src, '未用就地 abs'
+
+
+def test_boundary_mask_returns_bool():
+    """`_compute_boundary_mask_pairs` 应返回 bool，不物化 float32。"""
+    pytest.importorskip('torch')
+    import torch
+
+    from chopinote_model.config import ModelConfig
+    from chopinote_model.model import MusicTransformer
+
+    cfg = ModelConfig(vocab_size=64, d_model=32, n_layers=1, n_heads=4,
+                      d_ff=64, max_seq_len=32, dropout=0.0)
+    m = MusicTransformer(cfg)
+    sec = torch.tensor([[1, 2]], dtype=torch.long)
+    bar = torch.tensor([[0, 0]], dtype=torch.long)
+    mask = m._compute_boundary_mask(sec, bar)
+    assert mask.dtype == torch.bool, f'应返回 bool，实际 {mask.dtype}'
+
+
+def test_padding_mask_not_broadcast_from_row0():
+    """padding mask 必须按行独立，不能取第 0 行广播给所有样本。
+
+    原实现 `m = mask[0]` 后 `view(1,1,1,-1)` —— 样本 0 的 padding 位置
+    对**所有**样本都被屏蔽。若样本 0 最短，其他更长样本尾部的 key 全部
+    不可见（label 仍在算 loss，但模型看不到上下文）→ 静默的上下文丢失。
+    """
+    import ast
+
+    src = _src('chopinote_model/model.py')
+    tree = ast.parse(src)
+    # 只看真实代码（注释不算）：找 mask[0] 的 Subscript
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Subscript)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == 'mask'):
+            sl = node.slice
+            if isinstance(sl, ast.Constant) and sl.value == 0:
+                raise AssertionError(
+                    f'第 {node.lineno} 行仍在取 mask[0] 广播')
+    assert 'pad.view(pad.size(0), 1, 1, -1)' in src, (
+        'padding mask 未按行展开')
+
+
+def test_ema_stores_fp32():
+    """EMA 副本必须存 fp32。
+
+    模型是 bf16 → EMA 副本也是 bf16。默认 ema_beta=0.999 → 每次更新量
+    0.001×(p−e)，而 bf16 在 |w|≈0.02 附近 ulp≈6.1e-5，要产生 1-ulp 变化
+    需要 |p−e| > 0.03（相差超过自身幅度 150%）—— 训练中不会发生。
+    **EMA 永久停在初始随机权重**，写进 checkpoint 的是垃圾。
+    """
+    src = _src('chopinote_model/train.py')
+    assert 'v.detach().cpu().float().clone()' in src, (
+        'EMA 未存 fp32')
+
+
+def test_empty_dataloader_raises_not_spin():
+    """空 DataLoader 必须报错，不能无限空转。
+
+    `_train_multiphase` 用 drop_last=True，若 len(dataset) < batch_size
+    则产出 0 个 batch → for 立即结束 → else 只加 epoch → local_step 永远
+    为 0 → **死循环，无日志、无 checkpoint、无报错**。
+    """
+    src = _src('chopinote_model/train.py')
+    assert 'DataLoader 在一个 epoch 内没有产出任何 batch' in src, (
+        '缺少空 DataLoader 的保护')
+
+
+def test_weighted_loss_no_per_element_item():
+    """`_compute_weighted_loss` 不得在 GPU 张量上逐元素 .item()。
+
+    原实现每个 (b,t) 都调 input_ids[b,t].item() 与 type_seq[b,t].item()
+    —— batch 32 × 4096 = 262,144 次 device→host 同步，每 micro-batch
+    数秒纯 Python 开销，比模型本身慢一个数量级。
+    """
+    src = _src('chopinote_model/train.py')
+    assert 'input_ids[b, t].item()' not in src, (
+        '仍在逐元素 .item()')
+    assert '_ids_cpu = input_ids.detach().cpu().tolist()' in src, (
+        '未改为一次性搬运')
+
+
+def test_packed_voice_position_resets_at_seq_boundary():
+    """packed 时 voice/position 必须按 seq_ids 边界重置（训练/推理一致）。"""
+    pytest.importorskip('torch')
+    import torch
+
+    from chopinote_dataset.tokenizer import REMITokenizer
+    from chopinote_model.dataset import build_voice_position_ids
+
+    tk = REMITokenizer()
+    ids = torch.tensor([[
+        tk.encode_token('<Voice 1>'), tk.encode_token('<Note_ON 0>'),
+        tk.encode_token('<Note_ON 4>'), tk.encode_token('<Note_ON 7>'),
+    ]])
+    seq = torch.tensor([[0, 0, 1, 1]])
+
+    v_no, _ = build_voice_position_ids(ids, tk)
+    v_sq, _ = build_voice_position_ids(ids, tk, seq_ids=seq)
+
+    assert v_no[0].tolist() == [2, 2, 2, 2], '不带 seq_ids 时 seq1 继承 Voice 1'
+    assert v_sq[0].tolist() == [2, 2, 0, 0], (
+        f'跨序列边界未重置：{v_sq[0].tolist()}')
+
+
+def test_oom_not_swallowed_into_manual_attention():
+    """OOM 不得回退到更耗显存的 _manual_attention。
+
+    torch.cuda.OutOfMemoryError 是 RuntimeError 子类。SDPA 因显存不足失败
+    时回退到 _manual_attention，那里物化 B×H×T×T（batch 32/32 heads/4096
+    → 34 GiB）—— OOM 处理逻辑本身把 OOM 放大成硬崩溃。
+    """
+    src = _src('chopinote_model/model.py')
+    assert 'OutOfMemoryError' in src, '未单独处理 OOM'
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  gen-audit 报告的 P0/P1（v0.4.2-fix35）
+# ═══════════════════════════════════════════════════════════════════
+
+def test_section_state_updates_outside_c_feedback_gate():
+    """段切换的结构状态更新不得被 enable_c_feedback 门控。
+
+    原实现 `section_idx += 1` 在门控外，而 current_section /
+    bar_in_section / section_token_buffer / 八度禁令复位全在门控内。
+    关掉 C 反馈做消融时：
+      - bar_in_section 持续累加越过 current_section.bars
+      - in_cadence 恒真 → 整段被当终止区，温度永久被压
+      - section_token_buffer 永不重置 → a3 段快照混段
+    """
+    import ast
+
+    src = _src('chopinote_model/generate.py')
+    tree = ast.parse(src)
+
+    # 找 `if ... gen_params.enable_c_feedback` 的 If 节点，确认结构状态赋值不在其 body
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.If):
+            continue
+        test_src = ast.unparse(node.test)
+        if 'enable_c_feedback' not in test_src:
+            continue
+        body_src = ast.unparse(node)
+        for name in ('current_section = a1.sections',
+                     'bar_in_section = 0',
+                     'section_token_buffer = []'):
+            assert name not in body_src, (
+                f'结构状态 `{name}` 被 enable_c_feedback 门控 —— '
+                f'第 {node.lineno} 行')
+
+
+def test_inference_section_starts_use_absolute_bars():
+    """推理侧段落起点必须加 seed_bar_count 换成绝对 bar 号。
+
+    `a1.sections` 描述生成区，从 0 累加得到相对 bar 号；但传给 SSF 的
+    tokens 是含 seed 的完整前缀，sec_starts 在 SSF 实现里是绝对 bar 号。
+    实测：绝对 [3,5] → TonicField 0.615；相对 [0,2] → 0.541。
+    """
+    src = _src('chopinote_model/generate.py')
+    assert '_acc = int(seed_bar_count)' in src, (
+        '段落起点未加 seed_bar_count')
+
+
+def test_parallel_bans_do_not_accumulate():
+    """候选级平行禁令不得写入跨声部共享的 hard_bans。
+
+    实测 4 声部 × 16 position 单小节：union 中位数 69/121，p90 109/121，
+    18% 的 trial > 100 —— 与已修的 extreme_leap（118/121）同型。
+    """
+    pytest.importorskip('torch')
+    import random
+
+    from chopinote_abc.decision import BHardBans
+    from chopinote_dataset.tokenizer import REMITokenizer
+    from chopinote_model.generate import _candidate_theory_bans
+
+    tk = REMITokenizer()
+    all_note_on = {tk.encode_token(f'<Note_ON {i}>') for i in range(-60, 61)}
+
+    hb = BHardBans()
+    random.seed(0)
+    prev = {v: random.randint(-20, 20) for v in range(4)}
+    cur = {}
+    for _ in range(16):
+        for v in range(4):
+            cur[v] = prev[v] + random.randint(-7, 7)
+            _candidate_theory_bans(hb, v, prev, cur, tk)
+
+    assert len(hb.merge_all() & all_note_on) == 0, (
+        '候选级平行禁令写进了 hard_bans（会跨声部 union）')
+
+
+def test_all_neg_inf_guard_exists():
+    """采样前必须有 all-(-inf) 守卫。
+
+    多路掩码叠加后可能把合法集合全部禁掉 → softmax 出 NaN →
+    multinomial 抛 RuntimeError，整曲崩溃。top_k 救不回来（全 -inf 时
+    vals[:, -1:] 本身是 -inf）。
+    """
+    src = _src('chopinote_model/generate.py')
+    assert 'all-(-inf) 检测到' in src, '缺少 all-(-inf) 守卫'
+    assert 'torch.isfinite(probs).all()' in src, '缺少 NaN 概率保险'
+
+
+def test_consecutive_note_on_consistent():
+    """连续 <Note_ON> 时，一次性与增量实现必须一致。
+
+    生成侧 `_content_ids_for_state('note_pending')` 允许在 <Note_ON>
+    之后再采一个 <Note_ON>，生成流必然出现这种序列。原实现一次性版
+    `pending` 被后一个覆盖（前一个彻底丢失），增量版两个都进 notes
+    → 实测 4/10 个 token 不一致。
+    """
+    pytest.importorskip('torch')
+    from chopinote_dataset.tokenizer import REMITokenizer
+    from scripts.generate_ssf import IncrementalSSF, compute_ssf_causal
+
+    tk = REMITokenizer()
+    toks = [tk.bos_token_id, tk.bar_token_id, tk.encode_token('<Tonic C>'),
+            tk.encode_token('<TimeSig 4/4>'), tk.encode_token('<Position 0>'),
+            tk.encode_token('<Voice 0>'), tk.encode_token('<Note_ON 4>'),
+            tk.encode_token('<Note_ON 7>'), tk.encode_token('<Velocity 4>'),
+            tk.encode_token('<Duration 4>')]
+    ref = compute_ssf_causal(toks)
+    got = IncrementalSSF(tk).feed_many(toks)
+    mism = sum(1 for a, b in zip(ref, got)
+               if any(abs(x - y) > 1e-9 for x, y in zip(a, b)))
+    assert mism == 0, f'连续 Note_ON 下不一致 {mism}/{len(toks)}'
+
+
+def test_variable_timesig_beatfield_consistent():
+    """变拍号时 <Bar>/<Tonic> 处的 BeatField 必须一致。
+
+    一次性版原用 `_sig_of_bar[b]`（本小节最终拍号 = 未来信息），增量版
+    在 <Bar> 时用当前 `_cur_sig`（上一小节拍号）。6/8→4/2 时
+    一次性给 [1.0,0,...]，增量给均匀先验。
+    """
+    pytest.importorskip('torch')
+    import warnings
+
+    from chopinote_dataset.tokenizer import REMITokenizer
+    from scripts.generate_ssf import IncrementalSSF, compute_ssf_causal
+
+    tk = REMITokenizer()
+    toks = [tk.bos_token_id,
+            tk.bar_token_id, tk.encode_token('<Tonic C>'),
+            tk.encode_token('<TimeSig 6/8>'),
+            tk.encode_token('<Position 0>'), tk.encode_token('<Voice 0>'),
+            tk.encode_token('<Note_ON 0>'), tk.encode_token('<Velocity 4>'),
+            tk.encode_token('<Duration 12>'),
+            tk.bar_token_id, tk.encode_token('<Tonic C>'),
+            tk.encode_token('<TimeSig 4/2>')]
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        ref = compute_ssf_causal(toks)
+    got = IncrementalSSF(tk).feed_many(toks)
+    mism = sum(1 for a, b in zip(ref, got)
+               if any(abs(x - y) > 1e-9 for x, y in zip(a, b)))
+    assert mism == 0, f'变拍号 BeatField 不一致 {mism}/{len(toks)}'
+
+
+def test_retry_restores_gen_params():
+    """retry 必须还原 gen_params。
+
+    `_stage3_generate_once` 会原地修改 gen_params（apply_adjustments /
+    apply_c_feedback_to_bans）。retry 复用同一对象 → temperature /
+    complexity 是上一轮漂移后的值，且 clamp 会让多次 retry 单调收敛到
+    边界 —— 重试失去「从同一起点重掷」的语义。
+    """
+    src = _src('chopinote_model/generate.py')
+    assert '_initial_gen_params = gen_params.copy()' in src, (
+        '未保存 gen_params 初始快照')
+    assert 'gen_params = _initial_gen_params.copy()' in src, (
+        'retry 前未还原 gen_params')
+
+
+def test_bar_cum_dur_matches_training():
+    """推理侧 bar_cum_dur 必须与训练侧同口径（纯累加）。"""
+    src = _src('chopinote_model/generate.py')
+    assert 'bar_cum_dur[current_voice] += dur_val' in src, (
+        '推理侧未改为纯累加（训练侧 _build_dur_sat_ids 是纯累加）')

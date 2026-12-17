@@ -217,42 +217,53 @@ def test_range_bans_switch_exists():
 # ═══════════════════════════════════════════════════════════════════
 
 def test_theory_bans_filled_after_clear_in_generate():
-    """_apply_theory_bans 必须在 hard_bans.clear() 之后调用。
+    """乐理约束必须在 hard_bans.clear() 之后填充。
 
     修复前它在 bar 边界（`if ftok == bar_id:` 分支开头）填充，而该分支
     末尾的 `hard_bans.clear()` 会立刻清空 —— 填了等于没填，B1 乐理约束
     实际从未生效。
 
-    这条用源码位置断言：clear 的行号必须小于 _apply_theory_bans 调用的
-    行号。
+    v0.4.2-fix34: 改用 **AST 找真实 Call 节点**。
+    原先用子串 `'hard_bans.clear()' in l` 匹配，第一条命中的是**注释行**
+    （`# 末尾的 hard_bans.clear() 会立刻把它清空`），断言
+    `any(c > clear_lines[0])` 只验证「调用行号 > 注释行号」——
+    把调用挪回真实 clear() 之前，测试照样通过。
     """
-    import re
+    import ast
 
     src = (ROOT / 'chopinote_model' / 'generate.py').read_text(encoding='utf-8')
-    lines = src.split('\n')
+    tree = ast.parse(src)
 
-    clear_lines = [i for i, l in enumerate(lines, 1) if 'hard_bans.clear()' in l]
-    # 找非 def 的 _apply_theory_bans( 调用
-    call_lines = [i for i, l in enumerate(lines, 1)
-                  if '_apply_theory_bans(' in l and 'def ' not in l]
+    clear_lines = []
+    call_lines = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if (isinstance(f, ast.Attribute) and f.attr == 'clear'
+                and isinstance(f.value, ast.Name) and f.value.id == 'hard_bans'):
+            clear_lines.append(node.lineno)
+        if isinstance(f, ast.Name) and f.id == '_apply_theory_bans':
+            call_lines.append(node.lineno)
 
-    assert clear_lines, '未找到 hard_bans.clear()'
+    assert clear_lines, '未找到真实的 hard_bans.clear() 调用'
     assert call_lines, '未找到 _apply_theory_bans 调用'
-
-    # 允许"bar 边界记录 + clear 后填充"的拆法：只要求至少有一处调用
-    # 在 clear 之后
     assert any(c > clear_lines[0] for c in call_lines), (
-        f'_apply_theory_bans 调用（行 {call_lines}）全部在 '
-        f'hard_bans.clear()（行 {clear_lines[0]}）之前 —— '
-        f'填充会被立刻清掉')
+        f'_apply_theory_bans 调用（行 {call_lines}）全部在真实 '
+        f'hard_bans.clear()（行 {clear_lines[0]}）之前 —— 填充会被清掉')
 
 
-def test_theory_bans_survive_clear_when_filled_after():
-    """验证顺序语义：clear 之后填的禁令能留存。"""
+def test_candidate_bans_survive_clear_when_filled_after():
+    """验证顺序语义：clear 之后填的候选级禁令能留存。
+
+    v0.4.2-fix33: 原先测的是 `_apply_theory_bans`（事后检测），但它现在
+    只记录日志、不写禁令（返回的是已生成的 token，写进 hard_bans 会在
+    下一小节随机禁音）。改为测真正提供约束力的候选级约束。
+    """
     pytest.importorskip('torch')
     from chopinote_abc.decision import BHardBans
     from chopinote_dataset.tokenizer import REMITokenizer
-    from chopinote_model.generate import _apply_theory_bans
+    from chopinote_model.generate import _candidate_theory_bans
 
     tk = REMITokenizer()
 
@@ -267,13 +278,14 @@ def test_theory_bans_survive_clear_when_filled_after():
         return out
 
     hb = BHardBans()
-    cur = bar([(0, 2), (3, -5)])       # 平行五度
     prev = {0: 0, 3: -7}
+    cur_notes = {3: -5}                 # v3 级进
 
     hb.clear()                          # 先 clear
-    _apply_theory_bans(hb, cur, prev, tk)   # 再填
-    assert hb.parallel_fifths, 'clear 之后填充的禁令应留存'
-    assert hb.has_bans()
+    banned = _candidate_theory_bans(hb, 0, prev, cur_notes, tk)
+    # v0.4.2-fix35: 返回集合而非写 hard_bans（共享 set 会跨声部 union）
+    assert banned, '应返回候选级禁令集合'
+    assert not hb.parallel_fifths, '不应写 hard_bans（跨声部会 union 污染）'
 
 
 def test_range_bans_before_merge_all():
@@ -281,15 +293,25 @@ def test_range_bans_before_merge_all():
 
     修复前 _apply_range_bans 在 merge_all 之后调用，导致本轮填的禁令
     下一轮才生效 —— 每个 token 的越界音有 1 步延迟。
-    """
-    src = (ROOT / 'chopinote_model' / 'generate.py').read_text(encoding='utf-8')
-    lines = src.split('\n')
 
-    merge_lines = [i for i, l in enumerate(lines, 1)
-                   if 'hard_bans.merge_all()' in l]
-    range_lines = [i for i, l in enumerate(lines, 1)
-                   if '_apply_range_bans(' in l and 'def ' not in l]
-    assert merge_lines and range_lines
+    v0.4.2-fix34: 改用 AST（原用子串匹配，可能命中注释）。
+    """
+    import ast
+
+    src = (ROOT / 'chopinote_model' / 'generate.py').read_text(encoding='utf-8')
+    tree = ast.parse(src)
+
+    merge_lines, range_lines = [], []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if (isinstance(f, ast.Attribute) and f.attr == 'merge_all'):
+            merge_lines.append(node.lineno)
+        if isinstance(f, ast.Name) and f.id == '_apply_range_bans':
+            range_lines.append(node.lineno)
+
+    assert merge_lines and range_lines, '未找到调用'
     assert any(r < merge_lines[0] for r in range_lines), (
         f'_apply_range_bans（行 {range_lines}）在 merge_all'
         f'（行 {merge_lines[0]}）之后 —— 禁令有 1 token 延迟')

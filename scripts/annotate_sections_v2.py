@@ -108,6 +108,18 @@ def _tids(*names: str) -> set[int]:
 BAR_TID = _TK.bar_token_id
 POSITION_TIDS = _tids(*[f'<Position {i}>' for i in range(_TK.grid_size)])
 
+# v0.4.2-fix34: Note_ON 区间必须从 tokenizer 派生，不能硬编码。
+#
+# 原代码写死 `197 <= t <= 317`（grid=16 时代的遗留）。实测 grid=32 的真实
+# 区间是 213..333：
+#   197..212 被误当音符 → <Program 81/87/89 系列> 与 <Voice 0..3>
+#       其中 <Voice> 每小节必发（converter.py 每声部一次），
+#       所以**每个小节的密度都被系统性抬高**，正好污染 Tier-3 密度突变的
+#       Z-score。
+#   318..333 被漏掉 → <Note_ON 45> .. <Note_ON 60> 共 16 个真实高音。
+_NOTE_ON_MIN = min(_tids(*[f'<Note_ON {i}>' for i in range(-60, 61)]))
+_NOTE_ON_MAX = max(_tids(*[f'<Note_ON {i}>' for i in range(-60, 61)]))
+
 # 谱面结构记号（v0.4.2-fix20）：按**词表里的真实名字**解析。
 # 实测词表为：
 #   <Repeat start> 418 / <Repeat end> 419
@@ -202,7 +214,7 @@ def _build_boundary_signal(n_bars: int, bar_positions: list[int],
             n_tokens = 0
         else:
             n_tokens += 1
-            if 197 <= t <= 317:  # Note_ON range
+            if _NOTE_ON_MIN <= t <= _NOTE_ON_MAX:
                 n_notes += 1
     if cur_bar < n_bars:
         bar_density[cur_bar] = n_notes / max(n_tokens, 1)
@@ -235,42 +247,51 @@ def _viterbi_segmentation(signal: np.ndarray,
     if n < min_bars * 2:
         return np.zeros(n, dtype=np.int32)
 
+    # v0.4.2-fix34: 修正 DP 状态定义。
+    #
+    # 修复前 `dp[i]` 混入「不切分」状态（默认 best_j = i-1），回溯时又对
+    # `back[i]` 无条件标记边界 —— 等于每个小节都可能被标成边界，
+    # MIN_SECTION_BARS 约束**完全失效**。实测：两个强信号相隔 1/2/3/5 小节
+    # 都会产出对应边界（间距 < 6）。
+    #
+    # 现在 `dp[i]` 明确定义为「**i 处是边界**时的最优分数」，转移只从
+    # 满足 min_bars <= i - j <= max_bars 的前一个边界 j 出发。
+    # 阈值过滤也移入 DP 内部（signal[i] 不够格就不允许在 i 处设边界），
+    # 否则事后过滤会重新破坏长度约束。
     dp = np.full(n, -np.inf, dtype=np.float32)
     back = np.full(n, -1, dtype=np.int32)
-    dp[0] = 0.0
+    dp[0] = 0.0                      # bar 0 是隐含起点
 
     for i in range(1, n):
-        best_score = dp[i - 1]
-        best_j = i - 1
+        # 阈值放进来：信号不够格的bar 不允许成为边界
+        if signal[i] < BOUNDARY_THRESHOLD:
+            continue
         search_start = max(0, i - max_bars)
-        search_end = i - min_bars + 1
+        search_end = i - min_bars + 1          # j <= i - min_bars
         for j in range(search_start, search_end):
-            if j < 0:
+            if j < 0 or dp[j] == -np.inf:
                 continue
-            boundary_score = signal[i] if i < n else 0.0
+            seg_len = i - j
             # 过长段落轻微罚分
-            length_penalty = 0.0 if (i - j) < 36 else 0.05 * ((i - j) - 36) / 36
-            score = dp[j] + boundary_score - length_penalty
-            if score > best_score:
-                best_score = score
-                best_j = j
-        dp[i] = best_score
-        back[i] = best_j
+            length_penalty = 0.0 if seg_len < 36 else 0.05 * (seg_len - 36) / 36
+            score = dp[j] + float(signal[i]) - length_penalty
+            if score > dp[i]:
+                dp[i] = score
+                back[i] = j
 
-    # 回溯
+    # 末段不要求在 n-1 处有边界：取所有可达边界里分数最高的作为终点。
+    # 平局时 np.argmax 取最小下标 → 倾向更少的边界。
+    reachable = np.nonzero(np.isfinite(dp))[0]
+    if reachable.size == 0:
+        return np.zeros(n, dtype=np.int32)
+    i = int(reachable[np.argmax(dp[reachable])])
+
     boundaries = np.zeros(n, dtype=np.int32)
-    i = n - 1
     while i > 0:
-        j = back[i]
-        if j <= 0:
+        boundaries[i] = 1
+        i = int(back[i])
+        if i < 0:
             break
-        boundaries[j] = 1
-        i = j
-
-    # 过滤低置信边界
-    for i in range(n):
-        if boundaries[i] and signal[i] < BOUNDARY_THRESHOLD:
-            boundaries[i] = 0
 
     return boundaries
 

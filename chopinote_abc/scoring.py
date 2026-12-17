@@ -572,17 +572,28 @@ def review_musicxml(
                         f'P{part_idx} bar{bar_num}: 完全沉默')
 
         # 声部交错（相邻 part 音域重叠严重）
+        #
+        # v0.4.2-fix33: 高低标签反了，导致**任何正常钢琴谱都被误判为交叉**。
+        #
+        # `part_idx = n.staff - 1`（见上方），所以 part 0 = staff 1 = 高音谱表
+        # （右手、高），part 1 = staff 2 = 低音谱表（左手、低）。
+        # 原代码把 sorted_parts[i]（= part 0）命名为 p_low，判据写成
+        # `pitch_max[p_low] > pitch_min[p_high] + 6`，实际是
+        # 「右手最高音 > 左手最低音 + 6」—— 正常两行谱表几乎必然成立
+        # （实测 RH max=84 / LH min=36 → flagged=True）。
+        #
+        # 正确判据：低音声部的最高音越过高音声部的最低音。
         sorted_parts = sorted(part_notes.keys())
         for i in range(len(sorted_parts) - 1):
-            p_low = sorted_parts[i]     # 低音声部
-            p_high = sorted_parts[i + 1]  # 高音声部
+            p_high = sorted_parts[i]      # 索引小 = staff 1 = 高音谱表
+            p_low = sorted_parts[i + 1]   # 索引大 = staff 2 = 低音谱表
             if p_low in insp.pitch_max and p_high in insp.pitch_min:
-                # 低音声部最高音 > 高音声部最低音 + 6 半音 → 严重交错
-                if insp.pitch_max[p_low] > insp.pitch_min[p_high] + 6:
+                # 低音声部最高音 > 高音声部最低音 → 交错
+                if insp.pitch_max[p_low] > insp.pitch_min[p_high]:
                     insp.voice_crossing = True
                     insp.warnings.append(
-                        f'声部交错 P{p_low} max={insp.pitch_max[p_low]} '
-                        f'vs P{p_high} min={insp.pitch_min[p_high]}')
+                        f'声部交错 P{p_low}(低) max={insp.pitch_max[p_low]} '
+                        f'vs P{p_high}(高) min={insp.pitch_min[p_high]}')
 
         # 平行五度/八度：比较不同声部/谱表的同时发声，而不是同一旋律
         # 内部的相邻音程。

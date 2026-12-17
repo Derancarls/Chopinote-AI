@@ -746,7 +746,7 @@ def _build_inference_conditioning(
             from scripts.generate_ssf import compute_ssf_causal
             _ts = '4/4'
             try:
-                for _i, _tid in enumerate(all_tokens[:64]):
+                for _i, _tid in enumerate(tokens[:64]):
                     _nm = tokenizer.decode_token(_tid)
                     if isinstance(_nm, str) and _nm.startswith(tokenizer.TIMESIG):
                         _ts = _nm[len(tokenizer.TIMESIG):].strip().rstrip('>').strip()
@@ -763,7 +763,18 @@ def _build_inference_conditioning(
             try:
                 _secs = getattr(a1, 'sections', None) or []
                 if len(_secs) > 1:
-                    _acc = 0
+                    # v0.4.2-fix35: 必须加 seed_bar_count 换成**绝对** bar 号。
+                    #
+                    # `a1.sections` 描述的是**生成区**的段落，从 0 累加得到的是
+                    # 「生成区相对 bar 号」。但下面传给 compute_ssf_causal 的
+                    # `tokens` 是**含 seed 的完整前缀**，而 sec_starts 在
+                    # SSF 实现里是**绝对 bar 号**。
+                    #
+                    # 实测（3 seed bar + 4 生成 bar 分 2 段）：绝对起点
+                    # [3,5] → TonicField 0.615；相对起点 [0,2] → 0.541。
+                    # 训练侧 `dataset.py` 用 `_section_start_bars_for()` 从
+                    # token 流算的是绝对 bar 号 → 训练/推理口径不一致。
+                    _acc = int(seed_bar_count)
                     _starts = []
                     for _s in _secs:
                         _starts.append(_acc)
@@ -793,19 +804,19 @@ def _build_inference_conditioning(
                         ssf_state['inc'] = _inc
                         _seen = 0
                     # 前缀只可能追加，不会回退；若变了（如重试回滚）则重建
-                    if len(all_tokens) < _seen:
+                    if len(tokens) < _seen:
                         _inc.reset(_sec_starts, _ts)
                         _seen = 0
-                    if len(all_tokens) > _seen:
-                        _inc.feed_many(all_tokens[_seen:])
-                        ssf_state['seen'] = len(all_tokens)
+                    if len(tokens) > _seen:
+                        _inc.feed_many(tokens[_seen:])
+                        ssf_state['seen'] = len(tokens)
                     _rows = _inc.last_rows(n)
                 except Exception:  # noqa: BLE001
                     ssf_state.pop('inc', None)
                     _rows = None
             if _rows is None:
                 _rows = compute_ssf_causal(
-                    all_tokens, section_start_bars=_sec_starts,
+                    tokens, section_start_bars=_sec_starts,
                     time_signature=_ts,
                     grid_size=getattr(tokenizer, 'grid_size', 32))
             ssf_fields = torch.tensor(
@@ -1550,6 +1561,16 @@ def _stage3_iterative_generate_impl(
     if abc_logger:
         abc_logger.a3_baseline(a3.baselines)
 
+    # v0.4.2-fix35: 保存 gen_params 初始快照。
+    #
+    # `_stage3_generate_once` 会**原地修改** gen_params：
+    # `apply_adjustments(decision['adjustments'])`（B2 反馈）与
+    # `apply_c_feedback_to_bans`（直接写 temperature/complexity）。
+    # retry 时复用同一个对象 → 重试的 temperature/complexity 是上一轮漂移
+    # 后的值，且 B2 的 clamp（0.55~2.5 / 1~10）会让多次 retry 单调收敛到
+    # 边界 —— 「重试」失去「从同一起点重掷」的语义，结果不可复现。
+    _initial_gen_params = gen_params.copy() if gen_params is not None else None
+
     all_tokens, report = _stage3_generate_once(
         model, tokenizer, seed_tokens, a1, a2, a3,
         bar_id, base_temperature, top_k, voice_plan,
@@ -1586,6 +1607,9 @@ def _stage3_iterative_generate_impl(
         a3, a2 = _fresh_seed_databases()
         # v0.3.2-gen4: 重置 PhraseState（retry 时 phrase identity 不变，必须显式重建）
         phrase_state = PhraseState()
+        # v0.4.2-fix35: 还原 gen_params（见上方 _initial_gen_params 的说明）
+        if _initial_gen_params is not None:
+            gen_params = _initial_gen_params.copy()
         all_tokens, report = _stage3_generate_once(
             model, tokenizer, seed_tokens, a1, a2, a3,
             bar_id, base_temperature, top_k, voice_plan,
@@ -1939,6 +1963,19 @@ def _stage3_generate_once(
                         a2.from_section(
                             section_idx, section_token_buffer, a3, tokenizer, a1)
                     section_idx += 1
+                    # v0.4.2-fix35: C 反馈调用与**结构状态更新**必须分开。
+                    #
+                    # 修复前 `section_idx += 1` 在门控外，而
+                    # `current_section` / `bar_in_section` /
+                    # `section_token_buffer` / 八度禁令复位**全在**
+                    # `enable_c_feedback` 门控内。关掉 C 反馈做消融时，
+                    # section_idx 已指向下一段而 current_section 仍是上一段：
+                    #   - bar_in_section 持续累加越过 current_section.bars
+                    #   - in_cadence 恒为真 → 整段被当终止区，温度永久被压
+                    #   - apply_zone_temperature / 动机阶段用错段
+                    #   - section_token_buffer 永不重置 → a3 段快照混段
+                    #
+                    # 这些是**结构状态**，不属于 C 反馈，必须无条件更新。
                     if section_idx < len(a1.sections) and gen_params.enable_c_feedback:
                         try:
                             feedback_result = _apply_section_c_feedback(
@@ -1958,6 +1995,8 @@ def _stage3_generate_once(
                                 aborted = True
                         except Exception:
                             logger.debug('section feedback failed', exc_info=True)
+                    # 结构状态：无论 C 反馈是否开启都要更新
+                    if section_idx < len(a1.sections):
                         current_section = a1.sections[section_idx]
                         current_tonic_midi = key_name_to_tonic_midi(
                             current_section.key)
@@ -1966,6 +2005,17 @@ def _stage3_generate_once(
                         b_feedback.reset_per_section()
                         b_feedback.innovations_used = 0
                         temperature = gen_params.temperature
+                        # v0.4.2-fix33: 段落切换时复位 C 层的八度禁令。
+                        #
+                        # `c_ban_octave_above/below` 写入 hard_bans 后，
+                        # `clear()` 不清它，全仓库也没有任何复位点 —— 一旦
+                        # C 层给出一次错误结论（如 fix33 修掉的声部交叉误判），
+                        # 整首曲子**剩余所有段落**都会受影响：低八度全部
+                        # 被 -inf 屏蔽。
+                        #
+                        # 禁令只应约束「得出该结论的那一段」，所以每段重置。
+                        hard_bans.c_ban_octave_above = None
+                        hard_bans.c_ban_octave_below = None
                         # v0.4.2-fix14: 段落切换时换用该段的动机变形规划。
                         # 修复「整曲只算一次」——段落之间本就该用不同的
                         # 发展策略（呈示原形 / 发展变形 / 再现回归）。
@@ -2185,14 +2235,32 @@ def _stage3_generate_once(
                     if (gen_params.use_theory_bans
                             and prev_bar_note_map is not None
                             and state == 'start'):
-                        _candidate_theory_bans(
+                        _cand_banned = _candidate_theory_bans(
                             hard_bans, current_voice, prev_bar_note_map,
                             _cur_bar_voice_notes, tokenizer)
+                        if _cand_banned:
+                            _cand_tids = [t for t in _cand_banned
+                                          if 0 <= t < logits.size(-1)]
+                            if _cand_tids:
+                                logits[0, _cand_tids] = float('-inf')
 
                     if hard_bans.has_bans():
                         for bid in hard_bans.merge_all():
                             if 0 <= bid < logits.size(-1):
                                 logits[0, bid] = float('-inf')
+
+                    # v0.4.2-fix34: 极端跳进 + 声部交叉按**当前声部**施加，
+                    # 不写 hard_bans（共享 set 会被四个声部 union 覆盖到全屏蔽）
+                    if gen_params.use_theory_bans and state == 'start':
+                        _apply_leap_bans(
+                            logits,
+                            _cur_bar_voice_notes.get(current_voice,
+                                                     prev_bar_note_map.get(current_voice)
+                                                     if prev_bar_note_map else None),
+                            tokenizer)
+                        _apply_crossing_bans(
+                            logits, current_voice, _cur_bar_voice_notes,
+                            tokenizer)
 
                     if voice_full:
                         for nid in _all_note_on_ids(tokenizer):
@@ -2292,11 +2360,43 @@ def _stage3_generate_once(
                             in_cadence_zone=in_cadence,
                         )
 
+                    # v0.4.2-fix35: all-(-inf) 守卫。
+                    #
+                    # 多路掩码叠加后可能把合法集合全部禁掉：状态白名单 +
+                    # hard_bans.merge_all() + voice_full + c_octave + leap +
+                    # crossing + 候选级平行。top_k 救不回来（全 -inf 时
+                    # vals[:, -1:] 本身是 -inf，`logits < -inf` 为假）。
+                    # 此时 softmax 出 NaN → multinomial 抛 RuntimeError，
+                    # 整曲崩溃。
+                    #
+                    # 守卫：若没有任何有限值，回退到「只保留状态白名单」，
+                    # 保证至少一个候选（宁可违反硬禁令，也不能崩）。
+                    #
+                    # 注意：**不能**重新调 `_flush_pending()` —— 那一刻
+                    # uncached_tokens 已被消费空，它会抛 RuntimeError。
+                    # 直接在当前 logits 上用白名单重建有限值。
+                    if not bool(torch.isfinite(logits).any()):
+                        if abc_logger:
+                            abc_logger.warning(
+                                'SYS', 'all-(-inf) 检测到，回退到状态白名单')
+                        logits = torch.zeros_like(logits)
+                        if allowed_ids:
+                            _t = torch.tensor(sorted(allowed_ids), dtype=torch.long,
+                                              device=logits.device)
+                            logits[:, _t] = 0.0
+                        else:
+                            logits.fill_(0.0)
+
                     if top_k > 0:
                         vals, _ = torch.topk(logits, min(top_k, logits.size(-1)))
                         logits[logits < vals[:, -1:]] = float('-inf')
 
                     probs = torch.softmax(logits, dim=-1)
+                    # 二次保险：NaN 概率也不能进 multinomial
+                    if not bool(torch.isfinite(probs).all()):
+                        probs = torch.nan_to_num(probs, nan=0.0)
+                        if float(probs.sum()) <= 0:
+                            probs = torch.full_like(probs, 1.0 / probs.size(-1))
                     next_tok = torch.multinomial(probs, num_samples=1)
                     tid = next_tok.item()
                     slot_tokens.append(tid)
@@ -2357,10 +2457,15 @@ def _stage3_generate_once(
                             dur_val = int(ts.split(' ')[1].rstrip('>'))
                         except (IndexError, ValueError):
                             dur_val = 1
-                        bar_cum_dur[current_voice] = max(
-                            bar_cum_dur[current_voice],
-                            current_position_value,
-                        ) + dur_val
+                        # v0.4.2-fix35: 与训练侧 `_build_dur_sat_ids` 同口径
+                        # （纯累加，不与 position 取 max）。
+                        #
+                        # 训练侧 `cum_dur[current_voice] += dur_val` 没有
+                        # position 信息；推理侧用 max(cum, pos) + dur 会在
+                        # 「<Position> 跳进大于该声部已消耗时值」时（稀疏
+                        # 织体里常见）算出比训练侧更小的 remaining →
+                        # 时长约束偏紧，生成的 dur_sat 分布与训练分布不匹配。
+                        bar_cum_dur[current_voice] += dur_val
                         break
 
                     if tid == eos_id:
@@ -2392,10 +2497,8 @@ def _stage3_generate_once(
                         uncached_tokens.append(dur_tid)
                         current_bar_tokens.append(dur_tid)
                         section_token_buffer.append(dur_tid)
-                        bar_cum_dur[current_voice] = max(
-                            bar_cum_dur[current_voice],
-                            current_position_value,
-                        ) + fallback_dur
+                        # v0.4.2-fix35: 同上，与训练侧纯累加同口径
+                        bar_cum_dur[current_voice] += fallback_dur
 
                 fw_idx += 1
                 continue
@@ -2642,13 +2745,31 @@ def _apply_range_bans(hard_bans, tokenizer, tonic_midi: int = 60,
         hard_bans.add_out_of_range(banned)
 
 
+# 极端跳进阈值：相邻两音超过 19 个半音（八度+纯五度）视为极端跳进。
+# 钢琴文献里超过两个八度的单次跳进在单声部内极罕见。
+#
+# v0.4.2-fix34: 改为可配置。实测在未训练的 tiny 随机模型上这个阈值会把
+# 音符数从 61 压到 37（随机初始化的 logits 本就集中在极端音程）。对真实
+# 训练模型预期影响小，但保留参数便于调参与消融。
+_MAX_LEAP_SEMITONES = 19
+
+
 def _candidate_theory_bans(hard_bans, current_voice: int,
                            prev_notes: dict[int, int],
                            cur_bar_notes: dict[int, int],
-                           tokenizer) -> None:
-    """候选级乐理约束：采样前屏蔽**会形成**平行五/八度的候选音程。
+                           tokenizer) -> set[int]:
+    """候选级乐理约束：返回**当前声部**应屏蔽的候选 token 集合。
 
-    v0.4.2-fix31。
+    v0.4.2-fix31 / v0.4.2-fix35。
+
+    ## v0.4.2-fix35：不写 hard_bans
+
+    原先写 `hard_bans.parallel_fifths` —— 四个声部共用的 set，只在 bar
+    边界 clear。每个声部每个 slot 都按自己的 (pv, pw, iw_now) 塞候选，
+    实测 4 声部 × 16 position 单小节：
+        union 中位数 69/121，p90 109/121，18% 的 trial > 100
+    本小节后段大量 Note_ON 被 -inf，分布退化 —— 与已修的 `extreme_leap`
+    （118/121）完全同型。现在返回集合，由调用方施加到当前步 logits。
 
     ## 为什么需要它
 
@@ -2679,7 +2800,7 @@ def _candidate_theory_bans(hard_bans, current_voice: int,
     """
     pv = prev_notes.get(current_voice)
     if pv is None:
-        return
+        return set()
     banned: set[int] = set()
     for w, iw_now in cur_bar_notes.items():
         if w == current_voice:
@@ -2690,24 +2811,110 @@ def _candidate_theory_bans(hard_bans, current_voice: int,
         iv_prev = abs(pv - pw) % 12
         if iv_prev not in (0, 7):
             continue                      # 上一小节不是五度/八度
-        # w 的移动方向与幅度（音程带符号）
         move_w = iw_now - pw
-        # v0 若以**同方向、同音程类**移动，就会与 w 平行。
-        # 平行进行要求两个声部同向移动（反向是 Contrary motion，不算）。
-        move_mod = abs(move_w) % 12
-        if move_mod != iv_prev:
-            continue
         sign = 1 if move_w > 0 else -1
-        for octaves in range(-6, 7):
-            iv_cand = pv + sign * move_mod + 12 * octaves
-            if not (-60 <= iv_cand <= 60) or iv_cand == pv:
+        # v0.4.2-fix33: 逐候选判定，不能反推移动量。
+        #
+        # 修复前用 `move_mod == iv_prev` 反推候选，等价于要求「另一声部的
+        # 移动量恰好等于 7 或 12 半音」—— 级进平行（移动 1/2/5 半音）全部
+        # 漏检。实测：prev={0:0, 3:-7}、cur={3:-5} 时应屏蔽 <Note_ON 2>
+        # （0→2 后与 -5 仍是五度），旧实现返回空集。
+        #
+        # 正确判据：对每个候选 iv_cand，同时满足
+        #   1. |iv_cand - iw_now| mod 12 == iv_prev   （与 w 仍构成同种音程）
+        #   2. iv_cand != pv                          （v 自己也移动了）
+        #   3. iv_cand - pv 与 move_w 同号            （同向；反向是 contrary）
+        for iv_cand in range(-60, 61):
+            if iv_cand == pv:
                 continue
+            if abs(iv_cand - iw_now) % 12 != iv_prev:
+                continue
+            if (iv_cand - pv) * move_w <= 0:
+                continue                  # 同向才构成平行进行
             try:
                 banned.add(tokenizer.encode_token(f'<Note_ON {iv_cand}>'))
             except Exception:  # noqa: BLE001
                 continue
+    return banned
+
+
+def _apply_crossing_bans(logits, current_voice: int,
+                         cur_bar_notes: dict[int, int],
+                         tokenizer) -> None:
+    """对当前声部施加声部交叉禁令（候选级，v0.4.2-fix34）。
+
+    ## 为什么需要
+
+    `constraints.py:check_voice_crossing_tokens` 只比较各声部**本小节第一个
+    音**（`first[v] = notes[0]`），且只查相邻声部对 —— 实测 V0=[12,11]、
+    V3=[-12,20] 时 V3 的第 2 个音 20 远高于 V0 的 12，真实交叉却检出 0 个。
+
+    加上它现在只记日志不写 hard_bans（返回的是已生成的 token），所以
+    B1 的声部交叉约束实际零约束力。
+
+    ## 判据
+
+    REMI 的 `<Note_ON N>` 是相对主音的音程，**声部号越大音域越低**
+    （V0 最高、V3 最低）。对当前声部 v 的候选 iv_cand：
+    - 编号更大的声部（w > v）必须低于它：iv_cand <= iw_now
+    - 编号更小的声部（w < v）必须高于它：iv_cand >= iw_now
+    违反即构成交叉 → 屏蔽。
+    """
+    if not cur_bar_notes:
+        return
+    lo, hi = -60, 60
+    for w, iw in cur_bar_notes.items():
+        if w == current_voice:
+            continue
+        if w > current_voice:
+            # w 编号更大 = 音域更低 → 当前声部必须**高于** iw
+            lo = max(lo, iw + 1)
+        else:
+            # w 编号更小 = 音域更高 → 当前声部必须**低于** iw
+            hi = min(hi, iw - 1)
+    if lo > hi:
+        return                     # 已有交叉，无法约束（不额外屏蔽）
+    banned = []
+    for iv in range(-60, 61):
+        if iv < lo or iv > hi:
+            try:
+                tid = tokenizer.encode_token(f'<Note_ON {iv}>')
+            except Exception:  # noqa: BLE001
+                continue
+            if 0 <= tid < logits.size(-1):
+                banned.append(tid)
     if banned:
-        hard_bans.parallel_fifths.update(banned)
+        logits[0, banned] = float('-inf')
+
+
+def _apply_leap_bans(logits, last_interval: int | None, tokenizer,
+                     max_leap: int = _MAX_LEAP_SEMITONES) -> None:
+    """对**当前声部**施加极端跳进禁令（直接改 logits）。
+
+    v0.4.2-fix34: 修复跨声部污染。
+
+    原先把跳进禁令写进 `hard_bans.extreme_leap`（所有声部共用的 set），
+    而每个声部每个 slot 都按**自己**的上一音往里塞 ~82 个 token，且只在
+    bar 边界清空。四个声部 union 后覆盖 118/121 个 `<Note_ON>` ——
+    采样分布退化成几乎全屏蔽。实测 A/B（tiny 模型）：
+        use_theory_bans=False → Note_ON 118 个
+        use_theory_bans=True  → Note_ON  62 个（腰斩），且出现全 -inf 步
+
+    现在直接改当前步的 logits，不留跨声部状态。
+    """
+    if last_interval is None:
+        return
+    banned = []
+    for iv_cand in range(-60, 61):
+        if abs(iv_cand - last_interval) > max_leap:
+            try:
+                tid = tokenizer.encode_token(f'<Note_ON {iv_cand}>')
+            except Exception:  # noqa: BLE001
+                continue
+            if 0 <= tid < logits.size(-1):
+                banned.append(tid)
+    if banned:
+        logits[0, banned] = float('-inf')
 
 
 def _apply_theory_bans(hard_bans, bar_tokens: list[int],
@@ -2734,6 +2941,15 @@ def _apply_theory_bans(hard_bans, bar_tokens: list[int],
         ('jump', _cons.check_extreme_jump_tokens,
          (bar_tokens, prev_notes, tokenizer)),
     )
+    # v0.4.2-fix33: 这里**只做统计记录，不写 hard_bans**。
+    #
+    # `constraints.py` 的三个检查返回的 `banned_token_ids` 是本小节**已经
+    # 采出**的 token id（`[ca[0][0], cb[0][0]]`）。把已生成的 token 当禁令
+    # 写进 hard_bans，会在下一小节被 merge_all() 施加 `-inf` —— 等于随机
+    # 禁掉下一小节的某些音高，与平行五度/声部交叉毫无关系，纯粹是噪声。
+    #
+    # 真正的约束力由 `_candidate_theory_bans` 在采样前提供（它屏蔽的是
+    # **会导致**违规的候选音程）。
     for label, fn, args in checks:
         try:
             for c in fn(*args):
@@ -2741,14 +2957,10 @@ def _apply_theory_bans(hard_bans, bar_tokens: list[int],
                 if not ids:
                     continue
                 rule = getattr(c, 'rule', '')
-                if 'octave' in rule:
-                    hard_bans.parallel_octaves.update(ids)
-                elif 'parallel' in rule:
-                    hard_bans.parallel_fifths.update(ids)
-                elif 'crossing' in rule:
-                    hard_bans.voice_crossing.update(ids)
-                elif 'jump' in rule:
-                    hard_bans.extreme_leap.update(ids)
+                if logger:
+                    logger.warning(
+                        'B1', f'{label}/{rule} 检出违规（已生成，不追溯屏蔽）: '
+                              f'{len(ids)} token')
         except Exception as e:  # noqa: BLE001
             if logger:
                 logger.warning('SYS', f'theory ban {label} 失败: {e}')
@@ -3216,6 +3428,10 @@ def _apply_section_c_feedback(
                 fb.fatal)
 
         # 应用反馈到下一段的持续硬约束和 gen_params。
+        #
+        # tonic 必须用**下一段**的：`ban_pitches` 是绝对 MIDI 音高，而禁令
+        # 会被下一段消费，下一段的 `<Note_ON iv>` 对应绝对音高
+        # `next_tonic + iv`。要禁掉绝对音高 P，就需要 iv = P - next_tonic。
         next_idx = min(section_idx + 1, len(a1.sections) - 1)
         next_tonic = key_name_to_tonic_midi(a1.sections[next_idx].key)
         result = apply_c_feedback_to_bans(

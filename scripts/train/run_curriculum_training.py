@@ -75,6 +75,12 @@ def main():
                         help='Phase 2 MusicXML 训练文件列表')
     parser.add_argument('--val-list', type=str, default=None,
                         help='验证集文件列表（通常使用 MusicXML 验证集）')
+    # v0.4.2-fix34: LMDB 模式（fig/cadence 侧信道只在 LMDB 下可用）
+    parser.add_argument('--use-lmdb', action='store_true', default=False,
+                        help='从 LMDB 读取 sec/fig/cadence 侧信道。'
+                             '不开启则 fig_ids / cadence_ids 全为 0。')
+    parser.add_argument('--lmdb-path', type=str, default=None,
+                        help='LMDB 路径（--use-lmdb 时需要）')
     parser.add_argument('--data-dir', type=str, default='data/processed',
                         help='数据目录')
     # Phase 1
@@ -288,6 +294,9 @@ def main():
             split_file=args.val_list,
             data_dir=args.data_dir,
             max_seq_len=model_config.max_seq_len,
+            # v0.4.2-fix34: 不传 use_lmdb 会让 fig/cadence 通道恒为 0
+            use_lmdb=getattr(args, 'use_lmdb', False),
+            lmdb_path=getattr(args, 'lmdb_path', None),
         )
         val_loader = DataLoader(
             val_dataset,

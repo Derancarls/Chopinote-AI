@@ -165,9 +165,14 @@ def compute_ssf_causal(tokens: list[int],
     # 第 5 小节的真实起点是 16*4+12=76，而公式给出 5*16=80。
     #
     # 现在按小节维护容量与累计帧起点。
+    # v0.4.2-fix34: 遍历 tokenizer 的 TIME_SIGNATURES（唯一事实源）。
+    #
+    # 原先手写 12 个字面量，漏了 5/8（tid 482, cap 10）与 7/8（tid 483,
+    # cap 14）—— 这两个拍号既不进映射也不被识别，小节会沿用上一个拍号的
+    # 容量与拍帧数，全局帧坐标与 BeatField 窗口错位。而变拍号告警只能捕获
+    # 「4/4→5/8」这种切换，捕获不到「全曲 5/8」。
     _ts_token_to_sig: dict[int, str] = {}
-    for _sig in ('2/2', '2/4', '3/4', '4/4', '5/4', '6/4', '6/8', '9/8',
-                 '12/8', '3/8', '4/2', '3/2'):
+    for _sig in getattr(tk, 'TIME_SIGNATURES', ()):
         try:
             _ts_token_to_sig[tk.encode_token(f'<TimeSig {_sig}>')] = _sig
         except Exception:  # noqa: BLE001
@@ -201,12 +206,13 @@ def compute_ssf_causal(tokens: list[int],
     tok_bar: list[int] = []
     tok_sec: list[int] = []
     tok_tonic: list[int] = []      # 每个 token 处于哪个主音之下（pc）
+    tok_beat_frames: list[int] = []  # v0.4.2-fix35: 每个 token 时刻的拍帧数
 
     cur_tonic_pc = tonic_name_to_pc('C')
     bar = -1
     pos_in_bar = 0
-    # (onset, interval, tok_index, tonic_pc_at_onset)
-    pending: tuple[int, int, int, int] | None = None
+    # (notes 下标, onset, interval, tok_index, tonic_pc_at_onset)
+    pending: tuple[int, int, int, int, int] | None = None
 
     def _sec_of(b: int) -> int:
         idx = 0
@@ -290,11 +296,22 @@ def compute_ssf_causal(tokens: list[int],
         elif tid in pos_map:
             pos_in_bar = pos_map[tid]
         elif note_min <= tid <= note_max:
-            pending = (_frame(bar, pos_in_bar), tid - note_zero, tok_i,
-                       cur_tonic_pc)
+            # v0.4.2-fix35: 每个 Note_ON **立即登记**（时长暂按 1 帧），
+            # 与 IncrementalSSF 同口径。
+            #
+            # 修复前只更新 `pending`，连续两个 <Note_ON> 时前一个被覆盖、
+            # 彻底丢失（连 1 帧兜底都没有）。而生成侧
+            # `_content_ids_for_state('note_pending')` 允许在 <Note_ON>
+            # 之后**再采一个 <Note_ON>**，生成流必然出现这种序列 → 实测
+            # 4/10 个 token 训练/推理不一致。
+            _onset = _frame(bar, pos_in_bar)
+            _iv = tid - note_zero
+            notes.append((_onset, 1, _iv, tok_i, cur_tonic_pc))
+            pending = (len(notes) - 1, _onset, _iv, tok_i, cur_tonic_pc)
         elif tid in dur_ids and pending is not None:
-            onset, iv, note_tok_i, tpc_at_onset = pending
-            notes.append((onset, dur_ids[tid], iv, note_tok_i, tpc_at_onset))
+            # Duration 更新**最后一个** Note_ON 的时长（原地改写）
+            _pidx, onset, iv, note_tok_i, tpc_at_onset = pending
+            notes[_pidx] = (onset, dur_ids[tid], iv, note_tok_i, tpc_at_onset)
             pending = None
 
         b = max(0, bar)
@@ -302,13 +319,18 @@ def compute_ssf_causal(tokens: list[int],
         tok_bar.append(b)
         tok_sec.append(_sec_of(b))
         tok_tonic.append(cur_tonic_pc)
+        # v0.4.2-fix35: 记录**该 token 时刻**的拍号（因果）。
+        #
+        # 修复前 `_beat_frames_at(b)` 查 `_sig_of_bar[b]`，而该值在
+        # <TimeSig> 分支被覆盖成本小节**最终**拍号 —— 相当于用了未来信息。
+        # 增量实现则在 <Bar> 时用当前 `_cur_sig`（仍是上一小节拍号）登记，
+        # 本小节的 <TimeSig> 要到后面才修正。所以 <Bar>/<Tonic> 这两个
+        # token 的 BeatField 窗口不一致（实测 6/8→4/2 时一次性给
+        # [1.0,0,...]，增量给均匀先验）。
+        tok_beat_frames.append(_beat_frames_of(_cur_sig, quarter_per_position))
 
-    # 流结束时若还挂着未收尾的音符（有 <Note_ON> 但还没 <Duration>），
-    # 也要按「至少响 1 帧」计入。否则同一前缀在不同长度的序列里会算出不同
-    # 的 SSF —— 那本身就是一种对未来的依赖。
-    if pending is not None:
-        onset, iv, note_tok_i, tpc_at_onset = pending
-        notes.append((onset, 1, iv, note_tok_i, tpc_at_onset))
+    # v0.4.2-fix35: 每个 Note_ON 已在起音时按 1 帧登记，流结束无需再兜底
+    # （否则会重复计入）。
 
     # ── 第二遍：逐 token 算三粒度累积 ──
     #
@@ -391,7 +413,7 @@ def compute_ssf_causal(tokens: list[int],
         # 段落首小节的累计帧起点
         sec_first_frame = _bar_start(sec_starts[sec])
         bar_first_frame = _bar_start(b)
-        _bf = _beat_frames_at(b)
+        _bf = tok_beat_frames[i]
         beat_first_frame = t - (t % _bf)
 
         # 位置 i 处的「当前主音」= 该 token 之前最近一次 <Tonic> 的值。
@@ -475,9 +497,9 @@ class IncrementalSSF:
         self.time_signature = time_signature or '4/4'
         # v0.4.2-fix32: 逐小节拍号所需的初始签名与 token 映射
         self._init_sig = self.time_signature
+        # v0.4.2-fix34: 同上，遍历 TIME_SIGNATURES（补 5/8 与 7/8）
         self._ts_map = {}
-        for _sig in ('2/2', '2/4', '3/4', '4/4', '5/4', '6/4', '6/8', '9/8',
-                     '12/8', '3/8', '4/2', '3/2'):
+        for _sig in getattr(self.tk, 'TIME_SIGNATURES', ()):
             try:
                 self._ts_map[self.tk.encode_token(f'<TimeSig {_sig}>')] = _sig
             except Exception:  # noqa: BLE001
@@ -821,15 +843,31 @@ def compute_ssf_from_tokens(ids: list[int], sec_data: dict | None,
             continue
         if _NOTE_ON_MIN <= tid <= _NOTE_ON_MAX:
             interval = tid - _NOTE_ON_ZERO
-            note_intervals.append((bar_idx, current_position, interval))
+            # v0.4.2-fix34: 必须记录**产生该音时的主音**。
+            #
+            # <Note_ON N> 的 N 是相对「音符产生那一刻的主音」的音程
+            # （converter.py: interval = pitch - current_tonic_midi，主音会随
+            # <Tonic> 更新）。修复前这里只存 interval，统计时统一用全曲
+            # **最后一个**主音换算 —— 转调曲目的音级被混进同一张直方图，
+            # 语义完全错乱。这正是 fix21 在 compute_ssf_causal 里修掉的问题，
+            # 但这条路径（LMDB ssf 键的唯一生产者）漏了。
+            note_intervals.append(
+                (bar_idx, current_position, interval, current_tonic))
 
     n_bars = max(1, bar_idx + 1)
     bar_notes: dict[int, list[int]] = {b: [] for b in range(n_bars)}
     beat_notes: dict[int, dict[int, list[int]]] = {b: {} for b in range(n_bars)}
-    for bar, pos_in_bar, interval in note_intervals:
+    # v0.4.2-fix34: 把每个音程归一化到**当前段主音**坐标系下再入桶，
+    # 这样转调前后的音才能在同一张直方图里比较。
+    #   abs_pc = (tonic_pc_at_onset + interval) % 12
+    #   rel    = (abs_pc - tonic_pc_of_anchor) % 12
+    _anchor_pc = tonic_name_to_pc(current_tonic)
+    for bar, pos_in_bar, interval, tonic_at_onset in note_intervals:
         if 0 <= bar < n_bars:
-            bar_notes[bar].append(interval)
-            beat_notes[bar].setdefault(pos_in_bar, []).append(interval)
+            _abs_pc = (tonic_name_to_pc(tonic_at_onset) + interval) % 12
+            _rel = (_abs_pc - _anchor_pc) % 12
+            bar_notes[bar].append(_rel)
+            beat_notes[bar].setdefault(pos_in_bar, []).append(_rel)
 
     # Map token offsets to the first bar whose Bar token is at/after the offset.
     # Keep the serialized boundaries in token coordinates for Dataset consumers.

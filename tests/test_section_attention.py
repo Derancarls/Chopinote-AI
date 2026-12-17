@@ -140,9 +140,10 @@ class TestBoundaryMask:
 
         mask = model._compute_boundary_mask(sec_ids, bar_pos)
 
-        # Same section: no boundaries within 4 bars → all zero
-        # Actually bar distance = 0 for all pairs, but same section → left_boundary = 0
-        assert mask.abs().sum() == 0, 'No boundaries in same section'
+        # v0.4.2-fix34: 返回 bool（True=桥接），省掉 float32 中间态
+        assert mask.dtype == torch.bool, '应返回 bool'
+        # 同 section 内无边界 → 全 False
+        assert not bool(mask.any()), 'No boundaries in same section'
 
     def test_boundary_detected(self, model):
         """边界附近的 token 间检测到桥接信号。"""
@@ -151,9 +152,9 @@ class TestBoundaryMask:
 
         mask = model._compute_boundary_mask(sec_ids, bar_pos)
 
-        # Different sections, near boundary: should be non-zero
-        assert mask[0, 0, 1] == 1.0, 'Boundary between section 1 and 2 should be detected'
-        assert mask[0, 1, 0] == 1.0, 'Boundary should be symmetric'
+        # Different sections, near boundary: should be True
+        assert bool(mask[0, 0, 1]) is True, 'Boundary between section 1 and 2 should be detected'
+        assert bool(mask[0, 1, 0]) is True, 'Boundary should be symmetric'
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -301,22 +302,31 @@ class TestDatasetSectionLoading:
         tokens_dir = data_dir / 'tokens_v2'
         tokens_dir.mkdir(parents=True)
 
-        # Token file with 200 tokens
-        tokens = list(range(200))
+        # v0.4.2-fix34: 路径名必须匹配 loader 的查找规则。
+        #
+        # `_load_section_data` 用 `path.with_suffix('.sec.json')`，对
+        # `test2.tokens.json` 会得到 `test2.tokens.sec.json`。原 fixture
+        # 造的是 `test2.sec.json` → **永远找不到**，所以这个测试实际跑的是
+        # 「没有 sidecar」分支。
+        #
+        # 而且断言末尾的 `or True` 让它恒真 —— 双重失效。
+        # 用 128 个 token（<= max_seq_len+1）避免随机裁剪 —— 否则 start
+        # 随机，断言固定切片会失败（这正是原先断言被迫写成 `or True` 的
+        # 原因之一：它想容忍随机性，但那样就恒真了）。
+        tokens = list(range(128))
         token_file = tokens_dir / 'test2.tokens.json'
         token_file.write_text(json.dumps(tokens))
 
-        # Section file
         sec_data = {
-            'section_ids': [1] * 100 + [2] * 100,
-            'section_types': [3] * 100 + [4] * 100,
-            'section_token_positions': [0, 100],
+            'section_ids': [1] * 64 + [2] * 64,
+            'section_types': [3] * 64 + [4] * 64,
+            'section_token_positions': [0, 64],
             'section_attrs': [
                 {'bars': 8, 'key': 0, 'type': 3},
                 {'bars': 8, 'key': 5, 'type': 4},
             ],
         }
-        sec_file = tokens_dir / 'test2.sec.json'
+        sec_file = tokens_dir / 'test2.tokens.sec.json'   # ← 匹配 with_suffix
         sec_file.write_text(json.dumps(sec_data))
 
         split_file = tmp_path / 'train.txt'
@@ -325,12 +335,18 @@ class TestDatasetSectionLoading:
         ds = TokenDataset(str(split_file), str(data_dir), max_seq_len=128)
         sample = ds[0]
 
-        # Verify section data was loaded and aligned
-        assert sample['section_ids'].shape[0] == 128
-        assert sample['section_types'].shape[0] == 128
-        # First portion should be section 1, type 3
-        first_ids = sample['section_ids'][:sample['section_ids'].size(0) // 2]
-        assert torch.all(first_ids[:min(100, len(first_ids))] == 1).item() or True
+        assert sample['section_ids'].shape[0] == 127
+        assert sample['section_types'].shape[0] == 127
+        # 前 64 个 token 是 section 1 / type 3，之后是 2 / 4
+        assert torch.all(sample['section_ids'][:64] == 1).item(), (
+            f'前 64 应为 section 1，实际 {sample["section_ids"][:5].tolist()}')
+        assert torch.all(sample['section_types'][:64] == 3).item(), (
+            '前 64 应为 type 3')
+        assert torch.all(sample['section_ids'][64:] == 2).item(), (
+            '64 之后应为 section 2')
+        # 确认真的走到了「有 sidecar」分支（否则上面断言等于白写）
+        assert not torch.all(sample['section_ids'] == 0).item(), (
+            'section_ids 全 0 —— sidecar 未被加载')
 
 
 # ═══════════════════════════════════════════════════════════════
