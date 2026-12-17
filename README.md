@@ -27,7 +27,7 @@ Most music generation models treat composition as a pure sequence prediction pro
 
 ### 1. SSF (Sliding Scale Field) — Continuous Tonal Encoding
 
-Instead of discrete key/chord tokens, v0.3.x uses a **12-dimensional tonic-anchored chroma field** that continuously represents harmonic context. Modulation, chromaticism, and harmonic ambiguity are encoded naturally as continuous vectors — no discrete vocabulary needed.
+Instead of discrete key/chord tokens, Chopinote-AI uses a **12-dimensional tonic-anchored chroma field** that continuously represents harmonic context. Modulation, chromaticism, and harmonic ambiguity are encoded naturally as continuous vectors — no discrete vocabulary needed.
 
 ```mermaid
 flowchart TB
@@ -45,7 +45,7 @@ flowchart TB
 |-------|-------|---------|---------|
 | **TonicField** | Section-level | 12-dim chroma histogram, tonic-anchored at position 0 | Always stored |
 | **LocalField** | Bar-level | Sparse delta from parent TonicField (significant deviations only) | Sparse |
-| **BeatField** | Beat-level | Per-position SSF vector within each bar (v0.3.3) | Sparse |
+| **BeatField** | Beat-level | Per-position SSF vector within each bar | Sparse |
 
 **Key insight**: The tonic is ALWAYS at position 0 of the 12-dim vector. A C-major chord and a G-major chord in the key of C are different points in the same continuous space — the model naturally learns their relationship through MSE regression on the 12-dim field, rather than treating them as unrelated discrete symbols.
 
@@ -296,7 +296,7 @@ flowchart LR
 | Markings | 44 | Clef, dynamic, hairpin, articulation, ornament, pedal, slur |
 | Other | 68 | Rest, Beat, Tuplet, Octave, Arpeggio, Bass, Repeat, Jump, GraceNote |
 
-**Removed from v0.2.x**: Key tokens, Anticipate tokens, Chord (func/7th/Inv) tokens, unused Program tokens — replaced by SSF, Voice, Tonic, Figuration, Cadence.
+**Not used**: Key tokens, Anticipate tokens, Chord (func/7th/Inv) tokens, unused Program tokens — replaced by SSF, Voice, Tonic, Figuration, Cadence.
 
 ---
 
@@ -340,25 +340,9 @@ chopin checkpoints/step_N.pt input.musicxml --config my_cfg.yaml --max-bars 64
 |----------|-------|
 | `docs/ARCHITECTURE.md` | System architecture specification (paper-style, per-module math) |
 | `docs/ROADMAP.md` | Full roadmap, dependency topology, current status |
-| `docs/known_issues_v0.4.0.md` | Known issues carried over from v0.4.0 |
+| `docs/known_issues_v0.4.0.md` | Known issues |
 
-The per-component design notes from v0.3.x (SSF encoding, voice slicing, figuration, cadence, DurSat, framework/content separation, curriculum) are not tracked in this repository. The sections above summarise the current implementation.
-
----
-
-## Version History
-
-| Version | Key Changes |
-|---------|-------------|
-| **v0.2.6** | Section-aware attention, chord bias, 929 vocab |
-| **v0.3.0** | SSF encoding, Voice SATB, Figuration, Cadence, 542 vocab, RoPE, ABC Engine |
-| **v0.3.1** | Voice splitting, DurSat, quality filtering, 3-phase curriculum, cadence boost |
-| **v0.3.2** | Framework/content separation, VoicePlan, per-voice FigV, 574 vocab |
-| **v0.3.3** | BeatField (3-granularity SSF), functional harmony 3-granularity |
-| **v0.3.4** | Hand-aware four-voice split, Cadence side-channel, LMDB, training optimizations |
-| **v0.4.0** | Correct inference contract, Tonic rendering, full KV/side-channel context, ABC feedback, attention-level voice bias |
-| **v0.4.2** | Empty slots no longer invent rests; fixed sixteenth-note positions, grid 32, all 14 meters supported (606 vocab) |
-| **v0.4.2-fix36~43** | One-command end-to-end pipeline (MusicXML → tokens → annotations → render → round-trip check); annotation quality fixes for figuration / harmonic function / cadence / tonic / C-layer metrics; parameters switched from 6-piece calibration to corpus self-calibration (validated on 111 pieces / 13269 bars) |
+Per-component design notes (SSF encoding, voice slicing, figuration, cadence, DurSat, framework/content separation, curriculum) are not tracked in this repository. The sections above summarise the current implementation.
 
 ---
 
@@ -370,7 +354,7 @@ The per-component design notes from v0.3.x (SSF encoding, voice slicing, figurat
 
 ### 1. SSF（滑动音阶场）—— 连续调性编码
 
-v0.3.x 用 **12 维主音锚定半音场** 替代离散的调性/和弦 token，连续表示和声语境。转调、半音化和和声模糊性自然地编码为连续向量——无需离散词表。
+Chopinote-AI 用 **12 维主音锚定半音场** 替代离散的调性/和弦 token，连续表示和声语境。转调、半音化和和声模糊性自然地编码为连续向量——无需离散词表。
 
 ```mermaid
 flowchart TB
@@ -388,7 +372,7 @@ flowchart TB
 |---|--------|------|------|
 | **TonicField** | 段落级 | 12 维半音频谱直方图，主音固定在位置 0 | 全量 |
 | **LocalField** | 小节级 | 相对所属段 TonicField 的稀疏增量（仅显著偏离时存储） | 稀疏 |
-| **BeatField** | 节拍级 | 每小节内各拍位的 SSF 向量（v0.3.3 新增） | 稀疏 |
+| **BeatField** | 节拍级 | 每小节内各拍位的 SSF 向量 | 稀疏 |
 
 **核心洞察**：主音永远在 12 维向量的位置 0。C 大调中的 C 大三和弦和 G 大三和弦是同一连续空间中的不同点——模型通过对 12 维场的 MSE 回归自然学习它们的关系，而不是把它们当作无关的离散符号。
 
@@ -644,22 +628,6 @@ flowchart LR
 | 上下文长度 | 4096 token |
 | 位置编码 | RoPE |
 | 精度 | BF16 训练，FP8/BF16 推理 |
-
----
-
-## 版本历史
-
-| 版本 | 关键变化 |
-|------|----------|
-| **v0.2.6** | 段落感知注意力，和弦偏置，929 词表 |
-| **v0.3.0** | SSF 编码，声部 SATB，织体，终止式，542 词表，RoPE，ABC 引擎 |
-| **v0.3.1** | 声部拆分，DurSat，质量过滤，三阶段课程，终止式增强 |
-| **v0.3.2** | 框架/内容分离，VoicePlan，per-voice FigV，574 词表 |
-| **v0.3.3** | BeatField 三粒度 SSF，功能化和声三粒度 |
-| **v0.3.4** | 手感知四声部拆分，Cadence 侧信道，LMDB，训练优化代码 |
-| **v0.4.0** | 推理返回契约，Tonic 渲染，完整 KV/侧信道上下文，ABC 反馈，attention 级 voice bias |
-| **v0.4.2** | 空槽不再凭空补休止符；position 固定十六分音符，grid 32，14 个拍号全支持（606 词表） |
-| **v0.4.2-fix36~43** | 一键端到端管线（MusicXML → token → 标注 → 渲染 → 往返检查）；织体/功能和声/终止式/主音/C 层指标质量修复；参数从「6 首标定」改为语料自校准（111 首 / 13269 小节验证） |
 
 ---
 
