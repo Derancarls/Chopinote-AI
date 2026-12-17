@@ -2,9 +2,12 @@
 
 > 已实现功能按版本号记录。Y 增量为大版本（架构/能力升级），Z 增量为小版本（优化/修复）。
 >
-> **当前状态 (2026-12-15)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X` 为活动开发分支。
+> **当前状态 (2026-12-17)**：`v0.3.4` 是当前稳定代码基线，`v0.4.X` 为活动开发分支。
 >
-> **v0.4.2 系列**（已完成，fix1~fix15）：fix1 修空槽凭空生成 Rest 的时值抢占；fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；fix3 修 position clamp 与 dramatic_curve 作用域；fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言；fix6 按全局一致性审查修 8 项并新增默认值契约测试；fix7 修四声部拆分的手别归属（单音不再一律 V0）；**fix8 预留和声色彩空间接口（零参数增量，旧 checkpoint 兼容）**；**fix9~fix11 把 SSF 改为因果累积滑动场**（三粒度 × 12 = 36 维，消除训练期信息泄露，训练/推理 parity 已验证）；fix12 完成 SSF 变化率 Δ 的无模型特征验证（推荐 lag=4）；**fix13 打通 AffectCalculator 的 12 个死参数**（此前 13 个里只有 temperature 生效）；**fix14 修动机变形按「段 × 段内阶段」规划**（此前 bar_in_section 写死 0 导致 5 策略表被完全绕过）；fix15 修掉 CI 连续三次红的 music21 依赖并完成全局一致性审查；**fix17 接上 B1 乐理硬约束**（此前 7 个字段填充点全为 0，平行五度/声部交叉/极端跳跃形同虚设）；**fix18 修 B2 自适应调节链路**（adjustments 恒为空）；**fix19 修 diversity 恒为 0.3**；**fix20 修两个数据标注脚本的 grid 16→32 遗留**（Position 只覆盖一半、把力度记号当成反复/跳转记号）；**fix21 修 SSF 三个缺陷**（转调后主音未换算、TonicField 不按段重置、缓存 key 只取头尾导致碰撞）；**fix22 补齐 SSF 测试盲区并把 O(T·N) 遍历优化为二分查找**（64 小节 2.51s → 1.03s）；**fix23 新增增量式 SSF 计算**（2048 token 逐步生成 203s → 0.61s，331x，但真实复杂度是 O(T·N) 而非 O(T)，已诚实标注）；**fix25/26 修 GPT 审查发现的 7 项**（段落侧信道未接、消融开关全失效、GPU-CPU 同步、缓存无界、变拍号、评分失败伪装、B1 音域死字段）；**fix27 深度审查修 3 个顺序 bug + 2 个热路径性能问题**（乐理约束被 clear 清空→从未生效、音域约束有 1 token 延迟、program 不更新、热路径 121 次 encode→缓存+索引赋值）。
+> **v0.4.2 系列最新进度：fix1~fix43**。fix36~fix43 聚焦**数据标注质量与普适性**（详见 [v0.4.2-fix36~fix43](#v042-fix36fix43--数据标注质量与普适性已实施)）。
+>
+> **v0.4.2 系列**（已完成，fix1~fix43）：fix1 修空槽凭空生成 Rest 的时值抢占；fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；fix3 修 position clamp 与 dramatic_curve 作用域；fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言；fix6 按全局一致性审查修 8 项并新增默认值契约测试；fix7 修四声部拆分的手别归属（单音不再一律 V0）；**fix8 预留和声色彩空间接口（零参数增量，旧 checkpoint 兼容）**；**fix9~fix11 把 SSF 改为因果累积滑动场**（三粒度 × 12 = 36 维，消除训练期信息泄露，训练/推理 parity 已验证）；fix12 完成 SSF 变化率 Δ 的无模型特征验证（推荐 lag=4）；**fix13 打通 AffectCalculator 的 12 个死参数**（此前 13 个里只有 temperature 生效）；**fix14 修动机变形按「段 × 段内阶段」规划**（此前 bar_in_section 写死 0 导致 5 策略表被完全绕过）；fix15 修掉 CI 连续三次红的 music21 依赖并完成全局一致性审查；**fix17 接上 B1 乐理硬约束**（此前 7 个字段填充点全为 0，平行五度/声部交叉/极端跳跃形同虚设）；**fix18 修 B2 自适应调节链路**（adjustments 恒为空）；**fix19 修 diversity 恒为 0.3**；**fix20 修两个数据标注脚本的 grid 16→32 遗留**（Position 只覆盖一半、把力度记号当成反复/跳转记号）；**fix21 修 SSF 三个缺陷**（转调后主音未换算、TonicField 不按段重置、缓存 key 只取头尾导致碰撞）；**fix22 补齐 SSF 测试盲区并把 O(T·N) 遍历优化为二分查找**（64 小节 2.51s → 1.03s）；**fix23 新增增量式 SSF 计算**（2048 token 逐步生成 203s → 0.61s，331x，但真实复杂度是 O(T·N) 而非 O(T)，已诚实标注）；**fix25/26 修 GPT 审查发现的 7 项**（段落侧信道未接、消融开关全失效、GPU-CPU 同步、缓存无界、变拍号、评分失败伪装、B1 音域死字段）；**fix27 深度审查修 3 个顺序 bug + 2 个热路径性能问题**（乐理约束被 clear 清空→从未生效、音域约束有 1 token 延迟、program 不更新、热路径 121 次 encode→缓存+索引赋值）。
+> **fix36~fix43 数据标注质量与普适性**：fix36 新增一键 e2e 管线并修 3 个管线 bug（复杂度分类的 duration_overflow 全局累加、Viterbi 末段无长度约束、进度文件路径硬编码）；fix37 修织体判据（alberti/stride/waltz）与功能模板（扩展为调内各级和弦）；fix38 拍号感知强拍 + 织体改全小节分类 + bar 级补 `func_distinct`；fix39 C 层常量指标（syncopation 统计错对象）与 PAC 误报；fix40 关系小调主音 + 小调和弦模板；fix41 IAC 判据；**fix42/fix43 把在 6 首上标定的参数改为普适方案**（移除过拟合的调外音级规则、平局检测、`calibrate_from_corpus` / `calibrate_markov_from_corpus` 自校准，验证规模从 6 首扩到 111 首）。
 >
 > v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
 >
@@ -24,6 +27,7 @@
   - [v0.3.4 系列](#v034-系列--数据预处理--渲染器--优化)
   - [v0.4.x 系列](#v04x-系列--推理链路与-abc-闭环修复)
   - [v0.4.2 系列](#v042-系列--拍号容量解耦因果-ssf情感接线与一致性修复)
+    - [fix36~fix43 数据标注质量与普适性](#v042-fix36fix43--数据标注质量与普适性已实施)
 - [待实施](#待实施)
 - [附录](#附录)
 
@@ -974,6 +978,139 @@ position 全部被 `remaining <= 0` 跳过。
 ---
 
 ## v0.4.2 系列 — 拍号容量解耦、因果 SSF、情感接线与一致性修复
+
+### v0.4.2-fix36~fix43 — 数据标注质量与普适性（已实施）
+
+> **一句话**：用 music21 自带 MusicXML 跑通全流程，逐条手工核对标注质量，
+> 把在 6 首曲子上标定出来的经验参数改为面向任意语料的普适方案。
+
+#### 验证规模
+
+| 阶段 | 语料 | 规模 |
+|------|------|------|
+| 端到端验证 | music21 corpus 6 首真实钢琴曲 | 319 小节 / 40227 token |
+| 普适性验证 | music21 分层抽样（26 目录，14~20 世纪） | 111 首 / 13269 小节 |
+
+抽样避开 bach 偏斜（corpus 654 个文件里 bach 占 410 个，多为四声部康塔塔，
+织体与钢琴独奏完全不同）。6 首端到端曲目：
+`joplin/maple_leaf_rag`、`bach/bwv846`、`schumann_clara/polonaise_op1n1`、
+`schumann_clara/opus17/movement3`、`cpebach/h186`、`schumann_clara/polonaise_op1n3`。
+
+#### 新增：一键端到端管线
+
+`scripts/run_e2e_pipeline.py` — MusicXML → token → LMDB → 5 个标注（SSF /
+func / cadence / section / fig）→ 渲染 → 往返检查 → 复杂度分类 → 汇总报告。
+
+```
+python scripts/run_e2e_pipeline.py --workdir /tmp/e2e
+```
+
+往返 100% 一致（渲染后音高数 = 原始 NOTE_ON 数，6 首分别为
+1581/601/856/2272/831/966）。
+
+#### 发现的管线 bug
+
+| 脚本 | 问题 | 后果 |
+|------|------|------|
+| `classify_complexity.py` | `duration_overflow` 用 `cum_dur` 全局累加（跨声部跨 Position） | 4 声部各满 16 帧就累到 64 必超容量 → 6 首真实钢琴曲 overflow_rate 67%~90%，**100% 被 reject**。改用 `current_pos + dur`（Duration 是从 Position 起算的时值）|
+| `annotate_sections_v2.py` | Viterbi 末段无长度约束 | 末段可只有 1 小节（MIN_SECTION_BARS=6 失效）→ 强制 `n - i >= min_bars` |
+| `generate_ssf.py` / `annotate_function.py` | 进度文件路径硬编码 `/root/autodl-tmp` | 非 AutoDL 环境无权创建目录 → 脚本崩溃。改为 `CHOPINOTE_PROGRESS_DIR` 可配置，回退 LMDB 同级 `.progress/` |
+
+#### 标注质量修复（fix37~fix41）
+
+**织体判据（`generate_fig.py`）**
+
+| 判据 | 问题 | 修复 |
+|------|------|------|
+| `_is_alberti` | 只检测「周期 3/4 重复」→ 所有分解和弦都判 alberti（BWV846 94%） | 加三条件：周期内 ≥3 个不同音高 + 上下行均衡 ≥0.7 + 极值音重复 → 88% arpeggio |
+| `_is_stride` | 跨小节强拍跳变（本质是和声进行）被误判 | 只统计同一小节内 + 强拍须在低音区 |
+| `_is_waltz` | 扁平化后跨小节同 position 合并 → 任何曲都满足 | 按小节判断：首拍单低音 + 后续和弦 + 低音为最低音 |
+| 全小节分类 | 「低音 + 和弦」判据需要看到同 position 多个音，per-voice 视角永远看不到 | 合并所有 voice 后分类；`bar_figs` 结构不变（各 voice 填同值），下游 `_compute_fig_ids` 无需改动 |
+| 拍号感知强拍 | 硬编码 `pos % 4 == 0`，只在四分音符拍下正确 | 新增 `beat_frames_of()`：每拍 = 16/den 帧（4/4=4、6/8=2、4/2=8），`classify_tokens` 解析 `<TimeSig>` 并按小节传递 |
+| `block` | 「存在 ≥3 音同 position」→ 终止段的柱式和弦污染整个窗口 | 按比例：和弦 position 占比 ≥50% |
+| `countermelody` | 音高方差在合并所有 voice 后必然命中 | 移除（语义需要区分声部） |
+
+**功能和声（`annotate_function.py`）**
+
+- 模板从「每功能单三和弦」扩展为「调内所有级数」（T: I/iii/vi、SD: ii/IV、D: V/vii°、SDom: 各副属）
+- 补小调和弦（i / VI / iv / ii° / v）—— 小调主和弦 i(0,3,7) 原先不在任何模板里
+- **beat 级必须用原单一模板**：扩展模板对单拍窗口有害（单拍只有 1~2 个音，相似度趋同 → 479 个 non-func，下游 cadence 从 6 个降到 0~2 个）
+- bar 级补 `func_distinct`（本小节出现几种功能）—— 实测没有任何曲子满足「一小节一个和弦」（BWV846 平均 2.76、clara_opus17_mv3 平均 3.34），让语义诚实
+
+**终止式（`annotate_cadence.py`）**
+
+- PAC 与 IAC 都要求主和弦有足够音级：`field[0]` 高只说明「含主音」，不说明「以主音为根音」。实测 clara_opus17_mv3 bar26 pos11 的 `ratio=7.018` 但 `field[0]=0.000`，被误判 PAC（conf 1.3，全曲最高）；clara_polonaise3 bar47 单音 D 被误判 IAC
+- PAC 要求大三和弦三个音齐全；IAC 要求活跃音级 ≥3
+- 移除 `ratio > 2.5 → PAC` 的 fallback（ratio 只表示分类器对 T 的判定有多确定，与「是否含主音根音」无关）
+- 调用方跳过空类型，不产出 `type=''` 的终止式
+
+**主音提取（`chopinote_dataset/converter.py`）**
+
+- `KeySignature.asKey()` 只看升降号数量，**永远解析为大调**；3 个升号 → A 大调，但升 f 小调同样是 3 个升号
+- 实测 `cpebach/h186`：标注主音 A，music21 `analyze('key')` 判 f# minor，末小节是 F#-A-C#（升 f 小三和弦）
+- 修法：用 `analyze('key')` 校正，但**只在同调号、不同模式（关系大小调）时采纳**，避免统计估计在调性模糊的曲子上判错。其它 5 首主音不变
+
+**C 层指标（`chopinote_abc/metrics.py`）**
+
+- `syncopation_ratio` 统计所有 `<Position>` token，但 A1 框架每小节发出全部 position → 弱拍占比恒为 0.75 > 0.35 → 恒返回 0.0。改为统计**有音符起音**的 position，并改用「拍内偏移量」而非「是否弱拍」（实测 4/4 曲目弱拍起音占 0.52~0.66，6/8 只有 0.137，简单阈值无区分度）
+- 依赖已删除 `<Chord>` token 的 3 个指标（chord_melody_alignment / progression_validity / harmonic_rhythm）恒返回 0.5 → 诚实跳过
+- `melodic_contour` 判别力不足（同曲相邻段 0.594 vs 跨曲目 0.529，差距 0.065）且归一化基准随长度变化 → 跳过
+- `compute_all_metrics` 支持 `seed_tokens`；指标失败不再填 0.0 伪装。指标数 27 → 23
+
+#### 普适性改造（fix42~fix43）
+
+**移除过拟合的调外音级规则**（fix37 在 6 首上验证的「含升降号 → 判 SDom」）：
+
+| | T | SD | D | SDom | non-func |
+|---|---|---|---|---|---|
+| 规则开 | 14% | 8% | 9% | **44%** | 24% |
+| 规则关 | 28% | 18% | 18% | 12% | 24% |
+
+SDom 从 12% 涨到 44% 成了最大单一来源 —— 副属和弦在真实音乐里远没这么常见。
+原因是门槛 0.3 偏低（全语料调外值中位数 0.5，72% 的小节被判「含调外音」）。
+
+**平局检测**：余弦相似度在稀疏向量上会给出完全相等的分数，实测 23.6% 的
+小节出现平局 —— 这是真实的音乐歧义（如 Cm7 既是 i 也是 V7/IV），判
+non-func 比任选一个诚实。同时发现 `RATIO_THRESHOLD` 在 1.02~1.05 是平坦区
+（non-func 25.6% vs 26.6%），**之前在 6 首上「扫」出 1.05 是虚假的精度**。
+
+**Markov 转移概率严重失真**：原值凭乐理直觉手写（「副属必然解决到属」→
+SDom→D = 0.80），实测只有 0.21（最大偏差 0.59）。改为实测分布，并降低
+`_MARKOV_WEIGHT` 0.2 → 0.1（实测 0~0.1 区间分布完全相同）。
+
+**语料自校准**（新增两个函数，让任意语料自己定参数）：
+
+```python
+stats = calibrate_from_corpus(all_ssf, keep_nonfunc_frac=0.3)
+RATIO_THRESHOLD = stats['ratio_threshold']
+
+mk = calibrate_markov_from_corpus(all_ssf)
+MARKOV_TRANSITION = mk['transition']
+```
+
+**审查后确认无需改动的阈值**：`_is_alberti` 均衡 0.7（实测 p50=0.69，恰好
+在中位数）；IAC 活跃音级 ≥3（实测分布 1 个 38% / 2 个 30% / 3 个 26%，清晰断点）；
+`block` 占比 0.5（连续敏感参数，语义依据是「一半以上 position 是和弦」）。
+
+**waltz 阈值缺少统计依据**：全语料只有 158 小节（1.2%）通过前置条件，
+最终产出 52 个 waltz 小节（0.4%）—— 保留判据但注释标注了样本量与局限。
+
+#### 已知遗留
+
+- `m29 的 C-F-G` 判 non-func（C7 省略三音与七音，纯音级上信息不足）
+- 段落边界受 `MIN_SECTION_BARS=6` 约束；BWV846 的 bar33 PAC 落在全曲最后
+  一个小节（末段长度 1），任何 `min_bars > 1` 都会排除它 —— 这是终止式本身
+  在乐曲末尾，不是「终止段被并入前段」，不放宽
+- 111 首抽样仍是小样本；真实语料的风格分布可能完全不同，三个自校准函数的
+  作用就是让目标语料自己定参数
+
+#### 验证
+
+`tests/test_audit_fixes_round4.py` 增至 43 项（新增 15 项覆盖 fix36~fix43）。
+
+**550 passed / 45 skipped / 0 failed**。
+e2e：319 小节 / 40323 token / 36 段落 / 57 终止式 / 往返一致。
+
 
 ### v0.4.2-fix2 — 拍号容量解耦：固定十六分 position（已实施）
 
@@ -2513,15 +2650,16 @@ ModuleNotFoundError: No module named 'music21'
 
 优化方案见: `docs/optimization_mathematics_v0.3.x.md`
 
-### 当前状态 (2026-12-14)
+### 当前状态 (2026-12-17)
 
 - **稳定代码基线**: `v0.3.4` / `6cfa7c2a`
-- **活动分支**: `v0.4.X`
+- **活动分支**: `v0.4.X`（最新 `v0.4.2-fix43`）
 - **v0.4.0-fix1**: 推理 Tensor 契约、KV cache、Tonic 渲染、SSF/功能/声部/段落侧信道、ABC bar 统计与反馈、checkpoint 安全加载已修复
 - **数据**: 沿用 v0.3.4 的 1,605,578 token 文件记录；本地不重新认定历史数据处理结果
 - **训练**: v0.3.4 正式课程训练尚未启动；当前验证只覆盖 CPU 微型模型和单元/集成测试
 - **已补齐的生成侧**: VoicePlan 自动检测/框架应用、Cadence Zone token/温度、Tonic 渲染、框架元数据保留
-- **剩余缺口**: `--voices` 用户覆盖、Cadence SSF boost、v0.3.3 opt1/opt3/opt4/opt5 主循环接入、层次化生成、Inpainting、真实大模型 GPU 验收
+- **标注管线（fix36~fix43）**: 一键 e2e 管线可跑通（6 首真实钢琴曲，往返 100% 一致）；织体/功能/终止式/主音/C 层指标的质量修复；**参数已从「6 首上限标定」改为语料自校准**（`calibrate_from_corpus` / `calibrate_markov_from_corpus`），验证规模扩到 111 首 / 13269 小节
+- **剩余缺口**: `--voices` 用户覆盖、Cadence SSF boost、v0.3.3 opt1/opt3/opt4/opt5 主循环接入、层次化生成、Inpainting、真实大模型 GPU 验收；标注参数需在真实语料上重新校准（111 首 music21 抽样仍是小样本）
 
 ---
 

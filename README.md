@@ -358,6 +358,7 @@ The per-component design notes from v0.3.x (SSF encoding, voice slicing, figurat
 | **v0.3.4** | Hand-aware four-voice split, Cadence side-channel, LMDB, training optimizations |
 | **v0.4.0** | Correct inference contract, Tonic rendering, full KV/side-channel context, ABC feedback, attention-level voice bias |
 | **v0.4.2** | Empty slots no longer invent rests; fixed sixteenth-note positions, grid 32, all 14 meters supported (606 vocab) |
+| **v0.4.2-fix36~43** | One-command end-to-end pipeline (MusicXML → tokens → annotations → render → round-trip check); annotation quality fixes for figuration / harmonic function / cadence / tonic / C-layer metrics; parameters switched from 6-piece calibration to corpus self-calibration (validated on 111 pieces / 13269 bars) |
 
 ---
 
@@ -658,6 +659,7 @@ flowchart LR
 | **v0.3.4** | 手感知四声部拆分，Cadence 侧信道，LMDB，训练优化代码 |
 | **v0.4.0** | 推理返回契约，Tonic 渲染，完整 KV/侧信道上下文，ABC 反馈，attention 级 voice bias |
 | **v0.4.2** | 空槽不再凭空补休止符；position 固定十六分音符，grid 32，14 个拍号全支持（606 词表） |
+| **v0.4.2-fix36~43** | 一键端到端管线（MusicXML → token → 标注 → 渲染 → 往返检查）；织体/功能和声/终止式/主音/C 层指标质量修复；参数从「6 首标定」改为语料自校准（111 首 / 13269 小节验证） |
 
 ---
 
