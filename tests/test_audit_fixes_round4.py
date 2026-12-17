@@ -743,3 +743,86 @@ def test_pac_fallback_removed():
     got = AC._classify_auth(0, 0, high_ratio, {})
     assert got == 'IAC', (
         f'无 beat_field 时应保守判 IAC，实际 {got}')
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  fix40：关系小调主音 / 小调和弦模板
+# ═══════════════════════════════════════════════════════════════════
+
+def test_minor_key_signature_resolves_to_relative_minor():
+    """调号提取必须能解析关系小调，不能一律当大调。
+
+    `KeySignature.asKey()` 只看升降号数量，**永远解析为大调**。3 个升号
+    → A 大调，但升 f 小调同样是 3 个升号。实测 cpebach/h186：标注主音
+    A（A 大调），music21 analyze('key') 判 f# minor，末小节是 F#-A-C#
+    （升 f 小三和弦）→ 确实该是升 f 小调。
+
+    修法：只在 analyze 结果与调号**同调号、不同模式**（关系大小调）时
+    才采纳，避免统计估计在调性模糊的曲子上判错。
+    """
+    pytest.importorskip('torch')
+    from music21 import converter as m21
+    from chopinote_dataset.converter import MusicXMLToREMI
+    from chopinote_dataset.tokenizer import REMITokenizer
+
+    tk = REMITokenizer()
+    conv = MusicXMLToREMI()
+    path = '/home/dsh-app/1/.deps/music21/corpus/cpebach/h186.mxl'
+    if not Path(path).exists():
+        pytest.skip('music21 corpus 不可用')
+
+    toks = conv.convert(path)
+    tonics = [tk.decode_token(t) for t in toks
+              if tk.decode_token(t).startswith('<Tonic')]
+    assert tonics, '未产出 Tonic token'
+
+    analyzed = m21.parse(path).analyze('key')
+    if analyzed.mode == 'minor':
+        # 升 f 小调 → 主音必须是 F#，不能是关系大调的 A
+        assert tonics[0] == f'<Tonic {analyzed.tonic.name}>', (
+            f'关系小调被当成大调: {tonics[0]}，应为 <Tonic '
+            f'{analyzed.tonic.name}>')
+
+
+def test_minor_triad_templates_present():
+    """功能模板必须包含小调各级和弦。
+
+    原模板只有**大调**和弦，小调主和弦 i (0,3,7) 不在任何模板里 ——
+    它与 T 的 (0,4,7) 和 SDom 的减和弦相似度相同（0.667），ratio=1.0
+    → 判 non-func。实测 cpebach/h186（升 f 小调）：32 小节里 22 个被判
+    SDom、只有 1 个 T，而末小节明明是 F#-A-C#（升 f 小三和弦）。
+    """
+    pytest.importorskip('torch')
+    import scripts.annotate_function as AF
+
+    def has_minor_tonic(templates) -> bool:
+        flat = templates if isinstance(templates[0], (int, float)) else None
+        if flat is not None:
+            return flat[0] > 0 and flat[3] > 0 and flat[7] > 0
+        return any(t[0] > 0 and t[3] > 0 and t[7] > 0 for t in templates)
+
+    assert has_minor_tonic(AF.FUNCTION_TEMPLATES['T']), (
+        'T 模板缺小调主和弦 i (0,3,7)')
+
+    # 小调主和弦应能被分类为 T
+    vec = [0.0] * 12
+    for i in (0, 3, 7):
+        vec[i] = 1.0
+    r = AF.classify_ssf_vector(vec, use_chromatic_rule=False)
+    assert r['func'] == 'T', f"小调主和弦被判为 {r['func']}，应为 T"
+
+
+def test_beat_templates_stay_single_minor_free():
+    """beat 级必须保留原单一模板，不能加小调模板。
+
+    扩展模板对 beat 级有害（fix37 已证明）：单拍窗口只有 1~2 个音，
+    加小调模板后 SD 与 D 相似度相同 → ratio=1.0 → 大量 non-func。
+    实测 BWV846 的 beat non-func 从 34 涨到 85。
+    """
+    pytest.importorskip('torch')
+    import scripts.annotate_function as AF
+
+    # BEAT_TEMPLATES 的 T 必须是单模板（不是列表）
+    t = AF.BEAT_TEMPLATES['T']
+    assert isinstance(t[0], (int, float)), (
+        'BEAT_TEMPLATES 应保持单模板格式（每功能一个向量）')

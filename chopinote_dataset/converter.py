@@ -397,6 +397,32 @@ class MusicXMLToREMI(_BaseREMI):
             if ks_objs:
                 k = ks_objs[0].asKey()
                 key_name = k.tonic.name.replace('-', 'b') + ('m' if k.mode == 'minor' else '')
+
+        # v0.4.2-fix40: 用 analyze('key') 校正关系大小调。
+        #
+        # 调号提取（`Key` 对象或 `KeySignature.asKey()`）只看升降号数量，
+        # **默认解析为大调**。3 个升号 → A 大调，但升 f 小调同样是 3 个
+        # 升号 —— 关系小调被错当成大调。
+        #
+        # 实测 cpebach/h186：标注主音 A（A 大调），music21 analyze('key')
+        # 判为 f# minor，末小节是 F#-A-C#（升 f 小三和弦）→ 确实该是升 f 小调。
+        #
+        # 修法：只在 analyze 结果与调号**同调号、不同模式**（即关系大小调）
+        # 时才采纳，避免统计估计在调性模糊的曲子上判错。
+        # 实测其它 5 首 e2e 曲目主音不变。
+        if key_name is not None:
+            try:
+                ks_objs2 = score.flatten().getElementsByClass(m21key.KeySignature)
+                sig_sharps = ks_objs2[0].sharps if ks_objs2 else None
+                analyzed = score.analyze('key')
+                if (analyzed is not None and sig_sharps is not None
+                        and analyzed.sharps == sig_sharps
+                        and analyzed.mode != ('minor' if key_name.endswith('m')
+                                              else 'major')):
+                    key_name = (analyzed.tonic.name.replace('-', 'b')
+                                + ('m' if analyzed.mode == 'minor' else ''))
+            except Exception:  # noqa: BLE001
+                pass
         # tonic_name_to_midi looks up a bare pitch name; a minor key name
         # such as 'Am' misses the table and silently falls back to C (60),
         # transposing the whole piece. Strip the mode first.

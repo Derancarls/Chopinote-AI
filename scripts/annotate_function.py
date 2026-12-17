@@ -72,6 +72,19 @@ FUNCTION_TEMPLATES = {
         _chord_template(7, 11, 2),     # V   (G-B-D)
         _chord_template(11, 2, 5),     # vii° (B-D-F)
     ],
+    # v0.4.2-fix40: 小调各级和弦。
+    #
+    # 原模板只有**大调**和弦，小调主和弦 i (0,3,7) 不在任何模板里 ——
+    # 它与 T 的 (0,4,7) 和 SDom 的减和弦相似度相同（0.667），ratio=1.0
+    # → 判 non-func。
+    #
+    # 实测 cpebach/h186（升 f 小调）：32 小节里 22 个被判 SDom、8 个
+    # non-func，只有 1 个 T —— 而末小节明明是 F#-A-C#（升 f 小三和弦）。
+    # 补小调模板后：T 1→16，SDom 22→1，non-func 8→4。
+    #
+    # 不按调式区分：实测大调曲目也受益（BWV846 的 m14 B-D-F 是 vii°，
+    # 从误判 SDom 变成 non-func），因为大调里的借用和弦（小下属、同主音
+    # 小调）确实存在。
     'SDom': [
         _chord_template(2, 6, 9),      # V7/V   (D-F#-A)
         _chord_template(2, 6, 0),      # V7/V + 七音
@@ -85,6 +98,19 @@ FUNCTION_TEMPLATES = {
         _chord_template(0, 3, 6),      # 减和弦
     ],
 }
+
+# v0.4.2-fix40: 把小调各级和弦并入 FUNCTION_TEMPLATES（见上方说明）。
+FUNCTION_TEMPLATES['T'] += [
+    _chord_template(0, 3, 7),      # i   (小主和弦)
+    _chord_template(8, 0, 3),      # VI  (大六级)
+]
+FUNCTION_TEMPLATES['SD'] += [
+    _chord_template(5, 8, 0),      # iv  (小下属)
+    _chord_template(2, 5, 8),      # ii° (减二级)
+]
+FUNCTION_TEMPLATES['D'] += [
+    _chord_template(7, 10, 2),     # v   (小属和弦)
+]
 
 # 大调音阶的自然音级（相对主音）。含其它音级 → 有升降号 → 副属和弦。
 _MAJOR_SCALE_POSITIONS = frozenset({0, 2, 4, 5, 7, 9, 11})
