@@ -77,3 +77,6 @@ data/test_output/
 # 消融试验产物（checkpoint / 日志体积大，不入库）
 # experiments/suites、tools、records 仍需追踪
 experiments/results/
+
+# RL 奖励运行日志（chopinote_abc.write_reward_log 产出，持续累积）
+rewards/
