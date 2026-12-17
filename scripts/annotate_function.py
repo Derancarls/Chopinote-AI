@@ -347,6 +347,40 @@ def annotate_from_ssf(ssf_data: dict) -> dict:
             if result['func'] != 'non-func':
                 prev_beat_func = result['func']
 
+    # v0.4.2-fix38: 给每个 bar 标注补 `func_changes`（本小节内功能变化次数）。
+    #
+    # ## 为什么需要它
+    #
+    # `bar_funcs` 是**每小节一个功能**，但实测没有任何一首曲子满足
+    # 「一小节一个和弦」：
+    #     bach_bwv846        平均 2.76 个功能/小节
+    #     clara_opus17_mv3   平均 3.34 个功能/小节
+    #     joplin_maple_leaf  平均 2.74 个功能/小节
+    #
+    # 所以 `bar_funcs` 必然是过度简化。它用的是「TonicField + LocalField
+    # delta」合成场单独分类，实测与乐理判断一致率 85%（BWV846）——
+    # 比「beat 级多数投票」的 62% 好，所以保留这个算法。
+    #
+    # 但语义必须诚实：`func_changes` 明确告诉下游「这一小节的功能其实
+    # 变了几次」。0 表示这一小节确实是单一功能，>=1 表示 bar_funcs 抓到
+    # 的只是主导功能。
+    _beats_by_bar: dict[int, list[str]] = {}
+    for entry in beat_funcs:
+        _beats_by_bar.setdefault(entry.get('bar', -1), []).append(
+            entry.get('func', ''))
+    for entry in bar_funcs:
+        b = entry.get('bar', -1)
+        seq = [f for f in _beats_by_bar.get(b, []) if f != 'non-func']
+        # v0.4.2-fix38: 用「不同功能数」而非「相邻变化次数」。
+        #
+        # beat 级判定本身有噪声（T/D/SDom 在单拍窗口里相似度接近），
+        # 相邻比较会把噪声放大成大量「变化」—— 实测 BWV846 bar0 显示
+        # 8 次变化，而这一小节实际只有 C 和 D 两个和弦。
+        # 去重计数更稳定：2 表示这一小节出现了 2 种功能。
+        entry['func_distinct'] = len(set(seq))
+        entry['func_changes'] = sum(
+            1 for i in range(len(seq) - 1) if seq[i] != seq[i + 1])
+
     return {
         'version': 3,
         'section_funcs': section_funcs,

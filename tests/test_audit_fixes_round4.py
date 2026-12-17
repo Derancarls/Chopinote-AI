@@ -503,3 +503,133 @@ def test_bar_cum_dur_matches_training():
     src = _src('chopinote_model/generate.py')
     assert 'bar_cum_dur[current_voice] += dur_val' in src, (
         '推理侧未改为纯累加（训练侧 _build_dur_sat_ids 是纯累加）')
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  fix38：拍号感知强拍 / 织体全小节分类 / func_distinct
+# ═══════════════════════════════════════════════════════════════════
+
+def test_beat_frames_of_all_timesigs():
+    """每拍帧数必须按拍号算，不能硬编码 4。
+
+    grid 是固定十六分音符（1 quarter = 4 帧），所以每拍 = 16/den 帧。
+    原先 `_is_stride` 硬编码 `pos % 4 == 0`，在 6/8 下把 pos 4、8 误当
+    强拍 —— 实测 clara_opus17_mv3（6/8）低音在 pos 0/4/8 间跳 19 半音，
+    被误判 stride，实际是 6/8 的「低音-和弦-和弦」伴奏型。
+    """
+    pytest.importorskip('torch')
+    import scripts.generate_fig as FG
+
+    expected = {
+        '4/4': 4, '3/4': 4, '2/4': 4, '5/4': 4, '6/4': 4,
+        '6/8': 2, '9/8': 2, '12/8': 2,
+        '4/2': 8, '2/2': 8,
+    }
+    for sig, want in expected.items():
+        got = FG.beat_frames_of(sig)
+        assert got == want, f'{sig}: beat_frames={got}，应为 {want}'
+
+
+def test_beat_frames_of_invalid_input():
+    """非法拍号不能抛异常，回退到 4。"""
+    pytest.importorskip('torch')
+    import scripts.generate_fig as FG
+
+    for bad in ('', '4', 'x/y', None):
+        assert FG.beat_frames_of(bad) == 4, f'{bad!r} 应回退到 4'
+
+
+def test_fig_classifies_whole_bar_not_per_voice():
+    """织体必须按全小节分类（合并所有 voice）。
+
+    「低音 + 和弦」判据需要看到同一 position 上的多个音，但 per-voice
+    分类时单 voice 视角下每个 position 只有 1 个音 —— 实测
+    clara_opus17_mv3 的 v3：`单音位=[0,2,4,6,8,10] 和弦位=[]`。
+
+    输出结构不变（`{bar: {voice: type}}`），但所有 voice 填同一值。
+    """
+    pytest.importorskip('torch')
+    import scripts.generate_fig as FG
+    from chopinote_dataset.tokenizer import REMITokenizer
+
+    FG._init_constants()
+    tk = REMITokenizer()
+
+    # 构造：2 声部，各自是分解和弦（per-voice 看不到和弦）
+    toks = [tk.bos_token_id]
+    for _ in range(6):
+        toks += [tk.bar_token_id, tk.encode_token('<Tonic C>'),
+                 tk.encode_token('<TimeSig 4/4>')]
+        for pos, iv in ((0, 0), (4, 4), (8, 7), (12, 12)):
+            for v, base in ((0, 12), (3, -12)):
+                toks += [tk.encode_token(f'<Position {pos}>'),
+                         tk.encode_token(f'<Voice {v}>'),
+                         tk.encode_token(f'<Note_ON {base + iv}>'),
+                         tk.encode_token('<Velocity 4>'),
+                         tk.encode_token('<Duration 4>')]
+
+    out = FG.classify_tokens(toks)
+    bar_figs = out.get('bar_figs', {})
+    assert bar_figs, '未产出 bar_figs'
+
+    # 同一小节内所有 voice 必须是同一织体
+    for bar, vf in bar_figs.items():
+        types = set(vf.values())
+        assert len(types) == 1, (
+            f'bar{bar} 的各 voice 织体不同 {vf} —— 应为全小节统一')
+
+
+def test_func_distinct_field_present():
+    """bar_funcs 必须带 func_distinct（本小节出现了几种功能）。
+
+    `bar_funcs` 是「每小节一个功能」，但实测没有任何曲子满足「一小节
+    一个和弦」（BWV846 平均 2.76，clara_opus17_mv3 平均 3.34）。
+    func_distinct 让语义诚实：1 表示确实是单一功能，>=2 表示
+    bar_funcs 抓到的只是主导功能。
+    """
+    pytest.importorskip('torch')
+    import scripts.annotate_function as AF
+
+    ssf = {
+        'schema_version': 3,
+        'tonic_fields': [[1.0, 0, 0, 0, 1.0, 0, 0, 1.0, 0, 0, 0, 0]],
+        'section_start_bars': [0],
+        'num_bars': 2,
+        'local_fields': {},
+        'beat_fields': {
+            '0': {'0': [1.0, 0, 0, 0, 1.0, 0, 0, 1.0, 0, 0, 0, 0]},
+            '1': {'0': [0.1, 0, 0.8, 0, 0, 0, 0, 1.0, 0, 0.1, 0, 0.7]},
+        },
+    }
+    out = AF.annotate_from_ssf(ssf)
+    for entry in out['bar_funcs']:
+        assert 'func_distinct' in entry, (
+            f"bar_funcs 缺 func_distinct: {entry}")
+        assert isinstance(entry['func_distinct'], int)
+        assert entry['func_distinct'] >= 0
+
+
+def test_block_requires_majority_chord_positions():
+    """block 判据必须按比例，不能「存在即真」。
+
+    原判据是「窗口内任意一小节有 >=3 音同 position 就判 block」。合并
+    所有 voice 后太容易命中 —— BWV846 全曲 34 小节里只有 bar31-33 有
+    柱式和弦，却让整个 4 小节窗口都被标成 block。
+    """
+    pytest.importorskip('torch')
+    import scripts.generate_fig as FG
+
+    FG._init_constants()
+
+    # 分解和弦：每个 position 只有 1 个音 → 不该判 block
+    # （position 0..15 各一个音，音高循环 0/4/7/12）
+    arpeggio = [[(iv % 12, pos) for pos, iv in enumerate(
+        [0, 4, 7, 12] * 4)]]
+    assert FG.classify_window(arpeggio, 4) != FG.FIG_BLOCK, (
+        f'纯分解和弦被误判 block: '
+        f'{FG.classify_window(arpeggio, 4)}')
+
+    # 柱式和弦：每个 position 有 3 个音 → 应判 block
+    block = [[(iv, pos) for pos in range(8) for iv in (0, 4, 7)]]
+    assert FG.classify_window(block, 4) == FG.FIG_BLOCK, (
+        f'柱式和弦未被判 block: {FG.classify_window(block, 4)}')
