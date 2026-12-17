@@ -279,9 +279,17 @@ def _viterbi_segmentation(signal: np.ndarray,
                 dp[i] = score
                 back[i] = j
 
-    # 末段不要求在 n-1 处有边界：取所有可达边界里分数最高的作为终点。
-    # 平局时 np.argmax 取最小下标 → 倾向更少的边界。
+    # v0.4.2-fix36: 末段也必须满足 min_bars。
+    #
+    # 原先「末段不要求在 n-1 处有边界，取所有可达边界里分数最高的作为
+    # 终点」——最后一个边界离 n-1 可以只有 1 小节。实测 clara_polonaise3
+    # 的末段只有 1 小节、bach_bwv846 也是 1 小节、clara_opus17_mv3 有
+    # 4 小节的段（MIN_SECTION_BARS=6）。
+    #
+    # 现在强制：选作终点的边界 i 必须满足 `n - i >= min_bars`（即末段
+    # 至少 min_bars 小节）。
     reachable = np.nonzero(np.isfinite(dp))[0]
+    reachable = reachable[(n - reachable) >= min_bars]
     if reachable.size == 0:
         return np.zeros(n, dtype=np.int32)
     i = int(reachable[np.argmax(dp[reachable])])

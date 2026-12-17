@@ -343,7 +343,6 @@ def process_file(fpath: str) -> dict:
     n_pos = 0
 
     # F5: Duration 越界
-    cum_dur = 0
     overflows = 0
     total_durations = 0
 
@@ -368,7 +367,6 @@ def process_file(fpath: str) -> dict:
         # ── Bar ──
         if tid == _BAR_ID:
             n_bars += 1
-            cum_dur = 0
 
         # ── Position ──
         elif _POS_MIN <= tid <= _POS_MAX:
@@ -392,9 +390,22 @@ def process_file(fpath: str) -> dict:
             # v0.4.2-fix20: 溢出判断必须用小节容量，不是词表上界。
             # 4/4 恰好是 16、6/4 是 24、4/2 是 32 —— 拿 grid_size 当容量
             # 只有在 4/4 上碰巧正确。
-            if cum_dur + dur_val > _bar_capacity_limit:
+            # v0.4.2-fix36: 溢出判定用 `position + dur`，不是累加。
+            #
+            # `<Duration>` 是**从当前 Position 起算**的音符时值（见
+            # converter.py: `dur` 就是该音的时值长度），所以「是否越过
+            # 小节线」应为 `current_pos + dur > 小节容量`。
+            #
+            # 修复前是全局 `cum_dur += dur` —— 跨声部跨 Position 一路累加，
+            # 4 个声部各满 16 帧后累加到 64，必然超过 16 的容量。实测 6 首
+            # 真实钢琴曲 overflow_rate 全在 67%~90%，**100% 被 reject**。
+            #
+            # 即使改成「按声部累加」，真实多声部钢琴谱里同一 voice 也会
+            # 叠加（如 Voice 3 在 Position 0 响 8 帧、Position 8 又起一个
+            # dur=8 的音），仍会误判。改用 pos 后 bach_bwv846 溢出 0/729。
+            _cap = _bar_capacity_limit
+            if current_pos >= 0 and current_pos + dur_val > _cap:
                 overflows += 1
-            cum_dur += dur_val
             dur_values.append(dur_val)
             if current_voice >= 0:
                 voice_durs[current_voice].append(dur_val)

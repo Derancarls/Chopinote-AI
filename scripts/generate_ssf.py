@@ -1047,8 +1047,21 @@ def main():
 
     from chopinote_dataset.lmdb_store import LMDBStore
 
-    PENDING_FILE = '/root/autodl-tmp/ssf_pending.txt'
-    DONE_FILE = '/root/autodl-tmp/ssf_done.txt'
+    # v0.4.2-fix36: 进度文件目录可配置。
+    #
+    # 原先硬编码 `/root/autodl-tmp/` —— 该目录在非 AutoDL 环境（CI、本地
+    # 开发、容器）不存在，且 `/root` 下往往无权创建子目录，导致脚本在
+    # 写进度文件时直接 PermissionError 退出。
+    # 现在优先用环境变量，否则退回 LMDB 同级的 `.progress/` 目录。
+    _prog_dir = os.environ.get('CHOPINOTE_PROGRESS_DIR') or os.path.join(
+        os.path.dirname(os.path.abspath(args.lmdb_path)), '.progress')
+    try:
+        os.makedirs(_prog_dir, exist_ok=True)
+    except OSError:
+        _prog_dir = os.path.join('/tmp', 'chopinote_progress')
+        os.makedirs(_prog_dir, exist_ok=True)
+    PENDING_FILE = os.path.join(_prog_dir, 'ssf_pending.txt')
+    DONE_FILE = os.path.join(_prog_dir, 'ssf_done.txt')
 
     # ── Phase 1: 获取待处理列表 (进度文件优先, 避免重复扫描 LMDB) ──
     print("[Phase 1] 获取待处理列表...", flush=True)

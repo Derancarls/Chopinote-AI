@@ -279,8 +279,17 @@ def main():
 
     from chopinote_dataset.lmdb_store import LMDBStore
 
-    PENDING_FILE = '/root/autodl-tmp/func_pending.txt'
-    DONE_FILE = '/root/autodl-tmp/func_done.txt'
+    # v0.4.2-fix36: 进度文件目录可配置（原先硬编码 /root/autodl-tmp，
+    # 在非 AutoDL 环境不存在且无权创建子目录）。
+    _prog_dir = os.environ.get('CHOPINOTE_PROGRESS_DIR') or os.path.join(
+        os.path.dirname(os.path.abspath(args.lmdb_path)), '.progress')
+    try:
+        os.makedirs(_prog_dir, exist_ok=True)
+    except OSError:
+        _prog_dir = os.path.join('/tmp', 'chopinote_progress')
+        os.makedirs(_prog_dir, exist_ok=True)
+    PENDING_FILE = os.path.join(_prog_dir, 'func_pending.txt')
+    DONE_FILE = os.path.join(_prog_dir, 'func_done.txt')
 
     # ── Phase 1: 获取待处理列表 ──
     print("[Phase 1] 获取待处理列表...", flush=True)
