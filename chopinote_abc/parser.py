@@ -279,9 +279,16 @@ def _extract_programs(parts: list) -> list[int]:
 
 
 def _get_time_signatures(part: music21.stream.Part) -> dict[int, tuple]:
-    """获取小节号 -> 拍号的映射。"""
+    """获取小节号 -> 拍号的映射。
+
+    v0.4.3: 必须用 ``flatten()`` 递归取 —— music21 10.x 的
+    ``getElementsByClass`` **不递归**，而 TimeSignature 在 Measure 内部，
+    所以 `part.getElementsByClass(TimeSignature)` 返回 0 个 → 拍号永远
+    停在默认 (4,4)。实测 bwv846 4/4、op1n3 3/4、h186 4/4 都被解析成
+    4/4，导致 bench 的 L4 ``time_sig_match`` 恒为真。
+    """
     result = {}
-    for ts in part.getElementsByClass(music21.meter.TimeSignature):
+    for ts in part.flatten().getElementsByClass(music21.meter.TimeSignature):
         m = ts.measureNumber
         if m is not None:
             result[m] = (ts.numerator, ts.denominator)
@@ -289,15 +296,32 @@ def _get_time_signatures(part: music21.stream.Part) -> dict[int, tuple]:
 
 
 def _get_key_signatures(part: music21.stream.Part) -> dict[int, tuple]:
-    """获取小节号 -> (调性名称, fifths, mode) 的映射。"""
+    """获取小节号 -> (调性名称, fifths, mode) 的映射。
+
+    v0.4.3: 同 `_get_time_signatures`，用 ``flatten()`` 递归取。
+    此前调号永远返回默认 'C_major'，导致 bench 的 L4 ``key_match`` 恒为真。
+    """
     result = {}
-    for ks in part.getElementsByClass(music21.key.KeySignature):
+    for ks in part.flatten().getElementsByClass(music21.key.KeySignature):
         m = ks.measureNumber
         if m is not None:
             # 转为调性名称
-            key_obj = ks.asKey()
-            name = key_obj.tonicPitchName  # "C", "G", "F#", ...
-            mode = 'major' if key_obj.mode == 'major' else 'minor'
+            #
+            # v0.4.3:
+            #   1. music21 10.x 里 Key 没有 tonicPitchName 属性（旧版才有）
+            #   2. `KeySignature.asKey()` 对 0 个升号永远返回 C major ——
+            #      关系小调（如 a minor，0 升号）会被解析成 C major。
+            #      music21 解析带 <mode>minor</mode> 的文件时，返回的其实是
+            #      **Key** 对象（KeySignature 的子类），直接带正确的
+            #      tonic/mode，优先取它。
+            if isinstance(ks, music21.key.Key):
+                key_obj = ks
+            else:
+                key_obj = ks.asKey()
+            tonic_obj = getattr(key_obj, 'tonic', None)
+            name = (getattr(tonic_obj, 'name', None)
+                    or str(tonic_obj) or 'C')
+            mode = 'major' if getattr(key_obj, 'mode', 'major') == 'major' else 'minor'
             # 显示完整调名如 "C major", "A minor"
             full_name = f"{name}_{mode}"
             result[m] = (full_name, ks.sharps, mode)

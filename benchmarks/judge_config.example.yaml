@@ -1,0 +1,31 @@
+# Chopinote Bench — LLM 裁判配置示例
+#
+# 复制为 judge_config.yaml 并填入 provider（默认已可用，只需设置环境变量）。
+# API key 只从环境变量读，不要写进本文件或任何代码。
+#
+#   export DEEPSEEK_API_KEY=sk-...
+#   python -m chopinote_bench evaluate ... --judge-config judge_config.yaml
+
+providers:
+  - name: deepseek
+    type: openai_compatible
+    base_url: https://api.deepseek.com/v1
+    chat_path: /chat/completions
+    model: deepseek-chat
+    api_key_env: DEEPSEEK_API_KEY
+    temperature: 0.0
+    max_tokens: 512
+    timeout_s: 60
+    max_retries: 2
+
+# 加更多裁判（多 provider 会汇总，并报告裁判间一致率）：
+#  - name: some-other
+#    type: openai_compatible
+#    base_url: https://api.example.com/v1
+#    chat_path: /chat/completions
+#    model: some-model
+#    api_key_env: SOME_OTHER_API_KEY
+#    temperature: 0.0
+#    max_tokens: 512
+#    timeout_s: 60
+#    max_retries: 2

@@ -23,7 +23,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install pytest pyyaml
       - name: Byte-compile every module
-        run: python -m compileall -q chopinote_model chopinote_dataset chopinote_abc chopinote_cli scripts tests
+        run: python -m compileall -q chopinote_model chopinote_dataset chopinote_abc chopinote_cli chopinote_bench scripts tests
       # Default-value contract: one truth table (tests/test_defaults_contract.py)
       # so a grid_size / vocab / bucket change fails loudly here instead of
       # leaving five sources of truth to drift apart by hand. This is the check
@@ -31,6 +31,13 @@ jobs:
       - name: Contract tests (schema + tokens + defaults)
         run: |
           python -m pytest tests/test_contracts.py tests/test_defaults_contract.py -q
+      # Chopinote Bench pure-Python tests: no music21 / numpy needed, so they
+      # also run on the bare-Python contracts job (seeds/protocol/report/judge
+      # logic is where silent scoring bugs would hide).
+      - name: Chopinote Bench pure-Python tests
+        run: |
+          python -m pytest tests/test_bench_seeds.py tests/test_bench_protocol.py \
+            tests/test_bench_report.py tests/test_bench_judge.py -q
 
   # Full suite. CUDA-gated tests skip themselves; nothing here needs a GPU.
   full:

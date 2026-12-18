@@ -330,7 +330,30 @@ chopin checkpoints/step_N.pt input.musicxml -n 5
 
 # Custom config with style preset
 chopin checkpoints/step_N.pt input.musicxml --config my_cfg.yaml --max-bars 64
+
+# Benchmark: offline end-to-end demo (synthetic seeds + baselines + report)
+python -m chopinote_bench demo --out /tmp/bench-demo --n-seeds 8
 ```
+
+---
+
+## Benchmark — Chopinote Bench
+
+**A model-agnostic, multi-dimensional, reproducible benchmark for symbolic music
+continuation.** All public metrics are defined on the **MusicXML score layer** —
+they do not depend on the REMI tokenizer or any model internals, so any system
+that emits MusicXML can submit.
+
+- **Multi-dimensional, never a single score**: L1 legality (hard gate) /
+  L2 distribution fidelity (JS divergence + discriminative AUC) /
+  L3 theory rules / L4 seed relationship / L5 LLM-as-Judge
+- **Reproducible**: deterministic seed sampling (version + salt + sha256),
+  sampling params and code commit recorded in every submission
+- **Honest**: missing reference corpus → `available: false`; failed samples are
+  reported as a failure rate, never folded into the mean as zeros
+
+See [`chopinote_bench/README.md`](chopinote_bench/README.md) for the protocol,
+metric definitions and CLI; data assets live under [`benchmarks/`](benchmarks/README.md).
 
 ---
 

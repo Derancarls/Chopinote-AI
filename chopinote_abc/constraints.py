@@ -435,6 +435,9 @@ def _key_to_tonic(key_name: str) -> int | None:
         'E': 4, 'Fb': 4, 'F': 5, 'F#': 6, 'Gb': 6,
         'G': 7, 'G#': 8, 'Ab': 8, 'A': 9, 'A#': 10, 'Bb': 10,
         'B': 11, 'Cb': 11,
+        # v0.4.3: music21 的降号写法是 `-`（`E-` = Eb、`A-` = Ab）。
+        # 此前不认识 → 返回 None → 导音检查在降号调上静默跳过。
+        'C-': 11, 'D-': 1, 'E-': 3, 'F-': 4, 'G-': 6, 'A-': 8, 'B-': 10,
     }
     return key_map.get(name)
 

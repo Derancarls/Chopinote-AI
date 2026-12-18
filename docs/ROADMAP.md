@@ -2,9 +2,11 @@
 
 > 已实现功能按版本号记录。Y 增量为大版本（架构/能力升级），Z 增量为小版本（优化/修复）。
 >
-> **当前状态 (2026-12-17)**：`v0.3.4` 是当前稳定代码基线，`v0.4.2` 为当前版本。
+> **当前状态 (2026-12-18)**：`v0.3.4` 是当前稳定代码基线，`v0.4.3` 为当前版本。
 >
 > **v0.4.2 系列最新进度：fix1~fix43**。fix36~fix43 聚焦**数据标注质量与普适性**（详见 [v0.4.2-fix36~fix43](#v042-fix36fix43--数据标注质量与普适性已实施)）。
+>
+> **v0.4.3**：Chopinote Bench 公开评测（模型无关、多维、可复现的续写评测）。
 >
 > **v0.4.2 系列**（已完成，fix1~fix43）：fix1 修空槽凭空生成 Rest 的时值抢占；fix2 把 position 固定为十六分音符、grid 扩到 32，14 个拍号全部不再截断（vocab 606，语料需重标注）；fix3 修 position clamp 与 dramatic_curve 作用域；fix4/fix5 同步规范文件与测试的过时词表、修 converter 默认值断言；fix6 按全局一致性审查修 8 项并新增默认值契约测试；fix7 修四声部拆分的手别归属（单音不再一律 V0）；**fix8 预留和声色彩空间接口（零参数增量，旧 checkpoint 兼容）**；**fix9~fix11 把 SSF 改为因果累积滑动场**（三粒度 × 12 = 36 维，消除训练期信息泄露，训练/推理 parity 已验证）；fix12 完成 SSF 变化率 Δ 的无模型特征验证（推荐 lag=4）；**fix13 打通 AffectCalculator 的 12 个死参数**（此前 13 个里只有 temperature 生效）；**fix14 修动机变形按「段 × 段内阶段」规划**（此前 bar_in_section 写死 0 导致 5 策略表被完全绕过）；fix15 修掉 CI 连续三次红的 music21 依赖并完成全局一致性审查；**fix17 接上 B1 乐理硬约束**（此前 7 个字段填充点全为 0，平行五度/声部交叉/极端跳跃形同虚设）；**fix18 修 B2 自适应调节链路**（adjustments 恒为空）；**fix19 修 diversity 恒为 0.3**；**fix20 修两个数据标注脚本的 grid 16→32 遗留**（Position 只覆盖一半、把力度记号当成反复/跳转记号）；**fix21 修 SSF 三个缺陷**（转调后主音未换算、TonicField 不按段重置、缓存 key 只取头尾导致碰撞）；**fix22 补齐 SSF 测试盲区并把 O(T·N) 遍历优化为二分查找**（64 小节 2.51s → 1.03s）；**fix23 新增增量式 SSF 计算**（2048 token 逐步生成 203s → 0.61s，331x，但真实复杂度是 O(T·N) 而非 O(T)，已诚实标注）；**fix25/26 修 GPT 审查发现的 7 项**（段落侧信道未接、消融开关全失效、GPU-CPU 同步、缓存无界、变拍号、评分失败伪装、B1 音域死字段）；**fix27 深度审查修 3 个顺序 bug + 2 个热路径性能问题**（乐理约束被 clear 清空→从未生效、音域约束有 1 token 延迟、program 不更新、热路径 121 次 encode→缓存+索引赋值）。
 > **fix36~fix43 数据标注质量与普适性**：fix36 新增一键 e2e 管线并修 3 个管线 bug（复杂度分类的 duration_overflow 全局累加、Viterbi 末段无长度约束、进度文件路径硬编码）；fix37 修织体判据（alberti/stride/waltz）与功能模板（扩展为调内各级和弦）；fix38 拍号感知强拍 + 织体改全小节分类 + bar 级补 `func_distinct`；fix39 C 层常量指标（syncopation 统计错对象）与 PAC 误报；fix40 关系小调主音 + 小调和弦模板；fix41 IAC 判据；**fix42/fix43 把在 6 首上标定的参数改为普适方案**（移除过拟合的调外音级规则、平局检测、`calibrate_from_corpus` / `calibrate_markov_from_corpus` 自校准，验证规模从 6 首扩到 111 首）。
@@ -28,6 +30,7 @@
   - [v0.4.x 系列](#v04x-系列--推理链路与-abc-闭环修复)
   - [v0.4.2 系列](#v042-系列--拍号容量解耦因果-ssf情感接线与一致性修复)
     - [fix36~fix43 数据标注质量与普适性](#v042-fix36fix43--数据标注质量与普适性已实施)
+  - [v0.4.3 系列](#v043-系列--chopinote-bench-公开评测)
 - [待实施](#待实施)
 - [附录](#附录)
 
@@ -2565,6 +2568,84 @@ ModuleNotFoundError: No module named 'music21'
 验证：**392 passed / 45 skipped**（+6）；CI contracts 环境 22 passed；
 `compileall` 全通过。6 个失败仍仅因本地缺 `tensorboard`。
 
+---
+
+## v0.4.3 系列 — Chopinote Bench 公开评测
+
+### v0.4.3 — Chopinote Bench 公开评测（已实施）
+
+新增**模型无关、多维、可复现**的符号音乐续写公开评测，包在
+`chopinote_bench/`，数据资产在 `benchmarks/`。v1 只做续写任务。
+
+#### 设计决策
+
+| # | 决策 | 落地 |
+|---|---|---|
+| 1 | 公开领域 + 随机生成 seed；评测随机抽 | 合成 seed 生成器 + PD 导入工具；**seed 采集后补** |
+| 2 | 命名 Chopinote Bench | 包 `chopinote_bench`，CLI `chopinote-bench` |
+| 3 | 暂只用 DeepSeek，支持多 LLM | 配置化 provider 列表，OpenAI-compatible 客户端（stdlib urllib） |
+| 4 | 多维报告，不合成单一总分 | L1~L5 各成一节；report 中**没有** total_score |
+| 5 | 保留 token 层指标 | 现有 `chopinote_abc.metrics` 不动；只作可选 internal 诊断 |
+
+#### 指标体系（全部在 MusicXML 乐谱层，与 tokenizer 无关）
+
+| 层 | 指标 |
+|---|---|
+| **L1 合法性**（硬门槛） | bars_exact / has_notes / pitch_range(21-108) / voice_count(≤4) / time_capacity |
+| **L2 分布保真度** | 逐特征 JS 散度 + **判别性 AUC**（纯 numpy 逻辑回归 + 5 折 CV；越接近 0.5 越难区分）；基线 = 真实 vs 真实 |
+| **L3 乐理规则** | 平行五度/八度、声部交叉/间距、导音解决（复用 `chopinote_abc.constraints`）+ 结尾终止式 |
+| **L4 续写关系** | 调性/拍号一致、seed vs 续写 JS、密度比、动机/轮廓 3-gram 复现 |
+| **L5 LLM 裁判** | 5 维绝对分（1–5）+ 成对比较（vs 真实，A/B 双向）+ 效度检验 |
+
+#### 裁判效度检验
+
+正负对照（真实 vs 故意破坏：随机改音/截断/平行五度）、交换一致、盲辨准确率、
+裁判间一致。阈值默认 `control_accuracy>=0.75`、`swap_consistency>=0.75`
+（**临时值，需在真实 seed 上重新校准**）。测试用 FakeClient，**不发真实网络请求**。
+
+#### 同时修复的两个 parser 潜伏 bug（bench 暴露的）
+
+| # | 缺陷 | 修复 |
+|---|------|------|
+| 1 | **`part.getElementsByClass` 不递归**（music21 10.x）：TimeSignature / KeySignature 在 Measure 内 → 返回 0 个 → 拍号永远默认 4/4、调号永远默认 C major | 改用 `part.flatten().getElementsByClass(...)`；实测 bwv846 4/4、op1n3 3/4、h186 A major 全部正确 |
+| 2 | `KeySignature.asKey().tonicPitchName` 在 music21 10.x 已移除；且 `asKey()` 对 0 升号永远返回 C major（关系小调丢失） | 优先读 `Key` 对象自身的 `tonic.name` / `mode`（music21 解析 `<mode>minor</mode>` 时返回 `Key`） |
+
+顺带修 `_key_to_tonic` 不识别 music21 的降号写法（`E-` = Eb、`A-` = Ab）——
+此前降号调上导音检查静默跳过。
+
+#### 验证
+
+- 新增 bench 测试：seeds 11 / protocol 13 / report 10 / metrics 28 /
+  synthetic 13 / notation 14 / judge 32 / demo_e2e 6（共 127）
+- 全量 **677 passed / 45 skipped / 0 failed**（原有 550 + 新增 127，无回归）
+- contracts job 模拟（屏蔽 music21）：60 passed / 6 skipped（纯 Python 用例可跑）
+- `chopinote-bench demo --out /tmp/bench-demo` 离线跑通（合成 seed → 基线 → 报告）
+- L5 无 key 时 `available:false, reason:"missing_api_key"`（不伪造分数）
+
+#### 边界（v1 明确不做）
+
+- 真实 PD seed 采集与许可核查（只提供 `seeds import-pd` 导入工具）
+- 生成/修复/风格变换任务（后续迭代）
+- 在线榜单站点（只产出报告与提交校验）
+- 乐句边界终止式检测、不协和音解决率（v1.1 再评估）
+- CI 中不真实调用 LLM API
+
+#### 新增文件
+
+```
+chopinote_bench/           # 15 个模块 + metrics/ + judge/
+benchmarks/                # README / seeds/README / judge_config.example.yaml
+tests/test_bench_*.py      # 8 个测试文件
+```
+
+修改：`pyproject.toml`（包注册 + `chopinote-bench` 入口）、
+`.github/workflows/tests.yml`（compileall 加 chopinote_bench）、
+`.gitignore`（seed 入库例外 + hidden/cache/results 忽略）、
+`chopinote_abc/parser.py`（拍号/调号递归提取 + Key 优先）、
+`chopinote_abc/constraints.py`（降号映射）。
+
+---
+
 ## 待实施
 
 ### Voice 槽由模型自主生成（方向 A，未排期）
@@ -2653,7 +2734,7 @@ ModuleNotFoundError: No module named 'music21'
 ### 当前状态 (2026-12-17)
 
 - **稳定代码基线**: `v0.3.4` / `6cfa7c2a`
-- **当前版本**: `v0.4.2`（最新 `v0.4.2-fix43`）
+- **当前版本**: `v0.4.3`（Chopinote Bench 公开评测）
 - **v0.4.0-fix1**: 推理 Tensor 契约、KV cache、Tonic 渲染、SSF/功能/声部/段落侧信道、ABC bar 统计与反馈、checkpoint 安全加载已修复
 - **数据**: 沿用 v0.3.4 的 1,605,578 token 文件记录；本地不重新认定历史数据处理结果
 - **训练**: v0.3.4 正式课程训练尚未启动；当前验证只覆盖 CPU 微型模型和单元/集成测试

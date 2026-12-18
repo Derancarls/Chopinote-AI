@@ -80,3 +80,16 @@ experiments/results/
 
 # RL 奖励运行日志（chopinote_abc.write_reward_log 产出，持续累积）
 rewards/
+
+# Chopinote Bench —— seed 库要入库（公开资产），其余产物不入库
+!benchmarks/seeds/**/*.musicxml
+!benchmarks/seeds/**/*.jsonl
+!benchmarks/seeds/**/*.md
+!benchmarks/seeds/**/LICENSE
+!benchmarks/seeds/**/ATTRIBUTION.md
+
+# Bench 隐藏测试集 / 裁判缓存 / 运行产物
+benchmarks/hidden/
+benchmarks/.cache/
+benchmarks/results/
+benchmarks/**/__pycache__/
