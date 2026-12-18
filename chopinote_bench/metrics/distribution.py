@@ -17,8 +17,12 @@ from ..features import (
     extract_piece_features,
     feature_js,
     feature_matrix,
+    histogram_overlap,
+    js_divergence,
 )
 from . import auc as AUC
+from . import fmd as FMD
+from . import transitions as TRANS
 
 MIN_PER_CLASS = 10      # 每类最少样本数（少于则 AUC 标 null + reason）
 MIN_TOTAL = 40          # 总样本下限
@@ -29,12 +33,14 @@ def build_reference_features(scores: list) -> list[dict]:
 
 
 def evaluate_distribution(generated_scores: list,
-                          reference_scores: list | None) -> dict:
+                          reference_scores: list | None,
+                          embedding_provider=None) -> dict:
     """计算 L2。
 
     Args:
         generated_scores: 通过 L1 的续写乐谱列表
         reference_scores: 真实参考乐谱列表（None = 无参考）
+        embedding_provider: 可选 FMD 嵌入提供者（None → FMD 不可用）
     """
     if not generated_scores:
         return {"available": False, "reason": "no_generated_samples"}
@@ -86,6 +92,34 @@ def evaluate_distribution(generated_scores: list,
         except ImportError:
             baseline_auc = None
 
+    # ── 转移矩阵 JS（12×12 音级 / 时值）──
+    gen_pc_mats = [TRANS.pitch_class_transition_matrix(s)
+                   for s in generated_scores]
+    ref_pc_mats = [TRANS.pitch_class_transition_matrix(s)
+                   for s in reference_scores]
+    gen_dur_mats = [TRANS.duration_transition_matrix(s)
+                    for s in generated_scores]
+    ref_dur_mats = [TRANS.duration_transition_matrix(s)
+                    for s in reference_scores]
+    pc_transition_js = round(js_divergence(
+        TRANS.flatten_matrix(TRANS.aggregate_matrix(gen_pc_mats)),
+        TRANS.flatten_matrix(TRANS.aggregate_matrix(ref_pc_mats))), 6)
+    duration_transition_js = round(js_divergence(
+        TRANS.flatten_matrix(TRANS.aggregate_matrix(gen_dur_mats)),
+        TRANS.flatten_matrix(TRANS.aggregate_matrix(ref_dur_mats))), 6)
+
+    # ── PD/DD 分布重叠面积（与 JS 互补，[0,1] 可读作相似度）──
+    pitch_distribution_overlap = round(histogram_overlap(
+        gen_agg.get("pitch_class_hist") or [],
+        ref_agg.get("pitch_class_hist") or []), 6)
+    duration_distribution_overlap = round(histogram_overlap(
+        gen_agg.get("duration_hist") or [],
+        ref_agg.get("duration_hist") or []), 6)
+
+    # ── 可选 FMD（无 embedding provider → available:false）──
+    fmd_result = FMD.evaluate_fmd(generated_scores, reference_scores,
+                                  embedding_provider=embedding_provider)
+
     return {
         "available": True,
         "feature_js": js,
@@ -96,6 +130,11 @@ def evaluate_distribution(generated_scores: list,
         "auc_reason": auc_reason,
         "indistinguishability": AUC.indistinguishability(auc_value),
         "auc_baseline_real_vs_real": baseline_auc,
+        "pc_transition_js": pc_transition_js,
+        "duration_transition_js": duration_transition_js,
+        "pitch_distribution_overlap": pitch_distribution_overlap,
+        "duration_distribution_overlap": duration_distribution_overlap,
+        "fmd": fmd_result,
         "n_generated": n_pos,
         "n_reference": n_neg,
         "generated_profile": _profile(gen_agg),

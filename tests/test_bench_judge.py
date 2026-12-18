@@ -210,7 +210,7 @@ def test_pool_uses_cache(tmp_path):
 
 
 def _make_score(pitches=(60, 64, 67, 72)):
-    from chopinote_abc.parser import Measure, Note, Score
+    from chopinote_bench.ir import Measure, Note, Score
 
     m = Measure(number=1, time_signature=(4, 4), key_signature="C_major",
                 key_fifths=0, mode="major")

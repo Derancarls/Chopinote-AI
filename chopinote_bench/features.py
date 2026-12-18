@@ -211,6 +211,22 @@ def js_divergence(p: list[float], q: list[float], eps: float = 1e-12) -> float:
     return max(0.0, min(1.0, val))
 
 
+def histogram_overlap(p: list[float], q: list[float]) -> float:
+    """两条直方图的重叠面积（``Σ min(p_i, q_i)``，都在 [0,1]）。
+
+    与 JS 散度互补：重叠面积可读作「相似度」（1 = 完全相同，0 = 完全不重叠），
+    参考 smg_metric 的 PD/DD 指标（Pitch/Duration Distribution similarity）。
+    """
+    n = min(len(p), len(q))
+    if n == 0:
+        return 0.0
+    pv = _normalize([float(p[i]) for i in range(n)])
+    qv = _normalize([float(q[i]) for i in range(n)])
+    if sum(pv) == 0 and sum(qv) == 0:
+        return 0.0
+    return max(0.0, min(1.0, sum(min(pv[i], qv[i]) for i in range(n))))
+
+
 def feature_js(generated: dict, reference: dict) -> dict:
     """两套聚合特征的逐项 JS 散度 + 均值。"""
     out = {}

@@ -4,6 +4,9 @@
 
 - **模型无关**：公开指标全部在 **MusicXML 乐谱层** 定义，不依赖 REMI tokenizer
   或任何模型内部。任何产出 MusicXML 续写的系统都能提交。
+- **自包含**：bench 不 import 本仓库其他包（`chopinote_abc` / `chopinote_model` /
+  `chopinote_dataset`），也不读仓库内数据路径。只依赖 `music21`（+ 可选 `numpy`
+  用于 AUC）。第三方 `pip install -r chopinote_bench/requirements.txt` 即可使用。
 - **多维**：L1 合法性 / L2 分布保真度 / L3 乐理规则 / L4 与 seed 的关系 /
   L5 LLM 裁判。**不合成单一总分**。
 - **可复现**：seed 快照哈希（确定性抽样）、采样参数、代码 commit 全部写入
@@ -34,7 +37,7 @@ submission/
 
 ```json
 {
-  "benchmark_version": "v1.0",
+  "benchmark_version": "v1.1",
   "seeds_snapshot": "<snapshot_sha256>",
   "selection_salt": "<salt>",
   "model": "chopinote-your-model",
@@ -53,13 +56,44 @@ submission/
 | 层 | 内容 | 说明 |
 |---|---|---|
 | **L1 合法性** | bars_exact / has_notes / pitch_range / voice_count / time_capacity | **硬门槛**：任一失败即 FAIL，不进 L2–L4 均值，只计入失败率 |
-| **L2 分布保真度** | 逐特征 JS 散度 + **判别性 AUC** | AUC 越接近 0.5 越难与真实区分（模型无关、无法靠调参作弊）；基线 = 真实 vs 真实 |
-| **L3 乐理规则** | 平行五度/八度、声部交叉/间距、导音解决、结尾终止式 | 复用 `chopinote_abc.constraints` 的 Score 级规则；**规则失败不崩整场** |
-| **L4 续写关系** | 调性/拍号一致、seed vs 续写 JS、密度比、动机/轮廓 3-gram 复现 | 逐 (seed, 续写) 对计算 |
-| **L5 LLM 裁判** | 5 维绝对分（1–5）+ 成对比较（vs 真实，A/B 双向）+ 效度检验 | 默认 DeepSeek，支持多 provider；无 key → `available:false` |
+| **L2 分布保真度** | 逐特征 JS 散度 + **判别性 AUC**；12×12 音级/时值转移矩阵 JS；PD/DD 分布重叠；可选 FMD | AUC 越接近 0.5 越难与真实区分（模型无关、无法靠调参作弊）；基线 = 真实 vs 真实 |
+| **L3 乐理规则** | 平行五度/八度、声部交叉/间距、导音解决、结尾终止式；**和声稳定性 / 调性稳定性 / 动机多样性** 三子块 | bench 自有规则（`theory_rules.py`，自包含）；**规则失败不崩整场** |
+| **L4 续写关系** | 调性/拍号一致、seed vs 续写 JS、密度比、动机/轮廓 3-gram 复现、**感知调性一致率**（K-S 估计） | 逐 (seed, 续写) 对计算 |
+| **L5 LLM 裁判** | 5 维绝对分（1–5）+ 成对比较（vs 真实，A/B 双向）+ 效度检验；**可选多角色/辩论模式** | 默认 DeepSeek，支持多 provider；无 key → `available:false` |
 
 **不做（v1 明确边界）**：乐句边界终止式检测、不协和音解决率（需要更可靠判据，
 留 v1.1 评估）；token 层指标只作内部诊断，不进公开比较。
+
+### 乐理层三子块（v1.1）
+
+L3 在原有规则计数之外，新增三个**客观统计**子块（纯 Python、无 ML、无标定）：
+
+**和声稳定性 `harmony_stability`**（每拍窗口和弦识别，固定低音 tie-break）
+`chord_explainability` / `chord_fit_mean` / `diatonic_chord_rate` /
+`functional_validity` / `harmonic_rhythm_changes_per_bar` /
+`harmonic_rhythm_strong_beat_rate` / `harmonic_rhythm_interval_cv`
+（纯单声部无同时发声 → `available:false, reason:insufficient_polyphony`）
+
+**调性稳定性 `tonal_stability`**（Krumhansl-Schmuckler 模板相关；
+小调音阶 = 自然小调 ∪ 和声小调，避免导音被误判调外）
+`key_confidence` / `key_margin` / `window_key_agreement` /
+`window_tonic_agreement` / `key_signature_agreement` / `in_key_note_rate` /
+`out_of_key_step_rate`（OOK） / `pitch_class_entropy`（PCE） /
+`scale_consistency`（SC） / `pitch_in_scale_rate`（PISR） /
+`modulation_count` / `related_modulation_rate` /
+`window_pc_entropy_beat` / `window_pc_entropy_1bar` / `window_pc_entropy_4bar`
+
+**动机多样性 `motif_diversity`**（4 音滑窗的音程元组为动机类型，移调不变）
+`n_motif_types` / `n_motif_occurrences` / `motif_ttr` /
+`motif_norm_entropy` / `motif_types_per_bar` / `motif_repetition_rate` /
+`motif_long_range_rate` / `motif_mean_recurrence_gap_bars` /
+`motif_transformation_rate` / `longest_repeated_motif_notes`；
+跨样本多样性 `sample_motif_js`（同 seed 的 K 个样本之间）
+
+**参数冻结**（见 `version.py`）：`KEY_WINDOW_BARS=4`、`KEY_WINDOW_MIN_NOTES=8`、
+`MOTIF_N=4`、`MOTIF_MIN_BAR_GAP=4`、`MOTIF_MAX_REPEAT_NOTES=32`、
+`OOK_STEP_QUARTERS=0.25`；拍网格由拍号推导（6/8 一拍=附点四分，强拍见
+`metrics/beatgrid.py`）。
 
 ### 判别性 AUC 怎么读
 
@@ -102,6 +136,17 @@ python -m chopinote_bench judge validate \
 
 # 可选：n-gram 记忆检测
 python -m chopinote_bench audit overlap --submission <提交包> --corpus <语料目录>
+
+# 可选：symbolic fingerprinting 原创性报告（更严谨的记忆检测）
+python -m chopinote_bench audit originality --submission <提交包> --corpus <语料目录>
+
+# 可选：FMD（需提供 module:function 形式的嵌入提供者）
+python -m chopinote_bench evaluate --submission <提交包> --snapshot <快照> \
+  --out <报告目录> --embedding-provider my_pkg.embed:embed_scores
+
+# 可选：多角色/辩论式裁判（成对比较走多角色）
+python -m chopinote_bench evaluate --submission <提交包> --snapshot <快照> \
+  --out <报告目录> --judge-mode debate
 ```
 
 退出码：`0` 成功；`2` 校验错误；`3` 需要裁判但不可用。
@@ -114,7 +159,16 @@ chopinote_bench/
 ├── seeds.py          # manifest 校验、确定性分层抽样、快照哈希（纯 Python）
 ├── protocol.py       # 提交包校验与构造（纯 Python）
 ├── report.py         # mean/std、bootstrap CI、失败率、分层聚合、多维 Markdown
-├── score.py          # 乐谱读取（包装 chopinote_abc.parser，依赖 music21）
+├── ir.py             # bench 自有乐谱 IR（Score/Measure/Note）+ MusicXML 解析
+├── theory_rules.py   # bench 自有乐理规则（平行五度/八度、声部交叉/间距、导音）
+├── metrics/beatgrid.py       # 拍网格（拍号推导）
+├── metrics/chords.py         # 和弦识别 + 和声稳定性
+├── metrics/tonality.py       # K-S 调性 + 调内音 + 转调 + 短窗熵
+├── metrics/motif_metrics.py  # 动机多样性 + 跨样本 JS
+├── metrics/transitions.py    # 12×12 音级/时值转移矩阵
+├── metrics/fmd.py            # 可选 FMD（可插拔 embedding）
+├── judge/debate.py           # 多角色/辩论式裁判
+├── score.py          # 乐谱读取（包装 ir，统一异常 → ScoreParseError）
 ├── features.py       # 乐谱层特征 + JS 散度（纯 Python）
 ├── metrics/          # L1 legality / L2 distribution / auc / L3 theory / L4 continuation
 ├── judge/            # client（urllib）/ prompts / cache / validate / runner
@@ -133,3 +187,9 @@ chopinote_bench/
 3. **样本不足标 null** —— 不用 0/0.5 伪装有效分数
 4. **参考系必须存在** —— 真实续写（上限）、随机合法（地板）、基线模型
 5. **版本冻结** —— v1.0 后改 seed/指标/协议必须升版本；旧版本报告与排名保留
+6. **自包含** —— bench 不 import 本仓库其他包，不读仓库内数据路径；CI 有守卫测试
+   强制（`tests/test_bench_selfcontained.py`）。主体的 parser/规则改动**不会**改变
+   bench 的分数
+7. **与 ABC 引擎 C 层分离** —— C 层的 `total_score`（加权单曲评分）和 token 层指标
+   **绝不进 bench**：bench 只做客观计数/统计（如 per_100_bars、JS、AUC）。两者可以
+   共享乐理原语，但 bench 自己维护一份冻结实现

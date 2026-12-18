@@ -30,7 +30,7 @@ def test_demo_end_to_end(tmp_path):
         assert key in rep, f"报告缺 {key}"
 
     # 版本/快照信息
-    assert rep["meta"]["benchmark_version"] == "v1.0"
+    assert rep["meta"]["benchmark_version"] == "v1.1"
     assert rep["meta"]["seeds_snapshot"]
     assert rep["meta"]["selection_salt"] == "demo"
 
@@ -66,11 +66,35 @@ def test_demo_report_l1_l4_have_content(tmp_path):
     assert l3["available"] is True
     assert "parallel_fifths" in l3
     assert "ending_cadence" in l3
+    # v1.1 乐理层三子块
+    for block in ("harmony_stability", "tonal_stability", "motif_diversity"):
+        assert block in l3, f"L3 缺子块 {block}"
+    h = l3["harmony_stability"]
+    assert h["available"] is True
+    assert "chord_explainability" in h
+    assert "functional_validity" in h
+    t = l3["tonal_stability"]
+    assert t["available"] is True
+    assert "key_confidence" in t
+    assert "out_of_key_step_rate" in t
+    m = l3["motif_diversity"]
+    assert m["available"] is True
+    assert "motif_ttr" in m
+    assert "sample_motif_js" in m
 
     l4 = rep["L4_continuation"]
     assert l4["available"] is True
     assert l4["n_pairs"] == 4
     assert l4["key_match_rate"] is not None
+    assert "perceived_key_match_rate" in l4
+
+    # v1.1 L2 新信号
+    assert "pc_transition_js" in l2
+    assert "duration_transition_js" in l2
+    assert "pitch_distribution_overlap" in l2
+    assert "duration_distribution_overlap" in l2
+    assert l2["fmd"]["available"] is False
+    assert l2["fmd"]["reason"] == "no_embedding_provider"
 
 
 def test_bad_file_counts_as_failure_not_zero(tmp_path):
@@ -111,7 +135,7 @@ def test_validation_error_on_broken_submission(tmp_path):
 
     out = tmp_path / "bad"
     entries = SYN.build_synthetic_library(out / "seeds", n=2, seed="bad")
-    snap = sample_seeds(entries, "v1.0", "bad", n=2)
+    snap = sample_seeds(entries, "v1.1", "bad", n=2)
     write_snapshot(snap, out / "snapshot.json")
     src = out / "x.musicxml"
     SYN.write_musicxml(SYN.generate_continuation("syn_0000", SYN.SeedSpec()), src)

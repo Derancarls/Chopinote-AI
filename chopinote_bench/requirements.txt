@@ -1,0 +1,15 @@
+# Chopinote Bench 的**独立**运行依赖。
+#
+# bench 是公开评测标准，必须能脱离主体仓库运行：
+#   pip install -r chopinote_bench/requirements.txt
+# 不需要 chopinote_model / chopinote_dataset / chopinote_abc，也不需要 torch。
+#
+# 各依赖的用途：
+#   music21  — MusicXML 解析（bench 用第三方库，不是本仓库代码）
+#   numpy    — 只有 L2 的判别性 AUC 需要；其余指标是纯 Python。
+#              不装 numpy 时 bench 仍能跑，AUC 会标 available:false + reason。
+music21>=9.9
+numpy>=1.26
+
+# 开发/测试（可选）：
+#   pytest>=8.0

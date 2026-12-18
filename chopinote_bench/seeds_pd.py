@@ -53,7 +53,7 @@ def _is_piano_solo(m21_score) -> bool:
 
 
 def _describe(score) -> dict:
-    """从 chopinote_abc.parser.Score 抽 strata（key/mode/ts）。"""
+    """从 bench 的 ``Score`` IR 抽 strata（key/mode/ts）。"""
     from .metrics.theory import _is_minor_key, _tonic_pc_of
     ts = getattr(score.measures[0], "time_signature", (4, 4)) if score.measures else (4, 4)
     key = "C"

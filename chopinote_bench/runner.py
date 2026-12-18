@@ -118,7 +118,9 @@ def evaluate_submission(submission_dir: str | Path,
                         max_judge_calls: int = 0,
                         out_dir: str | Path | None = None,
                         internal: bool = False,
-                        k_samples: int | None = None) -> dict:
+                        k_samples: int | None = None,
+                        embedding_provider=None,
+                        judge_mode: str = "single") -> dict:
     """跑完整评测并写报告。返回 report dict。"""
     from .score import ScoreParseError, load_score
 
@@ -169,13 +171,24 @@ def evaluate_submission(submission_dir: str | Path,
     reference_scores = _load_reference_scores(reference_manifest,
                                               reference_corpus)
     gen_scores = [p["score"] for p in parsed]
-    l2 = L2_DIST.evaluate_distribution(gen_scores, reference_scores)
+    l2 = L2_DIST.evaluate_distribution(gen_scores, reference_scores,
+                                       embedding_provider=embedding_provider)
 
     # ── L3 ──
     theory_results = [L3_THEORY.evaluate_theory_rules(p["score"])
                       for p in parsed]
     total_bars = L3_THEORY.count_bars(gen_scores)
-    l3 = L3_THEORY.aggregate_theory(theory_results, total_bars)
+    # v1.1: 跨样本动机多样性（同一 seed 的多个样本之间）
+    try:
+        from .metrics import motif_metrics as MOTIF
+        by_seed_scores: dict[str, list] = {}
+        for p in parsed:
+            by_seed_scores.setdefault(p["seed_id"], []).append(p["score"])
+        sample_motif_js = MOTIF.sample_motif_js(by_seed_scores)
+    except Exception:  # noqa: BLE001
+        sample_motif_js = {"available": False, "reason": "sample_motif_js_error"}
+    l3 = L3_THEORY.aggregate_theory(theory_results, total_bars,
+                                    sample_motif_js=sample_motif_js)
 
     # ── L4 ──
     for p in parsed:
@@ -190,7 +203,7 @@ def evaluate_submission(submission_dir: str | Path,
     # ── L5 ──
     l5 = _evaluate_judge(parsed, seed_scores, reference_scores, meta,
                          judge_config, use_judge, judge_k, max_judge_calls,
-                         k)
+                         k, judge_mode=judge_mode)
 
     # ── 分层聚合 ──
     per_stratum = _per_stratum(parsed, legality_results, l4_pairs, l3,
@@ -349,7 +362,7 @@ def _per_stratum(parsed, legality_results, l4_pairs, l3,
 
 def _evaluate_judge(parsed, seed_scores, reference_scores, meta,
                     judge_config, use_judge, judge_k, max_judge_calls,
-                    k_samples) -> dict:
+                    k_samples, judge_mode: str = "single") -> dict:
     """L5：LLM 裁判。无 key / 未配置 → available:false（不伪造分数）。"""
     if not use_judge:
         return {"available": False, "reason": "judge_disabled"}
@@ -359,7 +372,8 @@ def _evaluate_judge(parsed, seed_scores, reference_scores, meta,
         return {"available": False, "reason": f"judge_module_unavailable: {e}"}
     return judge_runner.evaluate_with_judge(
         parsed, seed_scores, reference_scores, judge_config,
-        judge_k=judge_k, max_calls=max_judge_calls)
+        judge_k=judge_k, max_calls=max_judge_calls,
+        debate=(judge_mode == "debate"))
 
 
 # ── demo ─────────────────────────────────────────────────────

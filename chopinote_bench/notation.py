@@ -74,7 +74,7 @@ def _bar_notes(measure) -> list[tuple[float, int, float, int, int]]:
 
 def score_to_abc(score, max_bars: int | None = None,
                  title: str = "Chopinote Bench") -> str:
-    """把 ``chopinote_abc.parser.Score`` 渲染成 ABC 文本（有损）。"""
+    """把 bench 的 ``Score``（``chopinote_bench.ir``）渲染成 ABC 文本（有损）。"""
     measures = list(getattr(score, "measures", []) or [])
     if max_bars is not None:
         measures = measures[:max_bars]

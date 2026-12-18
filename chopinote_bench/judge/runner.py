@@ -24,8 +24,13 @@ def _dim_names() -> list[str]:
 
 def evaluate_with_judge(parsed: list[dict], seed_scores: dict,
                         reference_scores: list | None, judge_config,
-                        *, judge_k: int = 1, max_calls: int = 0) -> dict:
-    """L5 主入口。``judge_config`` 可为 None（用默认 DeepSeek）或 yaml 路径。"""
+                        *, judge_k: int = 1, max_calls: int = 0,
+                        debate: bool = False) -> dict:
+    """L5 主入口。``judge_config`` 可为 None（用默认 DeepSeek）或 yaml 路径。
+
+    ``debate=True`` → 成对比较走多角色/辩论式（`judge.debate.evaluate_debate`）；
+    绝对评分仍是单 prompt。
+    """
     try:
         from .client import JudgePool, JudgeUnavailable, load_judge_config
     except Exception as e:  # noqa: BLE001
@@ -97,6 +102,25 @@ def evaluate_with_judge(parsed: list[dict], seed_scores: dict,
     pairwise = {"win": 0, "tie": 0, "loss": 0, "n": 0,
                 "inconsistent": 0}
     inconsistent_pairs = []
+    debate_block = None
+    if debate and reference_scores and parsed:
+        from .debate import evaluate_debate
+        debate_result = evaluate_debate(
+            parsed, seed_scores, reference_scores, judge_config,
+            debate_rounds=1, max_calls=call_limit - n_calls,
+            cache=cache)
+        if debate_result.get("available"):
+            pairwise = debate_result.get("pairwise") or pairwise
+            debate_block = {
+                "roles": debate_result.get("roles"),
+                "by_role": debate_result.get("by_role"),
+                "debate": debate_result.get("debate"),
+            }
+            n_calls += int(debate_result.get("n_calls", 0))
+        # 走辩论后不再走下面的普通成对比较
+        return _finish_l5(pool, cfg, n_calls, call_limit, absolute,
+                          pairwise, debate_block, abs_rationales,
+                          absolute_errors)
     if reference_scores and parsed:
         n_ref = len(reference_scores)
         refs = reference_scores[:n_ref]
@@ -162,7 +186,15 @@ def evaluate_with_judge(parsed: list[dict], seed_scores: dict,
     pairwise["swap_inconsistency_rate"] = (round(
         pairwise["inconsistent"] / n_pair, 6) if n_pair else None)
 
-    return {
+    return _finish_l5(pool, cfg, n_calls, call_limit, absolute,
+                      pairwise, debate_block, abs_rationales,
+                      absolute_errors)
+
+
+def _finish_l5(pool, cfg, n_calls, call_limit, absolute, pairwise,
+               debate_block, abs_rationales, absolute_errors) -> dict:
+    """组装 L5 结果 dict。"""
+    out = {
         "available": True,
         "providers": [c.name for c in pool.clients],
         "n_calls": n_calls,
@@ -174,3 +206,6 @@ def evaluate_with_judge(parsed: list[dict], seed_scores: dict,
         "usage": {"prompt_tokens": pool.usage.prompt_tokens,
                   "completion_tokens": pool.usage.completion_tokens},
     }
+    if debate_block is not None:
+        out["debate"] = debate_block
+    return out

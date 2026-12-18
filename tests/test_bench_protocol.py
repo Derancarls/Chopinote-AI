@@ -9,7 +9,7 @@ from chopinote_bench import seeds as S
 from chopinote_bench.version import SAMPLES_PER_SEED
 
 
-def _make_snapshot(seed_ids, salt="s", version="v1.0"):
+def _make_snapshot(seed_ids, salt="s", version="v1.1"):
     entries = []
     for sid in seed_ids:
         entries.append({

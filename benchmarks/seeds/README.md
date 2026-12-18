@@ -6,7 +6,7 @@
 {
   "seed_id": "pd_0001",
   "source": "pd_real",
-  "file": "seeds/v1.0/pd_real/pd_0001.musicxml",
+  "file": "seeds/v1.1/pd_real/pd_0001.musicxml",
   "bars": 4,
   "strata": {
     "key": "C", "mode": "major", "time_signature": "4/4",
@@ -40,8 +40,8 @@
 
 ```bash
 python -m chopinote_bench seeds sample \
-  --manifest benchmarks/seeds/v1.0/manifest.jsonl \
-  --root benchmarks/seeds/v1.0 \
+  --manifest benchmarks/seeds/v1.1/manifest.jsonl \
+  --root benchmarks/seeds/v1.1 \
   --salt 20260101 --n 50 --out snapshot.json
 ```
 
@@ -51,7 +51,7 @@ python -m chopinote_bench seeds sample \
   求 sha256 —— **不含时间戳**，任何人可复算
 - 同一 `version + salt` → 所有模型看到**同一批** seed；换 `salt` = 新一轮评测
 
-### 分层配额建议（v1.0）
+### 分层配额建议（v1.1）
 
 | 维度 | 配比 |
 |---|---|
@@ -63,14 +63,14 @@ python -m chopinote_bench seeds sample \
 
 ## 冻结与轮换
 
-- **版本冻结**：`v1.0` 的 seed 集合、指标、协议常量不再改动
+- **版本冻结**：`v1.1` 的 seed 集合、指标、协议常量不再改动（`v1.0` 为历史版本）
 - **隐藏测试集**：不公开 seed，只公开评测结果；建议 12 个月轮换一次
 - **防数据泄漏**：seed 及其参考续写不得出现在任何模型的训练集里；导入时需做
   与训练语料的 n-gram 重叠检测（可用 `chopinote-bench audit overlap`）
 
 ## 当前状态
 
-v1.0 的真实 seed 库**尚未填充**（先实现代码，seed 后补）。
+v1.1 的真实 seed 库**尚未填充**（先实现代码，seed 后补）。
 目前可用：
 
 ```bash

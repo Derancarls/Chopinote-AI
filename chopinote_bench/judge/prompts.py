@@ -231,3 +231,99 @@ def parse_judge_json(text: str, kind: str) -> dict:
     if kind == "blind":
         return parse_blind_detection_json(text)
     raise ValueError(f"未知 kind: {kind}")
+
+# ── 多角色 / 辩论（v1.1，参考 TAMJ 多智能体评审思路）──────────
+
+DEFAULT_ROLES = {
+    "general_public": (
+        "You are a general listener with no formal music training. Judge "
+        "whether the music sounds pleasant and natural to an ordinary "
+        "audience. Return ONLY a JSON object."
+    ),
+    "critic": (
+        "You are a strict professional music critic. Judge harmonic "
+        "coherence, voice leading, phrase structure and stylistic "
+        "consistency. Return ONLY a JSON object."
+    ),
+}
+
+
+def build_role_pairwise_messages(seed_abc: str, a_abc: str, b_abc: str,
+                                 role: str) -> list[dict]:
+    """角色化成对比较提示词（`role` 为 ``DEFAULT_ROLES`` 的键）。"""
+    if role not in DEFAULT_ROLES:
+        raise ValueError(f"未知 role: {role}；可用: {sorted(DEFAULT_ROLES)}")
+    system = DEFAULT_ROLES[role]
+    user = f"""Compare continuation A and continuation B. Both continue the
+same seed. Judge which one is better overall as music.
+
+Seed:
+```
+{seed_abc}
+```
+
+Continuation A:
+```
+{a_abc}
+```
+
+Continuation B:
+```
+{b_abc}
+```
+
+Return JSON with this exact schema:
+{{"winner": "A" | "B" | "tie",
+  "confidence": <0.0-1.0>,
+  "rationale": "<one or two sentences>"}}
+"""
+    return [{"role": "system", "content": system},
+            {"role": "user", "content": user}]
+
+
+def build_debate_messages(seed_abc: str, a_abc: str, b_abc: str,
+                          role: str,
+                          peer_opinions: list[dict]) -> list[dict]:
+    """辩论轮提示词：把其他角色的结论作为参考，要求给出最终裁决。
+
+    Args:
+        peer_opinions: ``[{"role": str, "winner": "A"|"B"|"tie",
+        "rationale": str}, ...]``（不含本角色）
+    """
+    if role not in DEFAULT_ROLES:
+        raise ValueError(f"未知 role: {role}；可用: {sorted(DEFAULT_ROLES)}")
+    others = "\n".join(
+        f"- {o.get('role')}: winner={o.get('winner')}; "
+        f"rationale={o.get('rationale', '')[:200]}"
+        for o in (peer_opinions or [])
+    ) or "(no other reviewers)"
+    system = DEFAULT_ROLES[role]
+    user = f"""You are reviewing your peers' opinions on two continuations.
+Both continue the same seed. Consider their reasoning, then give YOUR final
+judgment (you may disagree).
+
+Seed:
+```
+{seed_abc}
+```
+
+Continuation A:
+```
+{a_abc}
+```
+
+Continuation B:
+```
+{b_abc}
+```
+
+Peer opinions:
+{others}
+
+Return JSON with this exact schema:
+{{"winner": "A" | "B" | "tie",
+  "confidence": <0.0-1.0>,
+  "rationale": "<one or two sentences>"}}
+"""
+    return [{"role": "system", "content": system},
+            {"role": "user", "content": user}]

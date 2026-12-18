@@ -2,7 +2,7 @@
 
 import pytest
 
-from chopinote_abc.parser import Measure, Note, Score
+from chopinote_bench.ir import Measure, Note, Score
 from chopinote_bench.notation import (
     midi_to_abc_pitch,
     score_to_abc,

@@ -2,7 +2,7 @@
 
 import pytest
 
-from chopinote_abc.parser import Measure, Note, Score
+from chopinote_bench.ir import Measure, Note, Score
 from chopinote_bench.metrics import auc as AUC
 from chopinote_bench.metrics import legality as L
 from chopinote_bench.metrics import theory as T

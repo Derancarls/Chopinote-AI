@@ -96,7 +96,7 @@ def _fold_of(index: int, seed: str) -> int:
 
 
 def cross_validated_auc(X: list[list[float]], y: list[int],
-                        n_folds: int = 5, seed: str = "v1.0",
+                        n_folds: int = 5, seed: str = "v1.1",
                         l2: float = 1.0, iters: int = 400) -> dict:
     """K 折交叉验证 AUC（分层抽样分折，确定性）。
 

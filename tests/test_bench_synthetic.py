@@ -81,7 +81,7 @@ def test_build_synthetic_library(tmp_path):
 
 def test_ir_to_music21_roundtrip(tmp_path):
     """IR → music21 → MusicXML → 解析回来，音符数与音高应保持。"""
-    from chopinote_abc.parser import Measure, Note, Score
+    from chopinote_bench.ir import Measure, Note, Score
 
     m = Measure(number=1, time_signature=(4, 4), key_signature="C_major",
                 key_fifths=0, mode="major")

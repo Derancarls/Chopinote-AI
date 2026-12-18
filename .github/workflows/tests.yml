@@ -37,7 +37,10 @@ jobs:
       - name: Chopinote Bench pure-Python tests
         run: |
           python -m pytest tests/test_bench_seeds.py tests/test_bench_protocol.py \
-            tests/test_bench_report.py tests/test_bench_judge.py -q
+            tests/test_bench_report.py tests/test_bench_judge.py \
+            tests/test_bench_selfcontained.py tests/test_bench_metrics.py \
+            tests/test_bench_theory_layer.py tests/test_bench_theory_anchors.py \
+            tests/test_bench_judge_debate.py tests/test_bench_audit.py -q
 
   # Full suite. CUDA-gated tests skip themselves; nothing here needs a GPU.
   full:

@@ -249,6 +249,25 @@ def render_markdown(report: dict) -> str:
                      f"reference={l2.get('n_reference', '—')}")
         if l2.get("auc_reason"):
             lines.append(f"- AUC 备注: {l2['auc_reason']}")
+        if "pc_transition_js" in l2:
+            lines.append("")
+            lines.append("| 补充指标 | 值 |")
+            lines.append("|---|---|")
+            lines.append(f"| 音级转移矩阵 JS | "
+                         f"{_fmt(l2.get('pc_transition_js'))} |")
+            lines.append(f"| 时值转移矩阵 JS | "
+                         f"{_fmt(l2.get('duration_transition_js'))} |")
+            lines.append(f"| 音级分布重叠（PD） | "
+                         f"{_fmt(l2.get('pitch_distribution_overlap'))} |")
+            lines.append(f"| 时值分布重叠（DD） | "
+                         f"{_fmt(l2.get('duration_distribution_overlap'))} |")
+        fmd = l2.get("fmd") or {}
+        if fmd:
+            if fmd.get("available"):
+                lines.append(f"- FMD: {_fmt(fmd.get('fmd'))} "
+                             f"（embedding_dim={fmd.get('embedding_dim')}）")
+            else:
+                lines.append(f"- FMD: 不可用（{fmd.get('reason', '—')}）")
     lines.append("")
 
     # ── L3 ──
@@ -279,6 +298,7 @@ def render_markdown(report: dict) -> str:
                                                   key=lambda x: -x[1])))
         if l3.get("voice_count"):
             lines.append(f"- 声部数分布: {l3['voice_count']}")
+        _render_theory_subblocks(lines, l3)
     lines.append("")
 
     # ── L4 ──
@@ -297,6 +317,11 @@ def render_markdown(report: dict) -> str:
         lines.append(f"- 轮廓 3-gram 复现率: {_fmt(l4.get('contour_recurrence_rate'))}")
         lines.append(f"- seed_vs_cont_js 的 bootstrap CI: "
                      f"{_fmt_ci(l4.get('seed_vs_cont_js_ci'))}")
+        if "perceived_key_match_rate" in l4:
+            pkm = l4.get("perceived_key_match_rate")
+            lines.append(f"- K-S 感知调性一致率: {_fmt(pkm)}")
+            if pkm is None and l4.get("perceived_key_match_reason"):
+                lines.append(f"  - 备注: {l4['perceived_key_match_reason']}")
     lines.append("")
 
     # ── L5 ──
@@ -369,3 +394,62 @@ def render_markdown(report: dict) -> str:
     lines.append("> 本报告**不提供单一总分**：L1–L5 各自独立。")
     lines.append("> 一切版本、快照哈希与采样参数见 `report.json` 的 `meta` 节。")
     return "\n".join(lines) + "\n"
+
+
+# ── L3 子块渲染（v1.1）──────────────────────────────────────
+
+_THEORY_SUBBLOCKS = (
+    ("harmony_stability", "和声稳定性"),
+    ("tonal_stability", "调性稳定性"),
+    ("motif_diversity", "动机多样性"),
+)
+
+_SUBBLOCK_NON_METRIC = {
+    "available", "reason", "n_valid_windows", "n_notes", "n_samples",
+    "detected_key", "chord_sequence", "window_key_reason", "note",
+    "sample_motif_js",
+}
+
+
+def _render_theory_subblocks(lines: list[str], l3: dict) -> None:
+    """渲染 L3 的三个乐理子块（和声/调性/动机），不可用时显示 reason。"""
+    for key, label in _THEORY_SUBBLOCKS:
+        block = l3.get(key)
+        if not isinstance(block, dict):
+            continue
+        lines.append("")
+        lines.append(f"### {label}")
+        lines.append("")
+        if block.get("available") is False:
+            lines.append(f"不可用: {block.get('reason', '—')}")
+            continue
+        rows = []
+        for name, stat in block.items():
+            if name in _SUBBLOCK_NON_METRIC:
+                continue
+            if isinstance(stat, dict) and "mean" in stat:
+                rows.append((name, _fmt_ms(stat)))
+            elif isinstance(stat, dict) and "rate" in stat:
+                rows.append((name, f"{_fmt(stat.get('rate'))} "
+                                    f"({stat.get('count', '—')}/{stat.get('n', '—')})"))
+        if rows:
+            lines.append("| 指标 | 值 |")
+            lines.append("|---|---|")
+            for name, val in rows:
+                lines.append(f"| {name} | {val} |")
+        dk = block.get("detected_key")
+        if isinstance(dk, dict) and dk.get("key"):
+            lines.append("")
+            lines.append(f"- 估计调性: `{dk['key']}`（r={_fmt(dk.get('r'), 3)}，"
+                         f"margin={_fmt(dk.get('margin'), 3)}）")
+        if key == "motif_diversity":
+            # 跨样本多样性（sample_motif_js）单独一行
+            smj = block.get("sample_motif_js") or {}
+            if smj:
+                if smj.get("available"):
+                    lines.append(f"- 跨样本动机 JS（模式塌缩检测）: "
+                                 f"{_fmt(smj.get('mean_js'))} "
+                                 f"（n_seeds={smj.get('n_seeds', '—')}）")
+                else:
+                    lines.append(f"- 跨样本动机 JS: 不可用"
+                                 f"（{smj.get('reason', '—')}）")

@@ -29,3 +29,10 @@ providers:
 #    max_tokens: 512
 #    timeout_s: 60
 #    max_retries: 2
+
+# ── 可选：多角色 / 辩论式裁判（v1.1）──
+# CLI: --judge-mode debate 或 runner 传 judge_mode="debate"。
+# 辩论只作用于成对比较（绝对评分仍单 prompt）。
+# debate:
+#   enabled: true
+#   rounds: 1

@@ -11,7 +11,8 @@ benchmarks/
 ├── judge_config.example.yaml  # LLM 裁判配置示例（复制后填 key 环境变量名）
 ├── seeds/
 │   ├── README.md             # seed manifest schema + 抽样/冻结规则
-│   └── v1.0/                 # benchmark v1.0 的 seed 库
+│   ├── v1.0/                 # benchmark v1.0 的 seed 库（历史）
+│   └── v1.1/                 # benchmark v1.1 的 seed 库（当前）
 │       ├── manifest.jsonl    # 一行一条 seed 元数据
 │       ├── LICENSE           # 数据许可（与代码 MIT 分离）
 │       ├── ATTRIBUTION.md    # 逐条来源/作者/许可
@@ -46,7 +47,7 @@ manifest**（公开 manifest 必须为 `null`，校验会报错）。参考续�
 
 ## 版本冻结
 
-- `benchmark_version`（如 `v1.0`）冻结后：**seed 集合、指标定义、协议常量**
+- `benchmark_version`（如 `v1.1`）冻结后：**seed 集合、指标定义、协议常量**
   都不再改动。旧版本报告与排名保留。
 - 隐藏测试集建议每 12 个月轮换一次（社区/评测方可申请新的 hidden manifest）。
 - 换 `selection_salt` = 新一轮评测（不同抽样），结果单独标注 —— 不改变版本。
@@ -55,13 +56,13 @@ manifest**（公开 manifest 必须为 `null`，校验会报错）。参考续�
 
 ```bash
 # 校验 seed manifest（含文件存在与 sha256）
-python -m chopinote_bench seeds validate --manifest benchmarks/seeds/v1.0/manifest.jsonl \
-    --root benchmarks/seeds/v1.0
+python -m chopinote_bench seeds validate --manifest benchmarks/seeds/v1.1/manifest.jsonl \
+    --root benchmarks/seeds/v1.1
 
 # 确定性抽样（同一 version + salt → 同一批 seed）
 python -m chopinote_bench seeds sample \
-    --manifest benchmarks/seeds/v1.0/manifest.jsonl \
-    --root benchmarks/seeds/v1.0 \
+    --manifest benchmarks/seeds/v1.1/manifest.jsonl \
+    --root benchmarks/seeds/v1.1 \
     --salt 20260101 --n 50 --out /tmp/snapshot.json
 
 # 生成合成 seed 库（demo / 测试 / 无版权备用）

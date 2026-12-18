@@ -13,9 +13,9 @@
 from __future__ import annotations
 
 # ── 版本 ──────────────────────────────────────────────────────
-BENCHMARK_VERSION = "v1.0"
-METRICS_VERSION = "1"
-REPORT_SCHEMA_VERSION = "1"
+BENCHMARK_VERSION = "v1.1"
+METRICS_VERSION = "2"
+REPORT_SCHEMA_VERSION = "2"
 
 # ── 续写任务协议常量（v1 固定，不随模型变化）────────────────────
 SEED_BARS = 4              # seed 长度（小节）
@@ -37,3 +37,13 @@ SUBMISSION_REQUIRED_FIELDS = (
     "sample_config",
     "outputs",
 )
+
+# ── 乐理层指标常量（v1.1 冻结；改动需升 METRICS_VERSION）────────
+# 拍网格：由拍号推导（见 metrics/beatgrid.py），不写死 4/4
+KEY_WINDOW_BARS = 4          # 调性分窗大小（小节）
+KEY_WINDOW_MIN_NOTES = 8     # 分窗估计调性所需最少音符数
+MOTIF_N = 4                  # 动机 = n-gram 音数（n-1 个音程）
+MOTIF_MIN_BAR_GAP = 4        # 长程复现的最小间隔（小节）
+MOTIF_MAX_REPEAT_NOTES = 32  # 最长重复动机扫描上限（音数）
+OOK_STEP_QUARTERS = 0.25     # 调外音检测的步长（十六分音符）
+

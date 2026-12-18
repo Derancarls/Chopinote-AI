@@ -32,6 +32,8 @@
     - [fix36~fix43 数据标注质量与普适性](#v042-fix36fix43--数据标注质量与普适性已实施)
   - [v0.4.3 系列](#v043-系列--chopinote-bench-公开评测)
 - [待实施](#待实施)
+  - [Chopinote Bench 指标增强](#chopinote-bench-指标增强调研后待排期)
+    - [乐理层评测设计](#乐理层评测设计和声稳定性--调性稳定性--动机多样性)
 - [附录](#附录)
 
 ---
@@ -2577,6 +2579,8 @@ ModuleNotFoundError: No module named 'music21'
 新增**模型无关、多维、可复现**的符号音乐续写公开评测，包在
 `chopinote_bench/`，数据资产在 `benchmarks/`。v1 只做续写任务。
 
+> **v1.1 增强已实施**：乐理层三子块 + 指标增强（详见下方「v1.1 实施记录」）。
+
 #### 设计决策
 
 | # | 决策 | 落地 |
@@ -2586,6 +2590,8 @@ ModuleNotFoundError: No module named 'music21'
 | 3 | 暂只用 DeepSeek，支持多 LLM | 配置化 provider 列表，OpenAI-compatible 客户端（stdlib urllib） |
 | 4 | 多维报告，不合成单一总分 | L1~L5 各成一节；report 中**没有** total_score |
 | 5 | 保留 token 层指标 | 现有 `chopinote_abc.metrics` 不动；只作可选 internal 诊断 |
+| 6 | **bench 自包含** | 不 import 本仓库其他包、不读仓库内数据；自有 IR（`ir.py`）+ 自有乐理规则（`theory_rules.py`）；只依赖 music21（+ 可选 numpy） |
+| 7 | **与 C 层分离** | C 层的 `total_score` / token 层指标不进 bench；bench 只做客观计数与统计 |
 
 #### 指标体系（全部在 MusicXML 乐谱层，与 tokenizer 无关）
 
@@ -2593,7 +2599,7 @@ ModuleNotFoundError: No module named 'music21'
 |---|---|
 | **L1 合法性**（硬门槛） | bars_exact / has_notes / pitch_range(21-108) / voice_count(≤4) / time_capacity |
 | **L2 分布保真度** | 逐特征 JS 散度 + **判别性 AUC**（纯 numpy 逻辑回归 + 5 折 CV；越接近 0.5 越难区分）；基线 = 真实 vs 真实 |
-| **L3 乐理规则** | 平行五度/八度、声部交叉/间距、导音解决（复用 `chopinote_abc.constraints`）+ 结尾终止式 |
+| **L3 乐理规则** | 平行五度/八度、声部交叉/间距、导音解决（bench 自有 `theory_rules.py`）+ 结尾终止式 |
 | **L4 续写关系** | 调性/拍号一致、seed vs 续写 JS、密度比、动机/轮廓 3-gram 复现 |
 | **L5 LLM 裁判** | 5 维绝对分（1–5）+ 成对比较（vs 真实，A/B 双向）+ 效度检验 |
 
@@ -2616,8 +2622,8 @@ ModuleNotFoundError: No module named 'music21'
 #### 验证
 
 - 新增 bench 测试：seeds 11 / protocol 13 / report 10 / metrics 28 /
-  synthetic 13 / notation 14 / judge 32 / demo_e2e 6（共 127）
-- 全量 **677 passed / 45 skipped / 0 failed**（原有 550 + 新增 127，无回归）
+  synthetic 13 / notation 14 / judge 32 / demo_e2e 6 / selfcontained 8（共 135）
+- 全量 **685 passed / 45 skipped / 0 failed**（原有 550 + 新增 135，无回归）
 - contracts job 模拟（屏蔽 music21）：60 passed / 6 skipped（纯 Python 用例可跑）
 - `chopinote-bench demo --out /tmp/bench-demo` 离线跑通（合成 seed → 基线 → 报告）
 - L5 无 key 时 `available:false, reason:"missing_api_key"`（不伪造分数）
@@ -2633,9 +2639,12 @@ ModuleNotFoundError: No module named 'music21'
 #### 新增文件
 
 ```
-chopinote_bench/           # 15 个模块 + metrics/ + judge/
+chopinote_bench/           # 17 个模块 + metrics/ + judge/
+├── ir.py                  # bench 自有乐谱 IR（Score/Measure/Note）+ MusicXML 解析
+├── theory_rules.py        # bench 自有乐理规则（5 条 Score 级规则）
+├── requirements.txt       # 独立依赖声明（music21 + 可选 numpy）
 benchmarks/                # README / seeds/README / judge_config.example.yaml
-tests/test_bench_*.py      # 8 个测试文件
+tests/test_bench_*.py      # 9 个测试文件（含自包含守卫）
 ```
 
 修改：`pyproject.toml`（包注册 + `chopinote-bench` 入口）、
@@ -2744,10 +2753,204 @@ tests/test_bench_*.py      # 8 个测试文件
 
 ---
 
+### Chopinote Bench 指标增强（调研后待排期）
+
+> 状态：**已实施（v1.1）**。基于 GitHub 上现有评测工具/论文的横向调研，
+> 结论是**没有定位相同的成熟公开 benchmark**（现有项目多为指标工具库或
+> 论文附带评测代码），但有几个维度值得补进 L2/L3/L4。以下 7 项候选均已
+> 落地（见下方「v1.1 实施记录」）。
+
+#### 调研来源
+
+| 仓库 | 是什么 | 可借鉴 |
+|------|--------|--------|
+| [OlyMarco/smg_metric](https://github.com/OlyMarco/smg_metric) | 25 项符号音乐指标工具库（带 PyPI 包） | 和声/调性指标（PCE/SC/PISR/OOK/CHE）、PD/DD 分布重叠、single-file vs pairwise 分类 |
+| [slSeanWU/MusDr](https://github.com/slSeanWU/MusDr) | ISMIR 2020，Jazz Transformer 配套指标 | **短时间窗熵**（1/4 小节粒度）、GS 律动相似度、CPI 和声不规则度、SI scape plot |
+| [RichardYang40148/mgeval](https://github.com/RichardYang40148/mgeval) | 最早的客观评测工具箱（100★） | 音高/时值**转移矩阵**（12×12）、绝对+相对指标并重 |
+| [jryban/frechet-music-distance](https://github.com/jryban/frechet-music-distance) | FMD（符号音乐版 FID） | 分布距离的「绝对值」视角（需 CLaMP 嵌入） |
+| [mus-com-psy/aimgef](https://github.com/mus-com-psy/aimgef) | 原创性/抄袭度量（AIMGEF） | symbolic fingerprinting、originality report（比 n-gram 更严谨的记忆检测） |
+| [chrsztz/TAMJ](https://github.com/chrsztz/TAMJ) | LLM 裁判（多智能体辩论） | 多角色评审、辩论式打分 |
+| [hf-lin/ChatMusician](https://github.com/hf-lin/ChatMusician) | LLM 音乐理解与生成 | 用 ABC 表示做 LLM 输入（与 `notation.py` 同向） |
+
+#### 候选增强项
+
+| # | 项目 | 参考来源 | 优先级 | 说明 |
+|---|------|----------|--------|------|
+| 1 | **OOK / PISR / SC** 调内音指标 | smg_metric | P1 | 纯数学（Krumhansl 调检测 + 音级统计），**零新依赖**；补「和声调性」量化维度 |
+| 2 | **短时间窗（1/4 小节）音级熵** | MusDr H | P1 | 目前 L3 全是全曲统计；短窗熵能抓**局部混乱** |
+| 3 | **音级/时值转移矩阵（12×12）** | mgeval | P2 | 比现在的 interval 直方图信息更全 |
+| 4 | **PD/DD 分布重叠面积** | smg_metric / muzic | P2 | 与 JS 散度互补：`[0,1]` 重叠面积更易解释（可读作「相似度」） |
+| 5 | **FMD**（Frechet Music Distance） | frechet-music-distance | P3 | 符号音乐版 FID；需要 CLaMP 嵌入（torch），作为**可选**加分项 |
+| 6 | **symbolic fingerprinting 原创性报告** | aimgef | P2 | 加强 `audit.py` 的 n-gram 记忆检测；几何哈希比 n-gram 更严谨 |
+| 7 | **多角色/辩论式裁判** | TAMJ | P3 | 现在 L5 单 prompt 打分；可加多角色评审与辩论汇总 |
+
+#### 明确不做（当前判断）
+
+- 照搬 smg_metric 的依赖栈（muspy/scipy/pretty_midi/mir_eval）—— 会破坏
+  「只依赖 music21 + numpy」的轻量设计；**只移植纯数学公式**
+- 引入 CLaMP 嵌入做 FMD —— 依赖 torch，与「模型无关」原则冲突，除非作为
+  可插拔的可选指标
+
+#### 实施门槛
+
+- 指标 1–4、6 均为纯数学/纯 Python，可直接落进现有 L2/L3 框架
+- 任何新增指标必须 **benchmark_version 升版**（`v1.0 → v1.1`）才进入公开比较，
+  避免历史分数不可比
+- 新增指标需补单元测试（纯 Python 用例进 contracts job）
+
+---
+
+#### 乐理层评测设计（和声稳定性 / 调性稳定性 / 动机多样性）
+
+> 状态：**已实施（v1.1）**。把现有 L3 从「违规计数 + 终止式」扩展为
+> **三个子块**：和声稳定性 `harmony_stability`、调性稳定性 `tonal_stability`、
+> 动机多样性 `motif_diversity`。不新增 L6，保留 L1–L5 整体结构。
+>
+> 全部指标遵守：**只用 MusicXML 乐谱层、纯 Python、不用 ML 模型、不依赖语料标定、
+> 结果确定**。每个指标必须在「真实曲目 vs 随机合法基线」上能拉开差距，否则不上线。
+
+##### 共用底层（三个子块共享）
+
+| 底层 | 做法 |
+|------|------|
+| **拍网格** | 按拍号定拍长：2/4、3/4、4/4 一拍 = 四分音符；6/8 一拍 = 附点四分音符。强拍：4/4 在拍 1/3，3/4、2/4 在拍 1，6/8 在拍 1/4。小节长度复用 `measure_length_quarters` |
+| **和弦识别** | 每「一拍」为窗口，收集与该窗口重叠的音符 → **时值加权** 12 维 PC 直方图；`cnt/total ≥ 0.1` 的 PC 视为「结构音」，其余当经过/邻音；匹配 12 根 × {maj,min,dim,aug} 三和弦 + {maj7,min7,dom7,dim7,m7b5} 七和弦模板 |
+| **调性估计** | Krumhansl-Schmuckler 模板相关：major `[6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88]`，minor `[6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17]`；12 主音 × 2 模式 Pearson r 取最大。输入为时值加权 PC 直方图 |
+| **动机索引** | 每 `(staff, voice)` 非休止音高序列按时间排序；n=4 音滑窗 → 3 个带符号音程 `(Δ1,Δ2,Δ3)` 作为动机类型（移调不变）；dict 一次遍历建索引，O(N) |
+
+##### 1. 和声稳定性 `harmony_stability`
+
+| 指标 | 定义 | 方向 |
+|------|------|------|
+| `chord_explainability` | 可识别拍窗口（最佳模板覆盖率 ≥0.8）的比例 | 越高越稳 |
+| `chord_fit_mean` | 可识别窗口最佳模板覆盖率均值 | 越高越稳 |
+| `diatonic_chord_rate` | 和弦根音/三音质量属当前调内和弦（大调 I–vii°，小调含和声小调 V/vii°）的段比例 | 越高越调内 |
+| `functional_validity` | 相邻和弦**功能进行**合法比例（只统计两端都调内的转移） | 越高越合法 |
+| `harmonic_rhythm_changes_per_bar` | 和弦变化次数 / 小节数 | 描述性（不判好坏） |
+| `harmonic_rhythm_strong_beat_rate` | 和弦变化落在强拍的比例 | 越高越合拍 |
+| `harmonic_rhythm_interval_cv` | 变化间隔（小节）的 std/mean | 越低越稳定 |
+
+功能映射（写死并公开）：
+
+- 大调：T = {I, iii, vi}；SD = {ii, IV}；D = {V, vii°}
+- 小调：T = {i, III, VI}；SD = {ii°, iv}；D = {V, v, vii°, VII}
+- 合法转移：`T→{T,SD,D}`、`SD→{SD,D,T}`、`D→{D,T}`（D→SD 不算合法）
+- 三音缺失（只有根音+五度）→ 只按根音音级判调内，不强行判质量
+
+数据门槛：窗口需同时满足「≥2 个不同 PC 且 ≥2 个音符重叠」才参与统计；纯单声部
+（无同时发声）→ `harmony_stability` 整体 `available:false, reason:"insufficient_polyphony"`。
+
+##### 2. 调性稳定性 `tonal_stability`
+
+| 指标 | 定义 | 方向 |
+|------|------|------|
+| `key_confidence` | 全曲 K-S 最佳相关 r_max ∈ [-1,1] | 越高越清晰 |
+| `key_margin` | r_best − r_second（第一名与第二名差距） | 越大越确定 |
+| `window_key_agreement` | 分窗（默认 4 小节，≥8 音）估计的 (tonic, mode) 与全曲估计一致的窗口比例 | 越高越稳定 |
+| `window_tonic_agreement` | 同上但只比主音（避开关系大小调 K-S 歧义） | 越高越稳定 |
+| `key_signature_agreement` | 全曲估计调 vs 谱面 `key_signature` 是否一致 | 布尔/比例，信息性 |
+| `in_key_note_rate` | 音符数落入调内音阶的比例（**小调 = 自然小调 ∪ 和声小调**） | 越高越集中 |
+| `out_of_key_step_rate` | OOK：16 分音符步长中含调外音的步数比例 | 越低越集中 |
+| `modulation_count` | 窗口调性相对前一窗口发生变化的次数 | 描述性（转调不是错） |
+| `related_modulation_rate` | 转调中落到近关系调（属/下属/关系调）的比例 | 信息性 |
+
+与 L4 的分工：这里测**曲内自洽**；L4 的 `key_match` 是「谱面调号与 seed 一致」。
+建议在 L4 补一项 `perceived_key_match_rate`（K-S 估计的续写调性 vs seed 调性），
+用来发现「调号写对了但实际不在那个调」。
+
+数据门槛：窗口音符不足或 PC 直方图只有 1 个 PC（相关无定义）→ 跳过；有效窗口
+<2 → 窗口一致率标 null + reason。
+
+##### 3. 动机多样性 `motif_diversity`
+
+核心原则：多样性不能只看一个数（随机噪声的「多样性」也最高）。**丰富度**与
+**重复/结构**必须成对报告。
+
+| 指标 | 定义 | 说明 |
+|------|------|------|
+| `n_motif_types` / `n_motif_occurrences` | 不同动机类型数 / 总出现数 | 基础计数 |
+| `motif_ttr` | n_types / n_occurrences | 丰富度（32 小节固定长度下可比） |
+| `motif_norm_entropy` | H(动机分布) / log2(n_types)，∈[0,1] | 分布均匀度；全是同一动机→0，全不重复→1 |
+| `motif_types_per_bar` | n_types / 小节数 | 每小节新动机数 |
+| `motif_repetition_rate` | 属于「出现 ≥2 次类型」的出现数占比 | 与 TTR 配对：随机≈0，循环≈1 |
+| `motif_long_range_rate` | 重复出现中与前次间隔 ≥4 小节的占比 | 是否跨乐句回到动机（有结构） |
+| `motif_mean_recurrence_gap_bars` | 重复出现的平均间隔（小节） | 信息性 |
+| `motif_transformation_rate` | 重复类型中其**倒影/逆行/逆行倒影**至少一种也出现的比例 | 高 = 动机有发展，不只是复读 |
+
+可选补充（v1.1）：
+
+- `longest_repeated_motif_notes`：重复出现的最大动机长度（音数）
+- **样本间多样性**（跨 K=4 个样本，属生成系统多样性）：对同一 seed 的 K 个续写，计算
+  动机类型分布两两 JS 散度均值 `sample_motif_js`；接近 0 = 模式塌缩
+
+数据门槛：某声部音符数 <4 无动机；全曲 <4 个音 → `available:false, reason:"too_few_notes"`。
+
+##### 区分度锚点（不是拍脑袋定指标）
+
+对每个新指标跑三组锚点，确认能区分且方向符合预期：
+
+| 锚点 | 期望 |
+|------|------|
+| 真实续写 / 真实语料 | 和弦可解释率、调性一致率高；动机重复率适中且长程复现 >0 |
+| 随机合法基线（`baselines.py`） | chord_explainability 明显低、functional_validity 明显低、key_confidence 低、motif_ttr 高但 repetition≈0 |
+| 动机重复基线（`motif`） | repetition 高、transformation 低、ttr 低 |
+
+**任何指标如果在真实 vs 随机上拉不开，就不上线**（写进实现验收标准）。
+
+##### 边界与诚实报告
+
+- 单声部 / 无和声：和声子块 `available:false, reason:"insufficient_polyphony"`；调性、动机仍可算
+- 无 key signature：PISR/OOK 用 K-S 全局估计调；`key_signature_agreement` 为 null
+- 小调：音阶集必须含和声小调（升七级），否则导音全被判成调外
+- 6/8 等复合拍：拍长/强拍从拍号推导，不写死 4/4
+- 短曲 / 少音符：逐指标 null + reason，不填 0
+- 噪声大的指标并列置信度（如 `window_tonic_agreement` + `key_margin`）
+- 报告**不合成总分**：三个子块各自成节
+
+##### 报告结构
+
+`report.json` 的 `L3_theory` 扩展为：
+
+```json
+"L3_theory": {
+  "available": true,
+  "rules": { "parallel_fifths": {}, "parallel_octaves": {} },
+  "ending_cadence": {},
+  "harmony_stability": { "available": true, "chord_explainability": {}, "diatonic_chord_rate": {} },
+  "tonal_stability":   { "available": true, "key_confidence": {}, "window_key_agreement": {} },
+  "motif_diversity":   { "available": true, "motif_ttr": {}, "motif_repetition_rate": {} }
+}
+```
+
+（现有 `parallel_fifths` 等平铺键与 `ending_cadence` 保留；新增三块为子对象。）
+
+##### 版本门槛
+
+- 新指标属**公开指标**：`BENCHMARK_VERSION` 从 `v1.0 → v1.1`，同时升
+  `METRICS_VERSION` / `REPORT_SCHEMA_VERSION`，避免历史分数不可比
+- 参数（窗口 4 小节、动机 n=4、模板表、功能转移表、K-S 模板、强拍定义）全部写死为
+  模块常量并在版本说明里列出；调整参数必须升版本
+- 纯 Python 测试进 contracts job：构造 I–IV–V–I 块状和弦验证 `functional_validity=1.0`、
+  单声部验证 `available:false`、移调后动机类型不变、倒影被 transformation 捕获、
+  C/G 大调分窗验证 agreement、6/8 强拍对齐
+
+##### 建议实施顺序
+
+| 优先级 | 内容 |
+|--------|------|
+| **P1** | 拍网格 + 和弦识别 + `chord_explainability` / `diatonic_chord_rate` / `functional_validity` |
+| **P1** | K-S 引擎 + `key_confidence` / `window_key_agreement` / `PISR` / `OOK` |
+| **P1** | 动机 n-gram 索引 + `motif_ttr` / `norm_entropy` / `repetition_rate` / `long_range_rate` |
+| **P2** | 和声节奏三项、转调统计、`motif_transformation_rate` |
+| **P3** | 样本间多样性 `sample_motif_js`、`longest_repeated_motif_notes`、`perceived_key_match_rate`（L4） |
+
+---
+
 ### 待排期（远期 / 备选 / 搁置）
 
 | 方向 | 优先级 | 说明 |
 |------|--------|------|
+| **Chopinote Bench 指标增强** | P1 | 见上节：乐理层三块（和声稳定性/调性稳定性/动机多样性）+ OOK/PISR/SC + 短时间窗熵 + 转移矩阵 + 原创性报告 |
 | **SSF pairwise bias 备选** | P1 | 如果 SSF per-token 注入后和弦连贯性不足，启用 pairwise 余弦相似度 attention bias |
 | **REMI-z 轨内连续备选** | P1 | 如果旋律连贯性明显不足，converter 排序改为轨内连续 |
 | **B2 蓝图驱动升级** | P2 | A 给完整 blueprint，B2 主动设定每段理想参数区间 |
@@ -2756,6 +2959,60 @@ tests/test_bench_*.py      # 8 个测试文件
 | **和声色彩编码** | 搁置 | 先看 SSF 能否隐式学到功能和声 |
 | **P2: 手动 attention 性能优化** | 搁置 | 等 PyTorch 原生 custom bias API |
 | **序列并行 / 多卡训练** | 搁置 | 单卡 48GB 当前够用 |
+
+---
+
+### v1.1 实施记录（已实施，2026-12-18）
+
+Chopinote Bench 指标增强与乐理层评测**已全部落地**，版本号从 `v1.0` 升到
+`v1.1`（`METRICS_VERSION=2`、`REPORT_SCHEMA_VERSION=2`）。
+
+#### 新增模块
+
+| 文件 | 内容 |
+|---|---|
+| `metrics/beatgrid.py` | 拍网格（拍号推导拍长/强拍；6/8 拍长 1.5、两拍都强） |
+| `metrics/chords.py` | 和弦识别（12×9 模板 + 固定低音 tie-break）+ 和声稳定性 7 指标 |
+| `metrics/tonality.py` | K-S 调性估计 + 调内音（PISR/OOK/SC/PCE）+ 分窗一致 + 转调 + 短窗熵 |
+| `metrics/motif_metrics.py` | 动机多样性 10 指标 + 跨样本 `sample_motif_js` |
+| `metrics/transitions.py` | 12×12 音级/时值转移矩阵 |
+| `metrics/fmd.py` | 可选 FMD（可插拔 embedding，默认 unavailable） |
+| `judge/debate.py` | 多角色/辩论式裁判 |
+| `audit.py`（扩展） | symbolic fingerprinting 原创性报告 |
+
+#### 接入点
+
+- **L3**：`evaluate_theory_rules` 返回 `harmony_stability` / `tonal_stability` /
+  `motif_diversity` 三子块；`aggregate_theory` 聚合为 `{mean,std,n}` 或
+  `{rate,count,n}`；`sample_motif_js` 由 runner 传入
+- **L2**：`pc_transition_js` / `duration_transition_js` /
+  `pitch_distribution_overlap` / `duration_distribution_overlap` / `fmd`
+- **L4**：`perceived_key_match_rate`（K-S 感知调性一致率）
+- **L5**：`judge_mode="debate"` 走多角色/辩论（成对比较）→ `L5_judge.debate`
+- **CLI**：`audit originality`；`evaluate --embedding-provider module:fn`；
+  `--judge-mode debate`
+- **报告**：`report.md` 渲染三子块与新 L2/L4 字段；仍不输出总分
+
+#### 验证
+
+- 全量 `pytest`：**769 passed / 45 skipped / 0 failed**（原有 686 + 新增 83）
+- contracts 环境（屏蔽 music21）：**179 passed / 7 skipped**
+- `chopinote-bench demo --out /tmp/bench-v11 --n-seeds 4` 离线成功，报告含三子块
+- 锚点（`tests/test_bench_theory_anchors.py` 10 项）验证方向：真实类锚点的
+  `chord_explainability` / `diatonic_chord_rate` / `key_confidence` /
+  `in_key_note_rate` 高于随机；随机 `out_of_key_step_rate` > 0；动机重复锚点
+  `motif_repetition_rate=1.0`、`motif_ttr` 低于随机、`transformation_rate=0`；
+  功能进行锚点（V→IV 非法）`functional_validity < 1.0`
+- 自包含守卫仍通过（`tests/test_bench_selfcontained.py` 9 项）
+- 已知诚实性：demo 的单声部续写 → `harmony_stability.available=false
+  (insufficient_polyphony)`；4 小节 seed 音符不足 → `perceived_key_match_rate`
+  为 None（不伪造）；FMD 无 provider → `available:false`
+
+#### 边界
+
+- 真实 seed 库仍待补充（锚点用合成数据验证）；真实语料锚点校准留到 seed 补齐后
+- FMD 需外部 embedding provider（bench 不引入 torch）
+- 多角色裁判仍用 FakeClient 测试；真实 API 调用需用户提供 key
 
 ---
 

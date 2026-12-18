@@ -195,7 +195,7 @@ def generate_continuation(seed_id: str, spec: SeedSpec, bars: int = 32):
 
 
 def ir_to_music21(score):
-    """把 ``chopinote_abc.parser.Score``（乐谱 IR）转成 music21 流对象。
+    """把 bench 的 ``Score`` IR（``chopinote_bench.ir``）转成 music21 流对象。
 
     基线生成器产生的是 IR（Score/Measure/Note），写出 MusicXML 需要 music21
     流。这里按 ``(staff, voice)`` 建 Part，每小节一个 Measure，``onset`` 作为
@@ -259,7 +259,7 @@ def ir_to_music21(score):
 def write_musicxml(score, path: str | Path) -> Path:
     """把乐谱写为 MusicXML 文件（自动建父目录）。
 
-    接受 music21 流对象，或 ``chopinote_abc.parser.Score``（自动转换）。
+    接受 music21 流对象，或 bench 的 ``Score`` IR（自动转换）。
     """
     from music21 import musicxml, stream
 
@@ -276,7 +276,7 @@ def write_musicxml(score, path: str | Path) -> Path:
 
 
 def build_synthetic_library(out_dir: str | Path, n: int = 16,
-                            seed: str = "v1.0") -> list[dict]:
+                            seed: str = "v1.1") -> list[dict]:
     """生成一批合成 seed + manifest.jsonl（+ 隐藏参考，见下）。
 
     生成的结构::

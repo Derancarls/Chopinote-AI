@@ -75,7 +75,7 @@ def _key_str(score) -> str:
 def random_legal_continuation(seed_score, k: int = 0,
                               bars: int = CONTINUATION_BARS):
     """随机但合法：同调同拍号，音符在音域/时值/拍容量约束内。"""
-    from chopinote_abc.parser import Measure, Note, Score
+    from .ir import Measure, Note, Score
 
     rng = _rng("random", k, "baseline-random")
     tonic = _tonic_pc(seed_score)
@@ -118,7 +118,7 @@ def random_legal_continuation(seed_score, k: int = 0,
 def motif_repeat_continuation(seed_score, k: int = 0,
                               bars: int = CONTINUATION_BARS):
     """重复 seed 的乐句并做级进移调（模板拼接基线）。"""
-    from chopinote_abc.parser import Measure, Note, Score
+    from .ir import Measure, Note, Score
 
     rng = _rng("motif", k, "baseline-motif")
     seed_measures = list(getattr(seed_score, "measures", []) or [])
@@ -174,7 +174,7 @@ def _seed_intervals(seed_score) -> list[int]:
 def ngram_continuation(seed_score, k: int = 0,
                        bars: int = CONTINUATION_BARS):
     """一阶音程马尔可夫：用 seed 的音程分布生成（训练语料缺省 = seed 自身）。"""
-    from chopinote_abc.parser import Measure, Note, Score
+    from .ir import Measure, Note, Score
 
     rng = _rng("ngram", k, "baseline-ngram")
     ivs = _seed_intervals(seed_score)

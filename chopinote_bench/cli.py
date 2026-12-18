@@ -26,6 +26,19 @@ def _print_errors(errors: list[str], header: str) -> int:
 # ── seeds ────────────────────────────────────────────────────
 
 
+def _load_callable(spec: str):
+    """加载 ``module:function`` 形式的可调用对象（用于 --embedding-provider）。"""
+    if ":" not in spec:
+        raise ValueError("格式应为 module:function")
+    mod_name, func_name = spec.rsplit(":", 1)
+    import importlib
+    mod = importlib.import_module(mod_name)
+    fn = getattr(mod, func_name)
+    if not callable(fn):
+        raise ValueError(f"{spec} 不是可调用对象")
+    return fn
+
+
 def _cmd_seeds_validate(args) -> int:
     from . import seeds as S
 
@@ -113,6 +126,14 @@ def _cmd_submission_validate(args) -> int:
 def _cmd_evaluate(args) -> int:
     from . import runner
 
+    embedding_provider = None
+    if getattr(args, "embedding_provider", None):
+        try:
+            embedding_provider = _load_callable(args.embedding_provider)
+        except Exception as e:  # noqa: BLE001
+            print(f"✗ 无法加载 embedding provider: {e}", file=sys.stderr)
+            return 2
+
     try:
         report = runner.evaluate_submission(
             args.submission,
@@ -125,6 +146,8 @@ def _cmd_evaluate(args) -> int:
             max_judge_calls=args.max_judge_calls,
             out_dir=args.out,
             internal=args.internal,
+            embedding_provider=embedding_provider,
+            judge_mode=getattr(args, "judge_mode", "single"),
         )
     except runner.ValidationError as e:
         return _print_errors(list(e.errors), "提交包校验失败")
@@ -171,6 +194,18 @@ def _cmd_audit_overlap(args) -> int:
 
     result = audit.ngram_overlap(args.submission, args.corpus,
                                  n=args.n, max_files=args.max_files)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_audit_originality(args) -> int:
+    from . import audit
+
+    result = audit.originality_report(
+        args.submission, args.corpus,
+        window_notes=args.window_notes,
+        max_files=args.max_files,
+        threshold=args.threshold)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
@@ -257,6 +292,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="裁判调用上限（0 = 不限制）")
     p.add_argument("--internal", action="store_true",
                    help="额外计算 token 层内部诊断（需要 tokenizer）")
+    p.add_argument("--embedding-provider", default=None,
+                   help="FMD 嵌入提供者，形如 module:function（可选）")
+    p.add_argument("--judge-mode", choices=("single", "debate"),
+                   default="single",
+                   help="L5 裁判模式：single（默认）或 debate（多角色/辩论）")
     p.set_defaults(func=_cmd_evaluate)
 
     # demo
@@ -287,6 +327,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n", type=int, default=8)
     p.add_argument("--max-files", type=int, default=2000)
     p.set_defaults(func=_cmd_audit_overlap)
+
+    p = ssub.add_parser("originality", help="symbolic fingerprinting 原创性报告")
+    p.add_argument("--submission", required=True)
+    p.add_argument("--corpus", required=True)
+    p.add_argument("--window-notes", type=int, default=5)
+    p.add_argument("--max-files", type=int, default=2000)
+    p.add_argument("--threshold", type=float, default=0.5)
+    p.set_defaults(func=_cmd_audit_originality)
 
     return ap
 

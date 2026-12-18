@@ -150,7 +150,7 @@ def aggregate_continuation(pairs: list[dict]) -> dict:
 
     from ..report import bootstrap_ci, mean_std
 
-    return {
+    out = {
         "available": True,
         "n_pairs": n,
         "key_match_rate": _rate([p.get("key_match") for p in pairs]),
@@ -163,3 +163,10 @@ def aggregate_continuation(pairs: list[dict]) -> dict:
         "contour_recurrence_rate": (round(sum(contour) / len(contour), 6)
                                     if contour else None),
     }
+    # v1.1: perceived_key_match_rate（K-S 估计调性一致率）
+    perceived = [p.get("perceived_key_match") for p in pairs
+                 if p.get("perceived_key_match") is not None]
+    out["perceived_key_match_rate"] = _rate(perceived) if perceived else None
+    out["perceived_key_match_reason"] = (
+        None if perceived else "无法估计调性（样本不足或直方图退化）")
+    return out
