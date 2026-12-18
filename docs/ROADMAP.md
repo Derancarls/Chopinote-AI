@@ -2996,7 +2996,7 @@ Chopinote Bench 指标增强与乐理层评测**已全部落地**，版本号从
 #### 验证
 
 - 全量 `pytest`：**769 passed / 45 skipped / 0 failed**（原有 686 + 新增 83）
-- contracts 环境（屏蔽 music21）：**179 passed / 7 skipped**
+- contracts 环境（屏蔽 music21 + numpy）：**177 passed / 9 skipped**
 - `chopinote-bench demo --out /tmp/bench-v11 --n-seeds 4` 离线成功，报告含三子块
 - 锚点（`tests/test_bench_theory_anchors.py` 10 项）验证方向：真实类锚点的
   `chord_explainability` / `diatonic_chord_rate` / `key_confidence` /

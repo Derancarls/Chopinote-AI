@@ -584,6 +584,8 @@ def test_fmd_no_samples():
 
 
 def test_fmd_with_fake_provider():
+    """FMD 需要 numpy（Frechet 距离）；contracts 环境（裸 Python）自动 skip。"""
+    pytest.importorskip("numpy")
     from chopinote_bench.metrics.fmd import evaluate_fmd
 
     def embedder(scores):
