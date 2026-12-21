@@ -17,6 +17,15 @@ import torch
 import torch.nn.functional as F
 
 from .model import MusicTransformer
+from .func_conditions import (
+    NO_FUNC_ID,
+    annotation_bar_func_ids,
+    bar_index_per_token,
+    build_func_ids,
+    dominant_func_id,
+    func_id_from_roman,
+    position_per_token,
+)
 from chopinote_dataset.tokenizer import REMITokenizer, key_name_to_tonic_midi
 
 
@@ -338,33 +347,17 @@ _SECTION_TYPE_IDS: dict[str, int] = {
 }
 
 
-_FUNC_T = frozenset({'I', 'i', 'vi', 'VI', 'iii', 'III'})
-_FUNC_SD = frozenset({'IV', 'iv', 'ii', 'II', 'ii°', 'N', 'It6', 'Fr6', 'Ger6'})
-_FUNC_D = frozenset({'V', 'v', 'V7', 'vii', 'VII', 'vii°', 'vii°7'})
-
-
 def _func_category(func: str | None) -> int:
     """Map Roman-numeral harmony to 0=unknown, 1=T, 2=SD, 3=D, 4=SDom.
 
     Matching is by exact Roman numeral, never by prefix: `startswith('ii')`
     also matches `iii`, which silently classified the mediant as subdominant
     (and disagreed with `III`, which matched the tonic branch).
+
+    v0.4.4: 判定表移进 `func_conditions`（与训练侧标注共用同一张
+    `FUNC_NAME_TO_ID`），本函数只做转发，避免两处各写一份而漂移。
     """
-    if not func:
-        return 0
-    # Applied chords (e.g. V/V) have no dedicated class in training labels.
-    if '/' in func:
-        return 0
-    if func in _FUNC_D:
-        return 3
-    # iv (minor subdominant) is the only SDom spelling the planner emits.
-    if func.startswith('iv'):
-        return 4
-    if func in _FUNC_SD:
-        return 2
-    if func in _FUNC_T:
-        return 1
-    return 0
+    return func_id_from_roman(func)
 
 
 def _bar_note_intervals(tokens: list[int], tokenizer) -> dict[int, list[int]]:
@@ -544,23 +537,16 @@ def _build_inference_conditioning(
             ),
         }
 
-    bar_ids: list[int] = []
-    position_vals: list[int] = []
-    current_bar = -1
-    current_position = 0
-    position_tids = getattr(model, 'position_tids', set())
-    for tid in tokens:
-        if tid == tokenizer.bar_token_id:
-            current_bar += 1
-            current_position = 0
-        elif tid in position_tids:
-            ts = tokenizer.decode_token(tid)
-            try:
-                current_position = int(ts[len(tokenizer.POSITION) + 1:-1])
-            except ValueError:
-                current_position = 0
-        bar_ids.append(max(0, current_bar))
-        position_vals.append(current_position)
+    # token → (bar, position) 用 `func_conditions` 的扫描器，训练/推理共用同一
+    # 份边界定义（`<Bar>` 复位 position、`<Position p>` 更新、其后的 token 归
+    # 属该 position）。旧实现自己重扫一遍，与 func 通道的扫描可能漂移。
+    _bar_scan = bar_index_per_token(tokens, tokenizer.bar_token_id)
+    # model 的 position 映射可能缺（use_dur_sat/use_voice_bias 都关时），
+    # 回退到 tokenizer 的默认表。
+    _pos_map = getattr(model, 'position_tid_to_value', None)
+    position_vals = position_per_token(
+        tokens, tokenizer.bar_token_id, _pos_map)
+    bar_ids = [max(0, b) for b in _bar_scan]
 
     bar_count = max(bar_ids) + 1
 
@@ -591,18 +577,21 @@ def _build_inference_conditioning(
     seed_side: dict[str, list[int]] = {}
     seed_bar_func_ids: dict[int, int] = {}
     if seed_annotation:
-        from chopinote_model.dataset import _FUNC_NAME_TO_ID
-        for b in seed_annotation.get('func', {}).get('bar_funcs', []) or []:
-            seed_bar_func_ids[b.get('bar', -1)] = _FUNC_NAME_TO_ID.get(
-                b.get('func', ''), 0)
-        if seed_bar_count > 0:
-            try:
-                from chopinote_model.seed_annotation import (
-                    side_channels_from_annotation)
-                seed_side = side_channels_from_annotation(
-                    seed_annotation, n, tokenizer.bar_token_id, tokens)
-            except Exception:  # noqa: BLE001
-                seed_side = {}
+        # 同一张映射表 + 同一个 schema 门禁（v1 标注视为无标注），与训练侧
+        # `dataset.__getitem__` 完全同源；不再就地 `_FUNC_NAME_TO_ID.get`。
+        seed_bar_func_ids = annotation_bar_func_ids(
+            seed_annotation.get('func'))
+        try:
+            from chopinote_model.seed_annotation import (
+                side_channels_from_annotation)
+            seed_side = side_channels_from_annotation(
+                seed_annotation, n, tokenizer.bar_token_id, tokens)
+        except Exception as e:  # noqa: BLE001
+            # 不静默吞掉：side_channels 是纯函数，失败说明标注结构有问题，
+            # 继续跑会让 seed 的 fig/cadence 侧信道悄悄退化成 0。
+            logger.warning('seed side channels 展开失败，seed 区 fig/cadence '
+                           '回退到 token 扫描: %r', e)
+            seed_side = {}
 
     def _ssf_for_bar(bar_idx: int) -> list[float]:
         # Training builds the SSF field from the bar-level functional label
@@ -665,19 +654,76 @@ def _build_inference_conditioning(
 
     ssf_by_bar = [_ssf_for_bar(b) for b in range(bar_count)]
 
-    def _func_for_bar(bar_idx: int) -> int:
-        if bar_idx < seed_bar_count:
-            return seed_bar_func_ids.get(bar_idx, 0)
+    # ── Functional Harmony 三粒度（v0.4.4：与训练侧同源）────────────
+    #
+    # 训练侧 `dataset.__getitem__` 从 LMDB 的 func 标注展开三路条件；推理侧
+    # 必须产出**同语义**的条件。两者共用 `func_conditions` 的编码表与展开
+    # 函数，分歧只可能出现在「数据来源」上：
+    #
+    #   * seed 区 —— 标注（`seed_annotation`）与训练侧 LMDB 标注同源，
+    #     三路都走 `build_func_ids`；
+    #   * 生成区 —— A1 只规划到 bar 级，因此只有 bar 通道有真实数据。
+    #     beat 通道在生成区**没有** beat 级规划，不得用 bar 值伪装（见下方
+    #     `func_beat_ids`）。
+    #
+    # 标注在整条前缀上展开（`tokens` 含已生成部分），取值只取决于每个 token
+    # 自身的 (bar, position)，因此在生成区切片使用不会改变 seed 区的结果；
+    # 反过来只喂 seed 前缀会让「同一个 seed 在不同生成长度下条件不同」。
+    seed_func_full: dict[str, list[int]] | None = None
+    if seed_annotation:
+        # 段落序号必须与**产出该 func 标注的 SSF** 一致：`annotate_from_ssf`
+        # 的 section_funcs[i] 与 `tonic_fields[i]` 下标对齐，而后者与
+        # `ssf['section_start_bars']` 下标对齐。优先直接用标注里的
+        # section_start_bars；缺失时按同一算法从 sec / ssf 的 token offset
+        # 重新推导（与训练侧 dataset 的推导完全同构）。
+        _ssf_ann = seed_annotation.get('ssf') or {}
+        _sec_ann = seed_annotation.get('sec') or {}
+        seed_func_full = build_func_ids(
+            tokens, seed_annotation.get('func'),
+            bar_token_id=tokenizer.bar_token_id,
+            position_tid_to_value=getattr(
+                model, 'position_tid_to_value', None),
+            section_start_bars_override=_ssf_ann.get('section_start_bars'),
+            section_token_positions=(
+                _sec_ann.get('section_token_positions')
+                or _ssf_ann.get('section_boundaries')),
+            warn_missing_beat=True,
+        )
+
+    def _seed_func(channel: str, token_idx: int) -> int:
+        if seed_func_full is None:
+            return NO_FUNC_ID
+        values = (seed_func_full or {}).get(channel)
+        if values is None or token_idx >= len(values):
+            return NO_FUNC_ID
+        return values[token_idx]
+
+    def _planned_func_for_bar(bar_idx: int) -> int:
+        """生成区 bar 级功能：罗马数字 → 与标注侧同一张 ID 表。"""
         if not getattr(a1, 'harmony', None):
             return 0
         chord = a1.get_chord(bar_idx - seed_bar_count)
-        return _func_category(chord.func if chord else None)
+        return func_id_from_roman(chord.func if chord else None)
+
+    def _func_for_bar(bar_idx: int) -> int:
+        if bar_idx < seed_bar_count:
+            return seed_bar_func_ids.get(bar_idx, 0)
+        return _planned_func_for_bar(bar_idx)
 
     func_by_bar = [_func_for_bar(b) for b in range(bar_count)]
-    func_by_section: dict[int, int] = {}
-    for rel_bar, chord in enumerate(getattr(a1, 'harmony', []) or []):
-        sec_id, _, _ = _section_info(seed_bar_count + rel_bar)
-        func_by_section.setdefault(sec_id, _func_category(chord.func))
+
+    # 段落级：训练侧的 `section_funcs` 来自整段 TonicField 场分类，推理侧
+    # 只有 bar 级规划，因此取「该段内规划和弦的主导功能」（忽略 0，平局取
+    # 先出现者）。旧实现用 `setdefault` 取**段首和弦**，与段落级语义无关。
+    planned_by_section: dict[int, list[int]] = {}
+    for rel_bar in range(max(0, bar_count - seed_bar_count)):
+        sec_id = section_info[seed_bar_count + rel_bar][0]
+        planned_by_section.setdefault(sec_id, []).append(
+            _planned_func_for_bar(seed_bar_count + rel_bar))
+    func_by_section: dict[int, int] = {
+        sec_id: dominant_func_id(values)
+        for sec_id, values in planned_by_section.items()
+    }
 
     voice_counts = _compute_voice_counts(tokens)
     device = next(model.parameters()).device
@@ -835,17 +881,47 @@ def _build_inference_conditioning(
         'dur_sat_ids': dur_sat_ids,
         'fig_ids': fig_ids,
         'cadence_ids': cadence_ids,
+        # ── func_sec_ids ──
+        # seed 区走标注展开（与训练侧逐 token 同源）；生成区走 A1 段落规划。
+        # `_section_info` 对 seed 区恒返回 0，因此旧实现在整个 seed 区把
+        # `func_sec_ids` 填成 0，训练侧的 section_funcs 条件在推理时丢失。
         'func_sec_ids': torch.tensor(
-            [func_by_section.get(section_info[b][0], 0) for b in bar_ids],
+            [
+                _seed_func('func_sec_ids', i) if bar_ids[i] < seed_bar_count
+                else func_by_section.get(section_info[bar_ids[i]][0],
+                                         NO_FUNC_ID)
+                for i in range(n)
+            ],
             dtype=torch.long,
             device=device,
         ),
+        # ── func_bar_ids ──
+        # seed 区同样走标注展开（旧实现用 `seed_bar_func_ids` 按 bar 查表，
+        # 与标注展开在「第一个 <Bar> 之前」等边界上不同）；生成区走规划。
         'func_bar_ids': torch.tensor(
-            [func_by_bar[b] for b in bar_ids], dtype=torch.long, device=device),
-        # A1 currently exposes bar-level harmony only. Keep the beat field
-        # explicitly synchronized to that source until beat planning exists.
+            [
+                _seed_func('func_bar_ids', i) if bar_ids[i] < seed_bar_count
+                else func_by_bar[bar_ids[i]]
+                for i in range(n)
+            ],
+            dtype=torch.long,
+            device=device,
+        ),
+        # ── func_beat_ids ──
+        # 训练侧的 beat 通道是真正的 (bar, position) 级标注，缺标注处为 0。
+        # A1 只规划到 bar 级 —— **不得**把 bar 值复制到 beat 通道（那是把
+        # bar 级条件伪装成 beat 级条件，模型在推理时看到的分布训练时从未
+        # 出现过）。生成区没有 beat 级规划，因此恒为 0（PAD/未知），与
+        # 训练侧「该 position 无 beat 标注」的语义一致。
         'func_beat_ids': torch.tensor(
-            [func_by_bar[b] for b in bar_ids], dtype=torch.long, device=device),
+            [
+                _seed_func('func_beat_ids', i) if bar_ids[i] < seed_bar_count
+                else NO_FUNC_ID
+                for i in range(n)
+            ],
+            dtype=torch.long,
+            device=device,
+        ),
         'ssf_fields': ssf_fields,
     }
 

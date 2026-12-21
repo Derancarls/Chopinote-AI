@@ -41,6 +41,23 @@ def _load_script(name: str):
     return module
 
 
+def _load_func_conditions():
+    """按路径加载共享的 func 条件模块（不 import 包，避免拉起 torch）。
+
+    v0.4.4 起功能名 → ID 的映射表与 per-token 展开逻辑都收敛在
+    `chopinote_model/func_conditions.py`（训练/推理同源），`dataset.py`
+    只保留别名转发。该模块只依赖 typing / logging，tokenizer 也是函数内
+    惰性导入，因此可以安全地按路径加载。
+    """
+    path = ROOT / 'chopinote_model' / 'func_conditions.py'
+    spec = importlib.util.spec_from_file_location(
+        '_parity_func_conditions', path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def _dataset_constants() -> dict:
     """Extract _FUNC_NAME_TO_ID / _CADENCE_NAME_TO_ID / _build_ssf_from_func_ids.
 
@@ -51,9 +68,9 @@ def _dataset_constants() -> dict:
 
     src = (ROOT / 'chopinote_model/dataset.py').read_text(encoding='utf-8')
     ns: dict = {}
-    m = re.search(r'^_FUNC_NAME_TO_ID = (\{[^}]*\})', src, re.M)
-    assert m, '_FUNC_NAME_TO_ID 未找到'
-    ns['_FUNC_NAME_TO_ID'] = eval(m.group(1))  # noqa: S307
+    # 映射表本身在 func_conditions（单一真值来源）；dataset 里的
+    # `_FUNC_NAME_TO_ID` 只是指向它的别名，因此直接读共享模块。
+    ns['_FUNC_NAME_TO_ID'] = dict(_load_func_conditions().FUNC_NAME_TO_ID)
     m = re.search(r'^_CADENCE_NAME_TO_ID = (\{[^}]*\})', src, re.M)
     assert m, '_CADENCE_NAME_TO_ID 未找到'
     ns['_CADENCE_NAME_TO_ID'] = eval(m.group(1))  # noqa: S307
@@ -210,8 +227,14 @@ def test_seed_func_mapping_comes_from_dataset_table():
     """func 侧信道必须复用 dataset 的映射表，而非 planner 的罗马数字表。"""
     src = (ROOT / 'chopinote_model/seed_annotation.py').read_text(
         encoding='utf-8')
-    assert 'from chopinote_model.dataset import _FUNC_NAME_TO_ID' in src
+    assert 'from chopinote_model.func_conditions import build_func_ids' in src
     assert '_func_category' not in src
+
+    # dataset 侧的 `_FUNC_NAME_TO_ID` 必须是共享模块的同一张表（别名转发），
+    # 而不是又一份字面量 —— 两份字面量正是「1/2/3/4 永远匹配不上」的根因。
+    dataset_src = (ROOT / 'chopinote_model/dataset.py').read_text(
+        encoding='utf-8')
+    assert '_FUNC_NAME_TO_ID = FUNC_NAME_TO_ID' in dataset_src
 
 
 def test_side_channel_length_mismatch_returns_empty(annotation, tokenizer):
@@ -240,8 +263,11 @@ def _side_channels(annotation, n_tokens, bar_token_id, tokens):
     fake_dataset = types.ModuleType('chopinote_model.dataset')
     fake_dataset._CADENCE_NAME_TO_ID = consts['_CADENCE_NAME_TO_ID']
     fake_dataset._FUNC_NAME_TO_ID = consts['_FUNC_NAME_TO_ID']
-    saved = {k: sys.modules.get(k) for k in ('chopinote_model.dataset',)}
+    fake_func_conditions = _load_func_conditions()
+    keys = ('chopinote_model.dataset', 'chopinote_model.func_conditions')
+    saved = {k: sys.modules.get(k) for k in keys}
     sys.modules['chopinote_model.dataset'] = fake_dataset
+    sys.modules['chopinote_model.func_conditions'] = fake_func_conditions
     try:
         return ns['side_channels_from_annotation'](
             annotation, n_tokens, bar_token_id, tokens)

@@ -22,11 +22,23 @@ token，扫描结果恒为 0，与训练侧不一致。
 from __future__ import annotations
 
 import importlib.util
+import logging
 import sys
 from pathlib import Path
 from typing import Any
 
 _ROOT = Path(__file__).resolve().parents[1]
+logger = logging.getLogger(__name__)
+
+
+def _warn(msg: str, *args) -> None:
+    """标注链路上任何一环失败都必须可见。
+
+    这些纯函数失败时若静默 `pass`，对应的侧信道会悄悄退化成 0 —— 而
+    「0 = PAD/未知」与「标注真的缺失」在下游无法区分，训练/推理一致性就
+    在无声无息中被破坏。
+    """
+    logger.warning(msg, *args)
 
 
 def _load_script(name: str):
@@ -39,43 +51,72 @@ def _load_script(name: str):
     return module
 
 
+def _seed_section_data(tokens: list[int]) -> dict | None:
+    """对 seed 现场算段落标注（`section_token_positions` 等）。
+
+    训练侧 SSF 标注（`scripts/generate_ssf.py::_process_one`）读的是 LMDB 的
+    `v5:<id>:sec`，而那条记录由 `structure_annotator._analyze_tokens` 产出。
+    seed 不在 LMDB 里，因此调用**同一个**纯函数现算，保证
+    `compute_ssf_from_tokens` 拿到的 sec 结构与训练侧同构。
+
+    返回 None（token 太少 / 小节太少）时，与训练侧「无 sec 记录」一致：
+    `compute_ssf_from_tokens` 会退化成整曲一段。
+    """
+    try:
+        ann = _load_script('structure_annotator')
+        data = ann._analyze_tokens(list(tokens))
+    except Exception as e:  # noqa: BLE001
+        _warn('seed 段落标注失败，退化为整曲一段: %r', e)
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def annotate_seed_tokens(tokens: list[int], tokenizer=None) -> dict[str, Any]:
     """对 seed token 计算 SSF / func / fig / cadence 标注。
 
     Returns:
-        {'ssf': dict, 'func': dict, 'fig': dict, 'cadence': dict}
+        {'ssf': dict, 'func': dict, 'fig': dict, 'cadence': dict, 'sec': dict}
         任一环节失败时对应值为 {}，调用方应回退到 token 扫描。
     """
     result: dict[str, Any] = {
-        'ssf': {}, 'func': {}, 'fig': {}, 'cadence': {},
+        'ssf': {}, 'func': {}, 'fig': {}, 'cadence': {}, 'sec': {},
     }
 
     # ── SSF ────────────────────────────────────────────────
+    #
+    # `compute_ssf_from_tokens` 的第二参数就是**段落标注**（sec），它决定
+    # TonicField 怎么切段，进而决定 `section_funcs` 的序号含义。修复前这里
+    # 传 `None`（= 整曲一段），于是 seed 的 section_funcs 永远只有一个
+    # 段落条目；推理侧也就无从恢复「seed 有几段」这一条件。
+    sec_data = _seed_section_data(tokens)
     try:
         gen_ssf = _load_script('generate_ssf')
         gen_ssf._init_note_on_range()
         result['ssf'] = gen_ssf.compute_ssf_from_tokens(
-            list(tokens), None,
+            list(tokens), sec_data,
             TONIC_IDS=gen_ssf._get_tonic_ids(),
             POSITION_IDS=gen_ssf._get_position_ids(),
         )
-    except Exception:  # noqa: BLE001
+        result['sec'] = sec_data or {}
+    except Exception as e:  # noqa: BLE001
+        # 不静默吞掉：SSF 失败会让 func / cadence 全链失效，必须可见。
+        _warn('seed SSF 标注失败，func/cadence 侧信道将退化为 0: %r', e)
         return result
 
     # ── func（依赖 SSF）────────────────────────────────────
     try:
         ann_func = _load_script('annotate_function')
         result['func'] = ann_func.annotate_from_ssf(result['ssf'])
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        _warn('seed func 标注失败，func 三路条件将退化为 0: %r', e)
 
     # ── fig ────────────────────────────────────────────────
     try:
         gen_fig = _load_script('generate_fig')
         gen_fig._init_constants()
         result['fig'] = gen_fig.classify_tokens(list(tokens))
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        _warn('seed fig 标注失败，fig 侧信道将退化为 0: %r', e)
 
     # ── cadence（依赖 func 的 beat_funcs + SSF 的 beat_fields）──
     try:
@@ -86,8 +127,8 @@ def annotate_seed_tokens(tokens: list[int], tokenizer=None) -> dict[str, Any]:
                 'cadences': ann_cad.detect_cadences(
                     beat_funcs, result['ssf'].get('beat_fields', {})),
             }
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        _warn('seed cadence 标注失败，cadence 侧信道将退化为 0: %r', e)
 
     return result
 
@@ -160,25 +201,24 @@ def side_channels_from_annotation(
             cad_ids[i] = cur
         out['cadence_ids'] = cad_ids
 
-    # ── func：bar 级 ───────────────────────────────────────
-    bar_funcs = annotation.get('func', {}).get('bar_funcs', [])
-    if bar_funcs:
-        # 训练侧 dataset 用 _FUNC_NAME_TO_ID 把 bar 标注（'T'/'SD'/'D'/
-        # 'SDom'/'non-func'）映射成 func_bar_ids；推理侧必须用同一张表，
-        # 否则 1/2/3/4 永远匹配不上（generate 侧的和声分类器只认罗马数字，
-        # 是给 planner 和声用的，不能用于 seed 标注）。
-        from chopinote_model.dataset import _FUNC_NAME_TO_ID
+    # ── func：三粒度 ───────────────────────────────────────
+    # 展开逻辑与训练侧 dataset 共用 `func_conditions.build_func_ids`。
+    # 旧实现只产出 bar 通道，且自己重写了一遍「bar 序号 → per-token」扫描，
+    # 与 dataset 的实现各写一份（段落/节拍通道则完全缺失）。
+    func_data = annotation.get('func')
+    if func_data:
+        from chopinote_model.func_conditions import build_func_ids
 
-        bar_to_func = {
-            b['bar']: _FUNC_NAME_TO_ID.get(b.get('func', ''), 0)
-            for b in bar_funcs
-        }
-        func_ids = [0] * n_tokens
-        bar_idx = -1
-        for i, tid in enumerate(tokens):
-            if tid == bar_token_id:
-                bar_idx += 1
-            func_ids[i] = bar_to_func.get(bar_idx, 0)
-        out['func_bar_ids'] = func_ids
+        ssf_ann = annotation.get('ssf') or {}
+        sec_ann = annotation.get('sec') or {}
+        out.update(build_func_ids(
+            tokens,
+            func_data,
+            bar_token_id=bar_token_id,
+            section_start_bars_override=ssf_ann.get('section_start_bars'),
+            section_token_positions=(
+                sec_ann.get('section_token_positions')
+                or ssf_ann.get('section_boundaries')),
+        ))
 
     return out

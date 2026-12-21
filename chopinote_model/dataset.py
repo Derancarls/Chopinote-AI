@@ -8,6 +8,11 @@ from typing import Optional
 import torch
 from torch.utils.data import Dataset, DataLoader
 from .config import NO_SECTION_ID, NO_SECTION_TYPE_ID
+from .func_conditions import (
+    FUNC_NAME_TO_ID,
+    build_func_ids,
+    crop_channel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -125,10 +130,10 @@ def _compute_dur_sat_ids(tokens: list[int], bar_token_id: int = 4) -> list[int]:
 
 _CADENCE_NAME_TO_ID = {'PAC': 1, 'IAC': 2, 'HC': 3, 'DC': 4, 'PC': 5}
 
-# Functional-harmony labels → embedding ids. Module-level so the inference side
-# can map seed annotations onto the same ids; it used to be a local inside
-# __getitem__, which made the mapping unreachable from outside.
-_FUNC_NAME_TO_ID = {'T': 1, 'SD': 2, 'D': 3, 'SDom': 4}
+# Functional-harmony labels → embedding ids. The table now lives in
+# `func_conditions` (single source shared with the inference side); this alias
+# keeps the historical import path working for external callers.
+_FUNC_NAME_TO_ID = FUNC_NAME_TO_ID
 
 
 def _compute_cadence_ids(tokens: list[int], cadence_data: Optional[dict],
@@ -617,6 +622,64 @@ class TokenDataset(Dataset):
                 self._cache_cadence.popitem(last=False)
         return data
 
+    def _load_ssf_section_starts(self, file_idx: int) -> Optional[list[int]]:
+        """读取**产出 func 标注的那份 SSF** 的 `section_start_bars`。
+
+        `annotate_function.annotate_from_ssf` 的 `section_funcs[i]` 与
+        `tonic_fields[i]` 下标对齐，而 `tonic_fields` 由
+        `compute_ssf_from_tokens` 按它自己的 `section_start_bars` 切段产出。
+        也就是说：**段落序号是 SSF 记录的属性，不是 sec 记录的属性**。
+
+        而 `annotate_sections_v2` 在 func 标注**之后**还会覆写 `v5:<id>:sec`
+        （它的输入是 cadence + 旧 ssf），所以用当前 sec 的 token offset 反推
+        段落序号，可能与 func 标注产出时的切段不一致 → `section_funcs[i]`
+        读到别的段落的标签。
+
+        因此优先取 SSF 记录里的 `section_start_bars`（唯一权威），缺失时才
+        退回「按 sec 的 token offset 重算」（与标注侧同算法）。
+        """
+        cache = getattr(self, '_cache_ssf_starts', None)
+        if cache is None:
+            from collections import OrderedDict
+            cache = self._cache_ssf_starts = OrderedDict()
+
+        if self.use_lmdb:
+            fid = self.file_ids[file_idx]
+            if fid in cache:
+                cache.move_to_end(fid)
+                return cache[fid]
+            data = self.lmdb.get_ssf(fid)
+        else:
+            fid = file_idx
+            if fid in cache:
+                cache.move_to_end(fid)
+                return cache[fid]
+            path = self._resolve_path(self.file_paths[file_idx])
+            ssf_path = path.with_suffix('.ssf.json')
+            if not ssf_path.exists():
+                data = None
+            else:
+                try:
+                    with open(ssf_path, 'r') as f:
+                        data = json.load(f)
+                except Exception:
+                    data = None
+
+        starts = None
+        if isinstance(data, dict):
+            raw = data.get('section_start_bars')
+            if raw:
+                try:
+                    starts = sorted({int(b) for b in raw})
+                except (TypeError, ValueError):
+                    starts = None
+
+        cache[fid] = starts
+        cache.move_to_end(fid)
+        if len(cache) > self._cache_max:
+            cache.popitem(last=False)
+        return starts
+
     def _section_start_bars_for(self, tokens: list[int],
                                 section_data: dict | None = None
                                 ) -> list[int] | None:
@@ -863,79 +926,34 @@ class TokenDataset(Dataset):
         # ── 和弦数据 — v0.3.0 已移除 Chord tokens, 不再需要 .chord.json ──
 
         # ── 功能化和声 three granularities (v0.3.3): 段落/小节/节拍 ──
+        #
+        # 展开逻辑与推理侧共用 `func_conditions.build_func_ids`，因此编码表、
+        # 段落边界定义、缺省值与 token 对齐方式不可能再各自漂移。
+        #
+        # v0.4.4 之前的实现有两处与标注侧不同源：
+        #   1. 段落序号用「section_token_positions 的出现次数」递增，而标注侧
+        #      (`compute_ssf_from_tokens`) 是把 token offset 换算成 bar 号后
+        #      去重并强制从 0 开始 —— 段落序号错位时 section_funcs[i] 会被
+        #      读成别的段落的标签；
+        #   2. 裁剪写了两份 (`start>0` 走 `[start:start+T+1][:-1]`，否则
+        #      `[:T]`)，语义相同但容易各自跑偏。
         func_data = self._load_func_data(file_idx)
-        n_total = len(tokens)
-
-        # —— 段落级 func_sec_ids ——
-        if func_data is not None and func_data.get('version', 1) >= 2:
-            sec_to_func: dict[int, int] = {}
-            for entry in func_data.get('section_funcs', []):
-                sec_to_func[entry.get('section', -1)] = \
-                    _FUNC_NAME_TO_ID.get(entry.get('func', ''), 0)
-            # Use section_boundaries from SSF (loaded below) or sec_data
-            # We'll fill after SSF load, placeholder for now
-            func_sec_full = [0] * n_total
-            if section_data is not None:
-                boundaries = section_data.get('section_token_positions', [0])
-                sec_idx = -1
-                for i in range(n_total):
-                    if i in boundaries:
-                        sec_idx += 1
-                    func_sec_full[i] = sec_to_func.get(sec_idx, 0)
-            if start > 0:
-                func_sec_ids = torch.tensor(func_sec_full[start:start + T + 1][:-1], dtype=torch.long)
-            else:
-                func_sec_ids = torch.tensor(func_sec_full[:T], dtype=torch.long)
-
-            # —— 小节级 func_bar_ids ——
-            bar_to_func: dict[int, int] = {}
-            for entry in func_data.get('bar_funcs', []):
-                bar_to_func[entry.get('bar', -1)] = \
-                    _FUNC_NAME_TO_ID.get(entry.get('func', ''), 0)
-            func_bar_full = [0] * n_total
-            bar_idx = -1
-            for i, tid in enumerate(tokens):
-                if tid == 4:
-                    bar_idx += 1
-                func_bar_full[i] = bar_to_func.get(bar_idx, 0)
-            if start > 0:
-                func_bar_ids = torch.tensor(func_bar_full[start:start + T + 1][:-1], dtype=torch.long)
-            else:
-                func_bar_ids = torch.tensor(func_bar_full[:T], dtype=torch.long)
-
-            # —— 节拍级 func_beat_ids ——
-            beat_key_to_func: dict[tuple, int] = {}
-            for entry in func_data.get('beat_funcs', []):
-                b = entry.get('bar', -1)
-                p = entry.get('pos', -1)
-                beat_key_to_func[(b, p)] = \
-                    _FUNC_NAME_TO_ID.get(entry.get('func', ''), 0)
-            func_beat_full = [0] * n_total
-            bar_idx_beat = -1
-            current_pos_val = 0
-            for i, tid in enumerate(tokens):
-                if tid == 4:
-                    bar_idx_beat += 1
-                    current_pos_val = 0
-                elif tid in _DURSAT_POSITION_IDS:
-                    # Parse position value from Position token
-                    for pos_tid, pos_val in _DURSAT_POS_TO_VAL.items():
-                        if tid == pos_tid:
-                            current_pos_val = pos_val
-                            break
-                func_beat_full[i] = beat_key_to_func.get((bar_idx_beat, current_pos_val), 0)
-            if start > 0:
-                func_beat_ids = torch.tensor(func_beat_full[start:start + T + 1][:-1], dtype=torch.long)
-            else:
-                func_beat_ids = torch.tensor(func_beat_full[:T], dtype=torch.long)
-        else:
-            # v1 format or no .func.json — all-zero harmony plan (neutral SSF).
-            func_sec_full = [0] * n_total
-            func_bar_full = [0] * n_total
-            func_beat_full = [0] * n_total
-            func_sec_ids = torch.zeros(T, dtype=torch.long)
-            func_bar_ids = torch.zeros(T, dtype=torch.long)
-            func_beat_ids = torch.zeros(T, dtype=torch.long)
+        func_full = build_func_ids(
+            tokens,
+            func_data,
+            # 段落序号以**产出该 func 标注的 SSF 记录**为准（见
+            # `_load_ssf_section_starts`）；缺失时才按 sec 的 token offset
+            # 重算 —— 与标注侧 `compute_ssf_from_tokens` 同一算法。
+            section_start_bars_override=self._load_ssf_section_starts(file_idx),
+            section_token_positions=(
+                (section_data or {}).get('section_token_positions')),
+        )
+        func_sec_ids = torch.tensor(
+            crop_channel(func_full['func_sec_ids'], start, T), dtype=torch.long)
+        func_bar_ids = torch.tensor(
+            crop_channel(func_full['func_bar_ids'], start, T), dtype=torch.long)
+        func_beat_ids = torch.tensor(
+            crop_channel(func_full['func_beat_ids'], start, T), dtype=torch.long)
 
         # ── SSF conditioning: causal sliding field (v0.4.2-fix9~fix11) ────────
         #
