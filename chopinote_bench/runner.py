@@ -22,7 +22,11 @@ from .metrics import distribution as L2_DIST
 from .metrics import legality as L1_LEGAL
 from .metrics import theory as L3_THEORY
 from .metrics import continuation as L4_CONT
-from .protocol import validate_submission
+from .protocol import (
+    SubmissionValidationError,
+    ValidatedSubmission,
+    load_validated_submission,
+)
 from .report import write_report
 from .seeds import load_manifest, load_snapshot, validate_snapshot
 from .version import (
@@ -48,17 +52,25 @@ class JudgeUnavailableError(Exception):
 
 
 def _load_snapshot_and_submission(submission_dir: str | Path,
-                                  snapshot_path: str | Path):
+                                  snapshot_path: str | Path,
+                                  k_samples: int | None = None
+                                  ) -> tuple[dict, ValidatedSubmission]:
+    """载入并校验快照与提交包。
+
+    返回的 ``ValidatedSubmission`` 是唯一可信的输出清单：每条 ``(seed_id, k)``
+    唯一、文件与之严格对应、路径已确认位于 ``outputs/`` 内。后续评分只迭代它，
+    不再重新读取未经验证的 ``submission.json``。
+    """
     snap = load_snapshot(snapshot_path)
     snap_errs = validate_snapshot(snap)
     if snap_errs:
         raise ValidationError(snap_errs)
-    errs = validate_submission(submission_dir, snap)
-    if errs:
-        raise ValidationError(errs)
-    meta_path = Path(submission_dir) / "submission.json"
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    return snap, meta
+    try:
+        validated = load_validated_submission(submission_dir, snap,
+                                              k_samples=k_samples)
+    except SubmissionValidationError as e:
+        raise ValidationError(e.errors) from e
+    return snap, validated
 
 
 def _seed_scores(snapshot: dict, root: str | Path) -> dict:
@@ -125,15 +137,16 @@ def evaluate_submission(submission_dir: str | Path,
     from .score import ScoreParseError, load_score
 
     submission_dir = Path(submission_dir)
-    snap, meta = _load_snapshot_and_submission(submission_dir, snapshot_path)
+    snap, validated = _load_snapshot_and_submission(submission_dir,
+                                                    snapshot_path, k_samples)
+    meta = validated.meta
 
     # seed 根目录：默认从 snapshot 的 file 相对路径推断（manifest 所在目录）
     if seed_root is None:
         seed_root = Path(snapshot_path).parent
     seed_scores = _seed_scores(snap, seed_root)
 
-    k = int(k_samples or (meta.get("sample_config") or {}).get(
-        "k_samples", 4))
+    k = validated.k_samples
 
     # ── 逐样本解析 + L1 ──
     parsed: list[dict] = []       # 合法样本
@@ -146,12 +159,11 @@ def evaluate_submission(submission_dir: str | Path,
         sid = s["seed_id"]
         strata_of[sid] = _strata_from_seed(seed_scores.get(sid))
 
-    for declared in (meta.get("outputs") or []):
-        sid = declared["seed_id"]
-        kk = int(declared["k"])
-        path = submission_dir / declared["file"]
+    for declared in validated.outputs:
+        sid = declared.seed_id
+        kk = declared.k
         try:
-            score = load_score(path)
+            score = load_score(declared.path)
         except ScoreParseError as e:
             failures.append({"seed_id": sid, "k": kk,
                              "reason": f"parse_error: {e}"})
@@ -219,7 +231,7 @@ def evaluate_submission(submission_dir: str | Path,
         "n_seeds": len(snap.get("selected") or []),
         "k": k,
         "n_expected": n_expected,
-        "n_received": len(meta.get("outputs") or []),
+        "n_received": len(validated.outputs),
         "n_parsed": len(parsed) + sum(
             1 for f in failures if not f["reason"].startswith("parse_error")),
         "n_legal": len(parsed),
