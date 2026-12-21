@@ -179,15 +179,257 @@ def test_theory_rules_structure():
     assert "ending_cadence" in out
 
 
+def _rule_status(label, status, violations):
+    return {"rule": T.RULE_FUNCTIONS[label], "status": status,
+            "violations": violations}
+
+
 def test_aggregate_theory():
+    def _result(pf):
+        return {
+            "per_rule": {"parallel_fifths": pf},
+            "rule_status": {"parallel_fifths": _rule_status(
+                "parallel_fifths", "ok", pf)},
+            "ending_cadence": "PAC" if pf else "None",
+        }
+
+    results = [_result(2), _result(0)]
+    out = T.aggregate_theory(results, total_bars=64)
+    assert out["parallel_fifths"]["count"] == 2
+    assert out["parallel_fifths"]["per_100_bars"] == pytest.approx(2 * 100 / 64, abs=1e-3)
+    assert out["ending_cadence"]["authentic_rate"] == pytest.approx(0.5)
+
+
+def test_aggregate_theory_missing_rule_status_is_not_zero():
+    """没有 rule_status 的结果不能被当作零违规：计数为 None、状态 incomplete。"""
     results = [
         {"per_rule": {"parallel_fifths": 2}, "ending_cadence": "PAC"},
         {"per_rule": {"parallel_fifths": 0}, "ending_cadence": "None"},
     ]
     out = T.aggregate_theory(results, total_bars=64)
-    assert out["parallel_fifths"]["count"] == 2
-    assert out["parallel_fifths"]["per_100_bars"] == pytest.approx(2 * 100 / 64, abs=1e-3)
-    assert out["ending_cadence"]["authentic_rate"] == pytest.approx(0.5)
+    assert out["parallel_fifths"]["count"] is None
+    assert out["status"] == "incomplete"
+    assert "parallel_fifths" in out["rule_integrity"]["failed_rules"]
+
+
+# ── L3 rule isolation / integrity (mock rules) ──────────────
+
+
+def _fake_rule(name, result):
+    """构造一个名为 ``name`` 的 mock 规则；``result`` 为异常实例则抛出。"""
+    if isinstance(result, BaseException):
+        def rule(_score):
+            raise result
+    else:
+        def rule(_score):
+            return list(result)
+    rule.__name__ = name
+    return rule
+
+
+def _patch_score_rules(monkeypatch, rules):
+    from chopinote_bench import theory_rules
+
+    monkeypatch.setattr(theory_rules, "SCORE_RULES", rules)
+
+
+def _v(rule_name):
+    from chopinote_bench.theory_rules import Violation
+
+    return Violation(rule_name, 1, 1, "warning", "mock")
+
+
+def test_theory_rules_all_ok_complete():
+    out = T.evaluate_theory_rules(_four_bar_c_major())
+    assert out["status"] == "complete"
+    assert out["complete"] is True
+    integrity = out["rule_integrity"]
+    assert integrity["rules_total"] == 5
+    assert integrity["rules_ok"] == 5
+    assert integrity["rules_failed"] == 0
+    assert integrity["rule_coverage"] == 1.0
+    assert integrity["failed_rules"] == []
+    for label, rs in out["rule_status"].items():
+        assert rs["status"] == "ok", label
+        assert isinstance(rs["violations"], int)
+
+
+def test_theory_rules_single_rule_exception_isolated(monkeypatch):
+    """单条规则抛异常：标记该规则失败，其余规则照常执行并保留结果。"""
+    from chopinote_bench import theory_rules as TR
+
+    calls = []
+
+    def ok_rule(score):
+        calls.append("ok")
+        return [_v("voice_crossing")]
+
+    ok_rule.__name__ = "check_voice_crossing_score"
+
+    rules = [
+        _fake_rule("check_parallel_fifths_score", RuntimeError("boom")),
+        _fake_rule("check_parallel_octaves_score", [_v("parallel_octave")]),
+        ok_rule,
+    ]
+    _patch_score_rules(monkeypatch, rules)
+
+    out = T.evaluate_theory_rules(_four_bar_c_major())
+
+    assert calls == ["ok"], "其他规则必须继续执行"
+    assert out["rule_status"]["parallel_fifths"]["status"] == "error"
+    assert out["rule_status"]["parallel_fifths"]["error_type"] == "RuntimeError"
+    assert "boom" in out["rule_status"]["parallel_fifths"]["error"]
+    assert out["rule_status"]["parallel_fifths"]["violations"] is None
+    assert out["per_rule"]["parallel_fifths"] is None
+
+    # 成功计算的规则结果保留
+    assert out["per_rule"]["parallel_octaves"] == 1
+    assert out["rule_status"]["parallel_octaves"]["status"] == "ok"
+    assert out["per_rule"]["voice_crossing"] == 1
+
+    # 未出现在 SCORE_RULES 里的期望规则 = 未执行（不是零违规）
+    assert out["rule_status"]["voice_distance"]["status"] == "unavailable"
+    assert out["rule_status"]["leading_tone"]["status"] == "unavailable"
+    assert out["per_rule"]["voice_distance"] is None
+    assert out["per_rule"]["leading_tone"] is None
+
+
+def test_theory_rules_partial_failures_aggregate_coverage(monkeypatch):
+    """多条规则中部分失败：覆盖率 = 成功规则数 / 总规则数。"""
+    rules = [
+        _fake_rule("check_parallel_fifths_score", RuntimeError("boom")),
+        _fake_rule("check_parallel_octaves_score", ValueError("bad")),
+        _fake_rule("check_voice_distance_score", []),
+        _fake_rule("check_voice_crossing_score", [_v("voice_crossing")]),
+        _fake_rule("check_leading_tone_score", []),
+    ]
+    _patch_score_rules(monkeypatch, rules)
+
+    r1 = T.evaluate_theory_rules(_four_bar_c_major())
+    r2 = T.evaluate_theory_rules(_four_bar_c_major())
+    out = T.aggregate_theory([r1, r2], total_bars=32)
+
+    assert out["status"] == "incomplete"
+    assert out["complete"] is False
+    integrity = out["rule_integrity"]
+    assert integrity["rules_total"] == 5
+    assert integrity["rules_ok"] == 3
+    assert integrity["rules_failed"] == 2
+    assert integrity["rule_coverage"] == pytest.approx(3 / 5)
+    assert set(integrity["failed_rules"]) == {"parallel_fifths", "parallel_octaves"}
+
+    # 失败规则不能报成 0 违规
+    assert out["parallel_fifths"]["count"] is None
+    assert out["parallel_fifths"]["per_100_bars"] is None
+    assert out["parallel_fifths"]["status"] == "error"
+    assert out["parallel_fifths"]["samples_failed"] == 2
+    assert out["parallel_octaves"]["count"] is None
+    # 错误类型/摘要保留
+    errs = out["parallel_fifths"]["errors"]
+    assert errs and errs[0]["error_type"] == "RuntimeError"
+
+    # 成功规则照常计数
+    assert out["voice_crossing"]["status"] == "ok"
+    assert out["voice_crossing"]["count"] == 2
+    assert out["voice_crossing"]["per_100_bars"] == pytest.approx(2 * 100 / 32)
+
+
+def test_theory_rules_missing_rule_counts_as_not_run(monkeypatch):
+    """SCORE_RULES 缺了某条规则 → 该规则 unavailable，不是零违规。"""
+    rules = [
+        _fake_rule("check_parallel_fifths_score", []),
+        _fake_rule("check_parallel_octaves_score", []),
+        _fake_rule("check_voice_distance_score", []),
+        _fake_rule("check_voice_crossing_score", []),
+    ]
+    _patch_score_rules(monkeypatch, rules)
+
+    out = T.evaluate_theory_rules(_four_bar_c_major())
+    assert out["rule_status"]["leading_tone"]["status"] == "unavailable"
+    assert out["per_rule"]["leading_tone"] is None
+    assert out["status"] == "incomplete"
+    assert out["rule_integrity"]["rules_ok"] == 4
+    assert out["rule_integrity"]["failed_rules"] == ["leading_tone"]
+
+
+def test_theory_rules_one_sample_failure_makes_rule_partial(monkeypatch):
+    """同一规则在部分样本上失败：状态 partial，计数为 None（不混入部分计数）。"""
+    def flaky(_score):
+        raise RuntimeError("boom")
+
+    flaky.__name__ = "check_parallel_fifths_score"
+    rules = [
+        flaky,
+        _fake_rule("check_parallel_octaves_score", []),
+        _fake_rule("check_voice_distance_score", []),
+        _fake_rule("check_voice_crossing_score", []),
+        _fake_rule("check_leading_tone_score", []),
+    ]
+    _patch_score_rules(monkeypatch, rules)
+
+    r_err = T.evaluate_theory_rules(_four_bar_c_major())
+    # 另一条样本上该规则成功（与真实结构一致），与失败样本一起聚合
+    r_ok = dict(r_err)
+    r_ok["rule_status"] = dict(r_err["rule_status"])
+    r_ok["rule_status"]["parallel_fifths"] = {
+        "rule": "check_parallel_fifths_score", "status": "ok",
+        "violations": 3,
+    }
+
+    out = T.aggregate_theory([r_err, r_ok], total_bars=16)
+    entry = out["parallel_fifths"]
+    assert entry["status"] == "partial"
+    assert entry["count"] is None
+    assert entry["violations_observed"] == 3
+    assert entry["samples_evaluated"] == 1
+    assert entry["samples_failed"] == 1
+    assert out["status"] == "incomplete"
+    assert "parallel_fifths" in out["rule_integrity"]["failed_rules"]
+
+
+def test_theory_rule_failure_marks_l3_incomplete_in_report():
+    """L3 不完整状态进入 report dict 与 Markdown 渲染。"""
+    from chopinote_bench import report as R
+
+    results = [
+        {
+            "per_rule": {"parallel_fifths": None},
+            "rule_status": {
+                "parallel_fifths": {
+                    "rule": "check_parallel_fifths_score",
+                    "status": "error",
+                    "error_type": "RuntimeError",
+                    "error": "boom",
+                    "violations": None,
+                },
+                "parallel_octaves": {
+                    "rule": "check_parallel_octaves_score",
+                    "status": "ok", "violations": 0},
+                "voice_distance": {
+                    "rule": "check_voice_distance_score",
+                    "status": "ok", "violations": 0},
+                "voice_crossing": {
+                    "rule": "check_voice_crossing_score",
+                    "status": "ok", "violations": 0},
+                "leading_tone": {
+                    "rule": "check_leading_tone_score",
+                    "status": "ok", "violations": 0},
+            },
+            "ending_cadence": "PAC",
+        },
+    ]
+    l3 = T.aggregate_theory(results, total_bars=4)
+    assert l3["status"] == "incomplete"
+    assert l3["rule_integrity"]["rules_ok"] == 4
+    assert l3["rule_integrity"]["rule_coverage"] == pytest.approx(4 / 5)
+
+    rep = R.make_report(meta={}, counts={}, L1={}, L2={}, L3=l3,
+                        L4={}, L5={})
+    md = R.render_markdown(rep)
+    assert "L3 数据不完整" in md
+    assert "parallel_fifths" in md
+    assert "RuntimeError" in md
+    assert "| parallel_fifths | error |" in md
 
 
 # ── L4 continuation ─────────────────────────────────────────

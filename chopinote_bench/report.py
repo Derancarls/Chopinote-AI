@@ -277,14 +277,40 @@ def render_markdown(report: dict) -> str:
     if l3.get("available") is False:
         lines.append(f"不可用: {l3.get('reason', '—')}")
     else:
+        integrity = l3.get("rule_integrity")
+        if l3.get("status") == "incomplete":
+            failed = (integrity or {}).get("failed_rules") or []
+            lines.append("**⚠ L3 数据不完整：部分乐理规则执行失败，"
+                         "失败规则的计数为 null（不是零违规）。**")
+            lines.append("")
+            if failed:
+                lines.append("失败规则: " + ", ".join(str(x) for x in failed))
+                lines.append("")
+        if isinstance(integrity, dict):
+            lines.append(f"- 规则完整性: {l3.get('status', '—')} "
+                         f"（成功 {integrity.get('rules_ok', '—')}/"
+                         f"{integrity.get('rules_total', '—')}，"
+                         f"覆盖率 {_fmt(integrity.get('rule_coverage'))}）")
+            if integrity.get("failed_rules"):
+                lines.append("- 失败规则: " + ", ".join(
+                    str(x) for x in integrity["failed_rules"]))
+            lines.append("")
         rows = [(k, v) for k, v in l3.items()
                 if isinstance(v, dict) and "per_100_bars" in v]
         if rows:
-            lines.append("| 规则 | 计数 | 每 100 小节 |")
-            lines.append("|---|---|---|")
+            lines.append("| 规则 | 状态 | 计数 | 每 100 小节 |")
+            lines.append("|---|---|---|---|")
             for name, stat in rows:
-                lines.append(f"| {name} | {stat.get('count', '—')} | "
+                lines.append(f"| {name} | {stat.get('status', '—')} | "
+                             f"{_fmt(stat.get('count'))} | "
                              f"{_fmt(stat.get('per_100_bars'))} |")
+        for name, stat in l3.items():
+            if not isinstance(stat, dict):
+                continue
+            for err in stat.get("errors") or []:
+                lines.append(f"- {name} 错误: {err.get('error_type', '—')}: "
+                             f"{err.get('error', '—')}"
+                             f"（{err.get('samples', '—')} 个样本）")
         ec = l3.get("ending_cadence")
         if isinstance(ec, dict):
             lines.append("")

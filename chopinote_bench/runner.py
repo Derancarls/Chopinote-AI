@@ -334,14 +334,19 @@ def _per_stratum(parsed, legality_results, l4_pairs, l3,
             continue
         scores = [it["score"] for it in items]
 
-        # L3：组内平行五度密度
+        # L3：组内平行五度密度（规则失败 → None，不当作零违规）
         pf = 0
         bars = 0
+        pf_rule_ok = True
         for sc in scores:
             res = evaluate_theory_rules(sc)
-            pf += int((res.get("per_rule") or {}).get("parallel_fifths", 0))
+            rs = (res.get("rule_status") or {}).get("parallel_fifths")
+            if not isinstance(rs, dict) or rs.get("status") != "ok":
+                pf_rule_ok = False
+                break
+            pf += int(rs["violations"])
             bars += count_bars([sc])
-        pf_100 = round(pf * 100.0 / bars, 4) if bars else None
+        pf_100 = round(pf * 100.0 / bars, 4) if (pf_rule_ok and bars) else None
 
         # L2：组内分布 vs 参考分布（无参考 → None）
         l2_js = None

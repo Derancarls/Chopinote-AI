@@ -161,13 +161,30 @@ RULE_NAMES = (
     ("leading_tone_unresolved", "leading_tone"),
 )
 
+# 报告标签 → bench 规则函数名（theory_rules.SCORE_RULES）。
+# 规则执行状态按函数逐个记录，因此需要把函数名映射回报告里的 label。
+RULE_FUNCTIONS = {
+    "parallel_fifths": "check_parallel_fifths_score",
+    "parallel_octaves": "check_parallel_octaves_score",
+    "voice_distance": "check_voice_distance_score",
+    "voice_crossing": "check_voice_crossing_score",
+    "leading_tone": "check_leading_tone_score",
+}
+_LABEL_BY_FUNCTION = {fn: label for label, fn in RULE_FUNCTIONS.items()}
+
 
 def evaluate_theory_rules(score) -> dict:
     """对一首乐谱运行 Score 级乐理规则 + 乐理层三子块。
 
+    规则**逐条隔离**执行：某条规则抛异常只标记该条规则 ``status="error"``，
+    不影响其他规则继续执行；失败的规则计数是 ``None``（不是 0），调用方可以
+    明确区分「零违规」与「规则没跑成」。
+
     Returns:
         {
-          "per_rule": {rule_key: count},
+          "per_rule": {label: count | None},
+          "rule_status": {label: {rule, status, violations, error_type?, error?}},
+          "bars": int,
           "ending_cadence": type|None,
           "harmony_stability": {...},   # v1.1
           "tonal_stability": {...},     # v1.1
@@ -175,20 +192,75 @@ def evaluate_theory_rules(score) -> dict:
         }
     """
     T = _local_rules()
-    per_rule: dict[str, int] = {label: 0 for _rule, label in RULE_NAMES}
-    if T is not None:
-        try:
-            violations = []
-            for rule in T.SCORE_RULES:
-                violations.extend(rule(score))
-            for v in violations:
-                for rule_name, label in RULE_NAMES:
-                    if getattr(v, "rule", "") == rule_name:
-                        per_rule[label] += 1
-        except Exception:  # noqa: BLE001  (规则失败不崩整场)
-            pass
+    labels = [label for _rule, label in RULE_NAMES]
+    per_rule: dict[str, int | None] = {label: None for label in labels}
+    rule_status: dict[str, dict] = {}
+    bars = bar_count(score)
+
+    if T is None:
+        for label in labels:
+            rule_status[label] = {
+                "rule": RULE_FUNCTIONS.get(label, label),
+                "status": "unavailable",
+                "error_type": "ImportError",
+                "error": "bench theory_rules unavailable",
+                "violations": None,
+            }
+    else:
+        violation_label = dict(RULE_NAMES)
+        known_labels = set(labels)
+        for rule in T.SCORE_RULES:
+            fname = getattr(rule, "__name__", repr(rule))
+            label = _LABEL_BY_FUNCTION.get(fname, fname)
+            try:
+                violations = list(rule(score))
+            except Exception as e:  # noqa: BLE001 —— 单条规则失败不影响其他规则
+                rule_status[label] = {
+                    "rule": fname,
+                    "status": "error",
+                    "error_type": type(e).__name__,
+                    "error": str(e)[:200],
+                    "violations": None,
+                }
+                continue
+            if label in known_labels:
+                count = sum(1 for v in violations
+                            if violation_label.get(getattr(v, "rule", "")) == label)
+            else:
+                count = len(violations)
+            per_rule[label] = count
+            rule_status[label] = {
+                "rule": fname,
+                "status": "ok",
+                "violations": count,
+            }
+        # 协议期望但 SCORE_RULES 里缺失的规则：未执行 ≠ 零违规
+        for label in labels:
+            if label not in rule_status:
+                rule_status[label] = {
+                    "rule": RULE_FUNCTIONS.get(label, label),
+                    "status": "unavailable",
+                    "error_type": "RuleMissing",
+                    "error": "rule not present in SCORE_RULES",
+                    "violations": None,
+                }
+
+    failed_rules = [label for label in labels
+                    if rule_status.get(label, {}).get("status") != "ok"]
+    ok_count = len(labels) - len(failed_rules)
     out = {
         "per_rule": per_rule,
+        "rule_status": rule_status,
+        "bars": bars,
+        "status": "complete" if not failed_rules else "incomplete",
+        "complete": not failed_rules,
+        "rule_integrity": {
+            "rules_total": len(labels),
+            "rules_ok": ok_count,
+            "rules_failed": len(failed_rules),
+            "rule_coverage": round(ok_count / len(labels), 6) if labels else 1.0,
+            "failed_rules": failed_rules,
+        },
         "ending_cadence": ending_cadence(score),
     }
     # v1.1 乐理层三子块（失败不崩整场）
@@ -227,18 +299,101 @@ def aggregate_theory(results: list[dict], total_bars: int,
     """
     n = len(results)
     if n == 0:
-        return {"available": False, "reason": "no_samples"}
+        return {
+            "available": False,
+            "reason": "no_samples",
+            "status": "unavailable",
+            "complete": False,
+            "rule_integrity": {
+                "rules_total": len(RULE_NAMES),
+                "rules_ok": 0,
+                "rules_failed": len(RULE_NAMES),
+                "rule_coverage": 0.0,
+                "failed_rules": [label for _rule, label in RULE_NAMES],
+                "samples_total": 0,
+            },
+        }
     if total_bars <= 0:
         total_bars = 1
 
     out: dict = {"available": True}
-    for _rule, label in RULE_NAMES:
-        count = sum(int((r.get("per_rule") or {}).get(label, 0))
-                    for r in results)
-        out[label] = {
-            "count": count,
-            "per_100_bars": round(count * 100.0 / total_bars, 4),
+    labels = [label for _rule, label in RULE_NAMES]
+    rules_ok = 0
+    failed_rules: list[str] = []
+
+    for label in labels:
+        evaluated = 0
+        failed = 0
+        hard_fail = 0
+        violations_observed = 0
+        errors: Counter = Counter()
+        for r in results:
+            status_map = r.get("rule_status")
+            rs = status_map.get(label) if isinstance(status_map, dict) else None
+            if not isinstance(rs, dict):
+                failed += 1
+                errors[("MissingStatus",
+                        "sample result has no rule_status entry for this rule")] += 1
+                continue
+            status = rs.get("status")
+            if status == "ok":
+                v = rs.get("violations")
+                if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                    evaluated += 1
+                    violations_observed += v
+                else:
+                    failed += 1
+                    hard_fail += 1
+                    errors[("InvalidViolationCount",
+                            f"status=ok but violations={v!r}")] += 1
+            elif status in ("unavailable", "missing"):
+                failed += 1
+                errors[(rs.get("error_type") or "RuleNotRun",
+                        rs.get("error") or f"rule status={status!r}")] += 1
+            else:
+                failed += 1
+                hard_fail += 1
+                errors[(rs.get("error_type") or "RuleError",
+                        rs.get("error") or f"rule status={status!r}")] += 1
+
+        if failed == 0 and evaluated == n:
+            rule_state = "ok"
+            rules_ok += 1
+        elif evaluated == 0:
+            rule_state = "error" if hard_fail else "unavailable"
+            failed_rules.append(label)
+        else:
+            rule_state = "partial"
+            failed_rules.append(label)
+
+        entry = {
+            "rule": RULE_FUNCTIONS.get(label, label),
+            "status": rule_state,
+            "count": violations_observed if rule_state == "ok" else None,
+            "per_100_bars": (round(violations_observed * 100.0 / total_bars, 4)
+                             if rule_state == "ok" else None),
+            "violations_observed": violations_observed,
+            "samples_evaluated": evaluated,
+            "samples_failed": failed,
+            "samples_total": n,
         }
+        if errors:
+            entry["errors"] = [
+                {"error_type": et, "error": msg, "samples": cnt}
+                for (et, msg), cnt in sorted(errors.items())
+            ]
+        out[label] = entry
+
+    out["status"] = "complete" if not failed_rules else "incomplete"
+    out["complete"] = not failed_rules
+    out["rule_integrity"] = {
+        "rules_total": len(labels),
+        "rules_ok": rules_ok,
+        "rules_failed": len(labels) - rules_ok,
+        "rule_coverage": round(rules_ok / len(labels), 6),
+        "failed_rules": failed_rules,
+        "samples_total": n,
+    }
 
     cad_types = Counter()
     for r in results:

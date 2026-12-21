@@ -810,6 +810,32 @@ judge_config.example.yaml）；`tests/test_bench_*.py`（当前 **13 个文件 2
   bench demo 与 `run_e2e_pipeline.py` 离线通过。
 - **版本号统一为 v0.4.4**（pyproject.toml / AGENTS.md / 文档头 / 配置注释）。
 
+### v0.4.4-fix2 — Chopinote Bench 提交协议完整性与路径安全加固
+
+`protocol.py` 的 `outputs` 声明按 `(seed_id, k, file)` 三元组整体校验：`k` 必须是
+JSON 整数且在 `0..K-1` 内，`file` 必须恰好是 `outputs/{seed_id}__k{k}.musicxml`，
+`(seed_id, k)` 与 `file` 均不得重复声明；拒绝绝对路径、`..` 穿越、符号链接逃逸/别名
+与硬链接别名，不可信内容一律转成校验错误而非异常。runner 改为消费
+`load_validated_submission` 返回的规范化结果。测试见 `tests/test_bench_protocol.py`。
+
+### v0.4.4-fix3 — Chopinote Bench L3 乐理规则异常不再被静默吞掉
+
+`metrics/theory.py` 原先把 `theory_rules.SCORE_RULES` 全部放在一个 `try` 里，
+`except Exception: pass` 会吞掉任意规则的异常，而 `per_rule` 初始值全是 0 ——
+规则失败与「零违规」在报告里完全无法区分；聚合层的 `.get(label, 0)` 与分层聚合
+的 `int(...get("parallel_fifths", 0))` 又各自兜了一层默认 0。
+
+修复：每条规则独立 `try/except`，失败规则记 `status="error"` + `error_type`/`error`，
+`per_rule` 为 `None`（不是 0），其余规则照常执行；逐样本结果新增 `rule_status` /
+`status` / `complete` / `rule_integrity`（`rules_total` / `rules_ok` / `rules_failed` /
+`rule_coverage` / `failed_rules`）；聚合后 `L3_theory` 暴露 `status="incomplete"`，
+失败规则的 `count` / `per_100_bars` 为 `null`，Markdown 报告顶部标记「L3 数据不完整」
+并列出失败规则与错误摘要，规则表新增「状态」列；分层聚合的
+`L3_parallel_fifths_per_100_bars` 在规则失败时为 `null`。缺 `rule_status` 的旧结果
+按「未执行」处理，不回落成零违规。版本：`METRICS_VERSION` / `REPORT_SCHEMA_VERSION`
+2 → 3（`BENCHMARK_VERSION` 不变）。测试见 `tests/test_bench_metrics.py`（mock 规则
+注入异常）与 `tests/test_bench_demo_e2e.py`（L3 不完整传递到最终报告）。
+
 ---
 
 ## 待实施

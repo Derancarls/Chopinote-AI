@@ -14,8 +14,8 @@ from __future__ import annotations
 
 # ── 版本 ──────────────────────────────────────────────────────
 BENCHMARK_VERSION = "v1.1"
-METRICS_VERSION = "2"
-REPORT_SCHEMA_VERSION = "2"
+METRICS_VERSION = "3"
+REPORT_SCHEMA_VERSION = "3"
 
 # ── 续写任务协议常量（v1 固定，不随模型变化）────────────────────
 SEED_BARS = 4              # seed 长度（小节）

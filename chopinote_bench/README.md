@@ -88,7 +88,7 @@ submission/
 |---|---|---|
 | **L1 合法性** | bars_exact / has_notes / pitch_range / voice_count / time_capacity | **硬门槛**：任一失败即 FAIL，不进 L2–L4 均值，只计入失败率 |
 | **L2 分布保真度** | 逐特征 JS 散度 + **判别性 AUC**；12×12 音级/时值转移矩阵 JS；PD/DD 分布重叠；可选 FMD | AUC 越接近 0.5 越难与真实区分（模型无关、无法靠调参作弊）；基线 = 真实 vs 真实 |
-| **L3 乐理规则** | 平行五度/八度、声部交叉/间距、导音解决、结尾终止式；**和声稳定性 / 调性稳定性 / 动机多样性** 三子块 | bench 自有规则（`theory_rules.py`，自包含）；**规则失败不崩整场** |
+| **L3 乐理规则** | 平行五度/八度、声部交叉/间距、导音解决、结尾终止式；**和声稳定性 / 调性稳定性 / 动机多样性** 三子块 | bench 自有规则（`theory_rules.py`，自包含）；**规则逐条隔离执行**，失败标记 `status=error`、计数为 `null`（不是零违规），见「L3 规则执行状态」 |
 | **L4 续写关系** | 调性/拍号一致、seed vs 续写 JS、密度比、动机/轮廓 3-gram 复现、**感知调性一致率**（K-S 估计） | 逐 (seed, 续写) 对计算 |
 | **L5 LLM 裁判** | 5 维绝对分（1–5）+ 成对比较（vs 真实，A/B 双向）+ 效度检验；**可选多角色/辩论模式** | 默认 DeepSeek，支持多 provider；无 key → `available:false` |
 
@@ -125,6 +125,44 @@ L3 在原有规则计数之外，新增三个**客观统计**子块（纯 Python
 `MOTIF_N=4`、`MOTIF_MIN_BAR_GAP=4`、`MOTIF_MAX_REPEAT_NOTES=32`、
 `OOK_STEP_QUARTERS=0.25`；拍网格由拍号推导（6/8 一拍=附点四分，强拍见
 `metrics/beatgrid.py`）。
+
+### L3 规则执行状态（metrics v3 / report schema v3）
+
+`evaluate_theory_rules` 逐条执行 `theory_rules.SCORE_RULES`，每条规则独立
+`try/except`：一条规则抛异常只把该条记为 `status="error"`（带 `error_type` 与
+`error` 摘要），其余规则照常执行、结果保留。逐样本结果包含：
+
+```json
+{
+  "per_rule": {"parallel_fifths": null, "parallel_octaves": 1, ...},
+  "rule_status": {
+    "parallel_fifths": {"rule": "check_parallel_fifths_score", "status": "error",
+                        "error_type": "RuntimeError", "error": "...",
+                        "violations": null},
+    "parallel_octaves": {"rule": "check_parallel_octaves_score", "status": "ok",
+                         "violations": 1}
+  },
+  "status": "incomplete",
+  "complete": false,
+  "rule_integrity": {"rules_total": 5, "rules_ok": 4, "rules_failed": 1,
+                     "rule_coverage": 0.8, "failed_rules": ["parallel_fifths"]}
+}
+```
+
+- `status` 取值：`ok`（全部样本成功）/ `error`（全部样本失败）/ `partial`
+  （部分样本失败）/ `unavailable`（规则未在 `SCORE_RULES` 中注册或规则表无法导入）。
+- 失败规则（`error`/`partial`/`unavailable`）的 `count` 与 `per_100_bars`
+  为 `null`，`violations_observed` 只保留已成功样本上观察到的计数，
+  `samples_evaluated` / `samples_failed` / `samples_total` 给出执行覆盖面。
+  **失败不会被统计成 0 违规**；真正的零违规是 `status="ok", count=0`。
+- 聚合后 `L3_theory` 带 `status`（`complete` / `incomplete`）、`complete` 与
+  `rule_integrity`（`rules_total` / `rules_ok` / `rules_failed` /
+  `rule_coverage` / `failed_rules`）。任一条规则未全部成功 → `status="incomplete"`。
+- 报告 Markdown 在 L3 节顶部显示「⚠ L3 数据不完整」，列出失败规则、错误类型
+  与摘要；规则表多出「状态」列，失败规则的计数显示为 `—`。
+- 分层聚合里的 `L3_parallel_fifths_per_100_bars` 在规则失败时为 `null`，不再
+  回落成 0。
+- `per_rule` 缺失 `rule_status` 的旧结果会被视为「未执行」，不会被当成零违规。
 
 ### 判别性 AUC 怎么读
 

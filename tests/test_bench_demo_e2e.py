@@ -126,6 +126,54 @@ def test_bad_file_counts_as_failure_not_zero(tmp_path):
     assert failures and "parse_error" in failures[0]["reason"]
 
 
+def test_l3_rule_failure_propagates_to_report(tmp_path, monkeypatch):
+    """单条乐理规则抛异常 → 最终 report 标记 L3 incomplete，失败规则计数为 null。"""
+    from chopinote_bench import runner
+    from chopinote_bench import theory_rules as TR
+
+    def boom(_score):
+        raise RuntimeError("mock rule failure")
+
+    boom.__name__ = "check_parallel_fifths_score"
+    rules = [boom] + [r for r in TR.SCORE_RULES
+                      if r.__name__ != "check_parallel_fifths_score"]
+    monkeypatch.setattr(TR, "SCORE_RULES", rules)
+
+    out = tmp_path / "broken_l3"
+    rep = runner.run_demo(out, n_seeds=2, seed="broken", use_judge=False)
+
+    l3 = rep["L3_theory"]
+    assert l3["status"] == "incomplete"
+    assert l3["complete"] is False
+    assert l3["rule_integrity"]["rules_failed"] == 1
+    assert l3["rule_integrity"]["failed_rules"] == ["parallel_fifths"]
+    assert l3["rule_integrity"]["rule_coverage"] == pytest.approx(4 / 5)
+
+    pf = l3["parallel_fifths"]
+    assert pf["status"] == "error"
+    assert pf["count"] is None
+    assert pf["per_100_bars"] is None
+    assert any(e["error_type"] == "RuntimeError" for e in pf["errors"])
+
+    # 其余规则照常执行并有真实计数
+    po = l3["parallel_octaves"]
+    assert po["status"] == "ok"
+    assert isinstance(po["count"], int)
+
+    # 分层聚合的平行五度在规则失败时为 null（不是 0）
+    for stratum in rep["per_stratum"].values():
+        assert stratum["L3_parallel_fifths_per_100_bars"] is None
+
+    md = (out / "report" / "report.md").read_text(encoding="utf-8")
+    assert "L3 数据不完整" in md
+    assert "parallel_fifths" in md
+    assert "mock rule failure" in md
+
+    loaded = json.loads(
+        (out / "report" / "report.json").read_text(encoding="utf-8"))
+    assert loaded["L3_theory"]["status"] == "incomplete"
+
+
 def test_validation_error_on_broken_submission(tmp_path):
     """提交包缺文件 → ValidationError（不是静默低分）。"""
     from chopinote_bench import runner
