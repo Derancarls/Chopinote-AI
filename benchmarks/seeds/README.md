@@ -6,7 +6,7 @@
 {
   "seed_id": "pd_0001",
   "source": "pd_real",
-  "file": "seeds/v1.1/pd_real/pd_0001.musicxml",
+  "file": "pd_real/pd_0001.musicxml",
   "bars": 4,
   "strata": {
     "key": "C", "mode": "major", "time_signature": "4/4",
@@ -25,7 +25,7 @@
 |---|---|
 | `seed_id` | 唯一、非空字符串 |
 | `source` | `pd_real` \| `synthetic` |
-| `file` | 相对 manifest 所在目录的路径；**必须存在**且 `sha256` 匹配 |
+| `file` | 相对 manifest 所在目录的路径（如 `pd_real/pd_0001.musicxml`，**不要**带 `seeds/v1.1/` 前缀）；**必须存在**且 `sha256` 匹配 |
 | `bars` | 固定 **4**（v1 协议） |
 | `strata.key` | 12 个音名之一：`C C# D D# E F F# G G# A A# B` |
 | `strata.mode` | `major` \| `minor` |
@@ -59,7 +59,7 @@ python -m chopinote_bench seeds sample \
 | 拍号 | 4/4、3/4、2/4、6/8 |
 | 织体 | monophonic / chordal / arpeggio |
 | 密度 | sparse / medium / dense |
-| 来源 | pd_real 60% + synthetic 40%（合成必须保留） |
+| 来源 | 建议 pd_real 60% + synthetic 40%（合成必须保留） |
 
 ## 冻结与轮换
 

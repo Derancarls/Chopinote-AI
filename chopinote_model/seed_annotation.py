@@ -163,10 +163,15 @@ def side_channels_from_annotation(
     # ── func：bar 级 ───────────────────────────────────────
     bar_funcs = annotation.get('func', {}).get('bar_funcs', [])
     if bar_funcs:
-        from chopinote_model.generate import _func_category
+        # 训练侧 dataset 用 _FUNC_NAME_TO_ID 把 bar 标注（'T'/'SD'/'D'/
+        # 'SDom'/'non-func'）映射成 func_bar_ids；推理侧必须用同一张表，
+        # 否则 1/2/3/4 永远匹配不上（generate 侧的和声分类器只认罗马数字，
+        # 是给 planner 和声用的，不能用于 seed 标注）。
+        from chopinote_model.dataset import _FUNC_NAME_TO_ID
 
         bar_to_func = {
-            b['bar']: _func_category(b.get('func')) for b in bar_funcs
+            b['bar']: _FUNC_NAME_TO_ID.get(b.get('func', ''), 0)
+            for b in bar_funcs
         }
         func_ids = [0] * n_tokens
         bar_idx = -1

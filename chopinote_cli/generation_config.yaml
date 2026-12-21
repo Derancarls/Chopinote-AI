@@ -1,4 +1,4 @@
-# Chopinote-AI 生成配置 v0.2.4
+# Chopinote-AI 生成配置 v0.4.4
 # ────────────────────────────────────────────
 # 此文件中的值即为默认值。CLI 参数和 --preset 可临时覆盖。
 # 编辑保存后，下次运行 `chopin input.musicxml` 自动生效。
@@ -101,11 +101,15 @@ section_aware: false
 #   true=启用，false=传统单阶段生成
 
 section_form: sonata
-# 曲式结构，仅 section_aware=true 时生效。
-#   可选: sonata / rondo / aba / theme-variations / binary
+# 曲式结构。默认 ABC 路径（feedback_level != off）直接使用该值；
+# section_aware=true 时也作为两阶段入口的曲式参数。
+#   可选: sonata / rondo / aba / theme-variations / binary / free
+#   （theme_variations 为 theme-variations 的别名）
 
 section_total_bars: 64
-# 段落感知生成的目标总小节数，仅 section_aware=true 时生效。
+# 段落感知（section_aware=true）的目标总小节数。
+# 注意：默认 ABC 路径仍以 max_bars 为续写小节数，该字段仅在
+# `--section-aware` 两阶段入口下生效。
 #   范围: 16 ~ 256 (默认: 64)
 
 # ── 其他 ──────────────────────────────────────────────────────
@@ -123,8 +127,9 @@ num_samples: 1
 
 # target_key: C
 # 目标调性（取消行首 # 启用）。
-#   可选: C, G, D, A, E, B, F#, C#, F, Bb, Eb, Ab, Db, Gb, Cb
-#   及对应小调 (Am, Em, Bm, ...)
+#   可选: 任意升降号主音名或小调名（C, G, Am, Bb, F#m, G- 等），
+#   统一归一化为词表 Tonic（Am→A, Bb→A#, F#m→F#）。
+#   语义：置于种子前作为规划提示，不改写种子小节自身的渲染。
 
 random_seed: false
 # 是否自动生成固定随机种子实现可复现结果。

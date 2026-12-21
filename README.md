@@ -27,27 +27,29 @@ Most music generation models treat composition as a pure sequence prediction pro
 
 ### 1. SSF (Sliding Scale Field) — Continuous Tonal Encoding
 
-Instead of discrete key/chord tokens, Chopinote-AI uses a **12-dimensional tonic-anchored chroma field** that continuously represents harmonic context. Modulation, chromaticism, and harmonic ambiguity are encoded naturally as continuous vectors — no discrete vocabulary needed.
+Instead of discrete key/chord tokens, Chopinote-AI uses a **36-dimensional tonic-anchored chroma field** — three granularities × 12 semitones (TonicField / LocalField / BeatField) — that continuously represents harmonic context. Since v0.4.2 it is a **causal cumulative sliding field**: position *t* only depends on tokens x[0..t], and each granularity is a duration-weighted probability distribution accumulated from its own boundary (section / bar / beat) to the current cursor. Modulation, chromaticism, and harmonic ambiguity are encoded naturally as continuous vectors — no discrete vocabulary needed.
 
 ```mermaid
 flowchart TB
-    NT["Note Pitch Intervals"] --> CH["12-dim Chroma Histogram"]
-    CH --> TF["TonicField<br/>Section-level normalized vector"]
-    TF --> LF["LocalField<br/>Bar-level sparse delta"]
-    TF --> BF["BeatField<br/>Beat-level per-position vector"]
-    TF --> PROJ["ssf_proj Injection<br/>→ Hidden State"]
-    LF --> PROJ
-    BF --> PROJ
+    NT["Notes in sounding window"] --> TF["TonicField<br/>12 semitones · section start → cursor"]
+    NT --> LF["LocalField<br/>12 semitones · bar start → cursor (absolute)"]
+    NT --> BF["BeatField<br/>12 semitones · beat start → cursor"]
+    TF --> CAT["concat → 36-dim SSF"]
+    LF --> CAT
+    BF --> CAT
+    CAT --> PROJ["ssf_proj Injection<br/>Linear(36, d_model)"]
     PROJ --> RECON["SSFReconstructionHead<br/>Auxiliary MSE Regression"]
 ```
 
-| Field | Scope | Content | Storage |
-|-------|-------|---------|---------|
-| **TonicField** | Section-level | 12-dim chroma histogram, tonic-anchored at position 0 | Always stored |
-| **LocalField** | Bar-level | Sparse delta from parent TonicField (significant deviations only) | Sparse |
-| **BeatField** | Beat-level | Per-position SSF vector within each bar | Sparse |
+| Field | Scope | Content | Where it is computed |
+|-------|-------|---------|----------------------|
+| **TonicField** | Section-level | 12-semitone duration-weighted distribution, tonic-anchored at position 0, accumulated from section start to the current token | On the fly (training & inference) |
+| **LocalField** | Bar-level | 12-semitone **absolute** distribution from bar start to the current token (not a delta) | On the fly |
+| **BeatField** | Beat-level | 12-semitone distribution from beat start to the current token | On the fly |
 
-**Key insight**: The tonic is ALWAYS at position 0 of the 12-dim vector. A C-major chord and a G-major chord in the key of C are different points in the same continuous space — the model naturally learns their relationship through MSE regression on the 12-dim field, rather than treating them as unrelated discrete symbols.
+**Training and inference share one implementation**: `dataset.py::_build_ssf_causal` and `generate.py::_build_inference_conditioning` both call `scripts/generate_ssf.py::compute_ssf_causal` (v0.4.2-fix9~fix11). SSF is no longer read from the LMDB `ssf` key during training; the annotation pipeline still writes it for audit and func/cadence derivation.
+
+**Key insight**: The tonic is ALWAYS at position 0 of each 12-semitone block. A C-major chord and a G-major chord in the key of C are different points in the same continuous space — the model naturally learns their relationship through MSE regression on the 36-dim field, rather than treating them as unrelated discrete symbols.
 
 ### 2. Four-Voice SATB Time Slicing
 
@@ -71,7 +73,7 @@ flowchart LR
 
 ### 3. ABC Engine — Six-Layer Cognitive Architecture
 
-The core innovation: a **perception → generation → decision → evolution** pipeline where the Transformer is the central generation engine, surrounded by four cognitive layers.
+The core innovation: a **perception → generation → decision → evolution** pipeline where the Transformer is the central generation engine, surrounded by three cognitive groups: **A** (A1/A2/A3 perception), **B** (B1/B2 decision), and **C** (C1/C2 evolution).
 
 ```mermaid
 flowchart TB
@@ -99,7 +101,7 @@ flowchart TB
     subgraph C["C — Evolution Layer"]
         direction LR
         C1["C1<br/>MusicXML Review<br/>Theory Rules"]
-        C2["C2<br/>DPO Preference Learning<br/>LoRA Fine-tuning"]
+        C2["C2<br/>DPO Preference Learning<br/>opt-in, default off"]
     end
 
     OUT[("Output<br/>MusicXML")]
@@ -120,7 +122,7 @@ flowchart TB
 
     C1 -->|"Score + Fixes"| C2
     C1 --> OUT
-    C2 -.->|"DPO Gradient"| TRANS
+    C2 -.->|"DPO Gradient<br/>(opt-in)"| TRANS
     C2 -.->|"Parameter Feedback"| B2
 ```
 
@@ -133,7 +135,7 @@ The Transformer sits at the **center** of the ABC Engine — it is the generatio
 | **A3** | Statistical Profiling | Baseline per-bar density/rest_ratio, section snapshots, trend detection, duration tracking (DurSat) |
 | **B1** | Hard Constraints | Voice range (SATB pitch limits), parallel fifths/octaves, voice crossing, duration overflow guard, note density caps |
 | **B2** | Parameter Tuning | Temperature zone annealing (cold→hot→cold per section), innovation budget tracking, fatal signal detection |
-| **C** | Evolution | MusicXML legality check, comprehensive theory evaluation, token↔XML cross-modal comparison, DPO preference pair collection → LoRA |
+| **C** | Evolution | MusicXML legality check, comprehensive theory evaluation, token↔XML cross-modal comparison; DPO preference pairs → LoRA (opt-in: `dpo_enabled=False` by default, enable with `--dpo-enabled`) |
 
 ### 4. How Generation Works — End-to-End Pipeline
 
@@ -210,7 +212,7 @@ Instead of treating all tokens equally, Chopinote-AI injects domain-specific fea
 
 | Feature | Injection Point | Encoding |
 |---------|----------------|----------|
-| **SSF Field** | All positions (hidden state) | 12-dim chroma vector projected into hidden state |
+| **SSF Field** | All positions (hidden state) | 36-dim (3 granularities × 12) causal chroma vector projected into hidden state |
 | **Voice Identity** | Voice token positions | Per-voice embedding (4 SATB + none) |
 | **Figuration** | Figuration token positions | Per-texture embedding (11 piano textures + none) |
 | **Cadence** | Cadence token positions | Per-cadence embedding (5 types + none) |
@@ -254,7 +256,7 @@ Three loss terms guide the model beyond next-token prediction:
 flowchart LR
     HIDDEN["Hidden State"] --> LM["LM Head<br/>Next-Token CE Loss"]
     HIDDEN --> SEC["SectionPredictionHead<br/>Tonic MSE + Type CE"]
-    HIDDEN --> SSF["SSFReconstructionHead<br/>12-dim MSE"]
+    HIDDEN --> SSF["SSFReconstructionHead<br/>36-dim MSE"]
 ```
 
 | Task | Head | Purpose |
@@ -276,7 +278,7 @@ flowchart LR
 
 ---
 
-## Token Vocabulary (REMI v4, 606 tokens)
+## Token Vocabulary (v0.3.0 vocabulary, 606 tokens; v0.4.2 fixed position to a sixteenth note and raised grid 16→32)
 
 | Category | Count | Details |
 |----------|-------|---------|
@@ -377,27 +379,29 @@ Per-component design notes (SSF encoding, voice slicing, figuration, cadence, Du
 
 ### 1. SSF（滑动音阶场）—— 连续调性编码
 
-Chopinote-AI 用 **12 维主音锚定半音场** 替代离散的调性/和弦 token，连续表示和声语境。转调、半音化和和声模糊性自然地编码为连续向量——无需离散词表。
+Chopinote-AI 用 **36 维主音锚定半音场**（三粒度 × 12 半音：TonicField / LocalField / BeatField）替代离散的调性/和弦 token，连续表示和声语境。v0.4.2 起为**因果累积滑动场**：位置 *t* 只依赖 x[0..t]，三路均为「从本级边界（段 / 小节 / 拍）累积到当前光标」的时值加权概率分布。转调、半音化和和声模糊性自然地编码为连续向量——无需离散词表。
 
 ```mermaid
 flowchart TB
-    NT["音符音高区间"] --> CH["12维半音频谱直方图"]
-    CH --> TF["TonicField<br/>段落级归一化向量"]
-    TF --> LF["LocalField<br/>小节级稀疏增量"]
-    TF --> BF["BeatField<br/>节拍级向量"]
-    TF --> PROJ["ssf_proj 注入<br/>→ 隐藏状态"]
-    LF --> PROJ
-    BF --> PROJ
+    NT["在响窗口内的音符"] --> TF["TonicField<br/>12 半音 · 段首 → 光标"]
+    NT --> LF["LocalField<br/>12 半音 · 小节首 → 光标（绝对值）"]
+    NT --> BF["BeatField<br/>12 半音 · 拍首 → 光标"]
+    TF --> CAT["拼接 → 36 维 SSF"]
+    LF --> CAT
+    BF --> CAT
+    CAT --> PROJ["ssf_proj 注入<br/>Linear(36, d_model)"]
     PROJ --> RECON["SSFReconstructionHead<br/>辅助 MSE 回归"]
 ```
 
-| 场 | 作用域 | 内容 | 存储 |
-|---|--------|------|------|
-| **TonicField** | 段落级 | 12 维半音频谱直方图，主音固定在位置 0 | 全量 |
-| **LocalField** | 小节级 | 相对所属段 TonicField 的稀疏增量（仅显著偏离时存储） | 稀疏 |
-| **BeatField** | 节拍级 | 每小节内各拍位的 SSF 向量 | 稀疏 |
+| 场 | 作用域 | 内容 | 计算时机 |
+|---|--------|------|----------|
+| **TonicField** | 段落级 | 12 半音时值加权分布，主音固定在位置 0，段首累积到当前 token | 训练/推理现场计算 |
+| **LocalField** | 小节级 | 12 半音**绝对值**分布（小节首累积到当前 token，**非增量**） | 训练/推理现场计算 |
+| **BeatField** | 节拍级 | 12 半音分布（拍首累积到当前 token） | 训练/推理现场计算 |
 
-**核心洞察**：主音永远在 12 维向量的位置 0。C 大调中的 C 大三和弦和 G 大三和弦是同一连续空间中的不同点——模型通过对 12 维场的 MSE 回归自然学习它们的关系，而不是把它们当作无关的离散符号。
+**训练与推理共用同一实现**：`dataset.py::_build_ssf_causal` 与 `generate.py::_build_inference_conditioning` 都调用 `scripts/generate_ssf.py::compute_ssf_causal`（v0.4.2-fix9~fix11）。训练不再读 LMDB 的 `ssf` 键；标注管线仍写该键供审计与 func/cadence 推导。
+
+**核心洞察**：主音永远在每个 12 半音块的位置 0。C 大调中的 C 大三和弦和 G 大三和弦是同一连续空间中的不同点——模型通过对 36 维场的 MSE 回归自然学习它们的关系，而不是把它们当作无关的离散符号。
 
 ### 2. 四声部 SATB 时间切片
 
@@ -421,7 +425,7 @@ flowchart LR
 
 ### 3. ABC 认知引擎 — 六层认知架构
 
-核心创新：**感知 → 生成 → 决策 → 进化** 流水线，Transformer 是中心的生成引擎，被四层认知层环绕。
+核心创新：**感知 → 生成 → 决策 → 进化** 流水线，Transformer 是中心的生成引擎，被三组认知层环绕：**A**（A1/A2/A3 感知）、**B**（B1/B2 决策）、**C**（C1/C2 进化）。
 
 ```mermaid
 flowchart TB
@@ -449,7 +453,7 @@ flowchart TB
     subgraph C["C — 进化层"]
         direction LR
         C1["C1 MusicXML 审查<br/>理论规则评价"]
-        C2["C2 DPO 偏好学习<br/>LoRA 微调"]
+        C2["C2 DPO 偏好学习<br/>opt-in，默认关"]
     end
 
     OUT[("输出<br/>MusicXML")]
@@ -470,7 +474,7 @@ flowchart TB
 
     C1 -->|"评分 + 修复"| C2
     C1 --> OUT
-    C2 -.->|"DPO 梯度"| TRANS
+    C2 -.->|"DPO 梯度<br/>（opt-in）"| TRANS
     C2 -.->|"参数反馈"| B2
 ```
 
@@ -483,7 +487,7 @@ Transformer 位于 ABC 引擎的**中心**——它是生成引擎，而非整�
 | **A3** | 统计画像 | 基线逐 bar 密度/休止比，段快照，趋势检测，时值饱和度跟踪（DurSat） |
 | **B1** | 硬约束 | 声部音域限制，平行五八度禁止，声部交叉检测，时值溢出防护，音符密度上限 |
 | **B2** | 参数调谐 | 温区退火（段内冷→热→冷），创新预算控制，致命信号检测 |
-| **C** | 进化层 | MusicXML 合法性检查，全面理论规则评价，Token↔XML 跨模态比对，DPO 偏好对收集 → LoRA |
+| **C** | 进化层 | MusicXML 合法性检查，全面理论规则评价，Token↔XML 跨模态比对；DPO 偏好对收集 → LoRA（opt-in：`dpo_enabled=False` 默认关，`--dpo-enabled` 开启） |
 
 ### 4. 端到端生成流水线
 
@@ -558,7 +562,7 @@ flowchart LR
 
 | 特征 | 注入位置 | 编码 |
 |------|---------|------|
-| **SSF 场** | 所有位置（隐藏状态） | 12 维半音向量投影到隐藏状态 |
+| **SSF 场** | 所有位置（隐藏状态） | 36 维（三粒度 × 12）因果半音向量投影到隐藏状态 |
 | **声部身份** | Voice token 位置 | 每声部嵌入（4 SATB + 无） |
 | **织体** | Figuration token 位置 | 每织体嵌入（11 类钢琴织体 + 无） |
 | **终止式** | Cadence token 位置 | 每终止式嵌入（5 类 + 无） |
@@ -600,7 +604,7 @@ flowchart LR
 flowchart LR
     HIDDEN["隐藏状态"] --> LM["LM Head<br/>下一Token CE 损失"]
     HIDDEN --> SEC["SectionPredictionHead<br/>主音 MSE + 类型 CE"]
-    HIDDEN --> SSF["SSFReconstructionHead<br/>12维 MSE 回归"]
+    HIDDEN --> SSF["SSFReconstructionHead<br/>36维 MSE 回归"]
 ```
 
 | 任务 | 预测头 | 目的 |
@@ -628,7 +632,7 @@ flowchart LR
 |------|--------|
 | **SSF 三粒度连续调性场** | 替代所有离散调性/和弦 token，连续空间自然表示转调与半音化 |
 | **四声部时间切片** | SATB 声部身份嵌入 + 同声部/同位置双偏置 |
-| **ABC 认知引擎** | 感知→生成→决策→进化四层闭环，Transformer 在中心 |
+| **ABC 认知引擎** | 感知→生成→决策→进化三组（A/B/C）闭环，Transformer 在中心 |
 | **段落注意力四偏置** | α/β/γ/δ 学习曲式结构，检查点内重建省显存 |
 | **织体显式编码** | 11 类钢琴织体专用 embedding |
 | **终止式区域感知** | 终止式前位置 SSF 场增强 |

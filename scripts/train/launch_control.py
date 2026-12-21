@@ -4,11 +4,11 @@
 预检 → 点火 → 监视 → 中止，类似火箭发射控制面板。
 
 用法:
-    python scripts/launch_control.py check          # 预检清单
-    python scripts/launch_control.py launch         # 全流程点火
-    python scripts/launch_control.py monitor        # 实时仪表盘
-    python scripts/launch_control.py abort          # 中止一切
-    python scripts/launch_control.py status         # 快照
+    python scripts/train/launch_control.py check          # 预检清单
+    python scripts/train/launch_control.py launch         # 全流程点火
+    python scripts/train/launch_control.py monitor        # 实时仪表盘
+    python scripts/train/launch_control.py abort          # 中止一切
+    python scripts/train/launch_control.py status         # 快照
 """
 import argparse
 import json
@@ -25,11 +25,11 @@ from pathlib import Path
 from typing import Optional
 
 # 确保项目根目录在 sys.path 中
-_project_root = str(Path(__file__).resolve().parent.parent)
+# scripts/train/ 距仓库根 3 层；parent.parent 指向 scripts/，会让
+# `import chopinote_model` 只在 CWD 恰好是仓库根时可用。
+_project_root = str(Path(__file__).resolve().parents[2])
 if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
-
-import psutil
 
 # ── ANSI 终端渲染 ────────────────────────────────────────────
 # 从共享的 terminal 模块导入，额外定义 launch 专用的 emoji 组合
@@ -52,7 +52,8 @@ class TrainingConfig:
     """所有训练参数集中配置。支持 YAML 文件和 CLI 覆盖。"""
     # 路径（可通过环境变量覆盖）
     project_dir: str = field(default_factory=lambda: os.environ.get(
-        'CHOPINOTE_PROJECT_DIR', '/root/Chopinote-AI'))
+        'CHOPINOTE_PROJECT_DIR',
+        str(Path(__file__).resolve().parents[2])))
     data_dir: str = field(default_factory=lambda: os.environ.get(
         'CHOPINOTE_DATA_DIR', '/root/autodl-tmp/data/processed'))
     checkpoint_dir: str = field(default_factory=lambda: os.environ.get(
@@ -166,6 +167,65 @@ def _run(cmd: list[str], timeout: int = 10) -> subprocess.CompletedProcess:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError:
         return subprocess.CompletedProcess(args=cmd, returncode=127, stdout='', stderr='')
+
+
+def _load_psutil():
+    """延迟导入 psutil。
+
+    psutil 只用于磁盘/内存读数，不是控制台的硬依赖。顶层 import 会让未装
+    psutil 的环境（当前 CI / 开发容器）连 `--help` 都直接 ModuleNotFoundError。
+    """
+    try:
+        import psutil
+        return psutil
+    except ImportError:
+        return None
+
+
+@dataclass
+class _Usage:
+    """磁盘/内存用量快照（psutil 缺失时的降级结构）。"""
+    total: int = 0
+    used: int = 0
+    free: int = 0
+    percent: float = 0.0
+
+
+def _disk_usage(path: str) -> _Usage:
+    """读取磁盘用量；优先 psutil，缺失时用 shutil.disk_usage 降级。"""
+    ps = _load_psutil()
+    if ps is not None:
+        u = ps.disk_usage(path)
+        return _Usage(total=u.total, used=u.used, free=u.free, percent=u.percent)
+    import shutil
+    u = shutil.disk_usage(path)
+    total = u.total or 1
+    return _Usage(total=u.total, used=u.used, free=u.free,
+                  percent=100.0 * u.used / total)
+
+
+def _virtual_memory() -> _Usage:
+    """读取内存用量；优先 psutil，缺失时解析 /proc/meminfo 降级。"""
+    ps = _load_psutil()
+    if ps is not None:
+        m = ps.virtual_memory()
+        return _Usage(total=m.total, used=m.used, free=m.available,
+                      percent=m.percent)
+    try:
+        info: dict[str, int] = {}
+        with open('/proc/meminfo') as fh:
+            for line in fh:
+                key, _, rest = line.partition(':')
+                parts = rest.strip().split()
+                if parts and parts[0].isdigit():
+                    info[key] = int(parts[0]) * 1024
+        total = info.get('MemTotal', 0)
+        avail = info.get('MemAvailable', info.get('MemFree', 0))
+        used = max(0, total - avail)
+        percent = 100.0 * used / total if total else 0.0
+        return _Usage(total=total, used=used, free=avail, percent=percent)
+    except OSError:
+        return _Usage()
 
 
 def _gpu_info() -> dict:
@@ -488,18 +548,27 @@ class PreflightChecker:
 
     def check_data_files(self) -> CheckResult:
         missing = []
-        for name in [self.config.train_list, self.config.val_list, 'token_lengths.json']:
+        required = [self.config.train_list, self.config.val_list]
+        # v0.4.2-fix34: LMDB 模式下训练侧长度/侧信道都读 LMDB，不再依赖
+        # token_lengths.json；只有文件模式才需要它。
+        lmdb_path = os.path.join(self.config.data_dir, 'lmdb',
+                                 'chopinote_v0.3.4.lmdb')
+        if not os.path.isdir(lmdb_path):
+            required.append('token_lengths.json')
+        for name in required:
             path = os.path.join(self.config.data_dir, name)
             if not os.access(path, os.R_OK):
                 missing.append(name)
         if missing:
             return CheckResult('数据文件', False,
                                f'缺少: {", ".join(missing)}')
+        if os.path.isdir(lmdb_path):
+            return CheckResult('数据文件', True, 'train/val 均存在（LMDB 模式）')
         return CheckResult('数据文件', True, f'train/val/token_lengths.json 均存在')
 
     def check_disk_space(self) -> CheckResult:
         try:
-            usage = psutil.disk_usage(self.config.data_dir)
+            usage = _disk_usage(self.config.data_dir)
             free_pct = usage.free / usage.total * 100
             free_gib = usage.free / 1024**3
             if free_pct < 10:
@@ -532,13 +601,23 @@ class PreflightChecker:
 
     def check_python_deps(self) -> CheckResult:
         missing = []
-        for pkg in ['torch', 'liger_kernel', 'psutil', 'tensorboard']:
+        optional_missing = []
+        for pkg in ['torch', 'liger_kernel', 'tensorboard']:
             try:
                 __import__(pkg)
             except ImportError:
                 missing.append(pkg)
+        # psutil 只用于磁盘/内存读数，缺失时已降级为 shutil//proc 读取。
+        try:
+            __import__('psutil')
+        except ImportError:
+            optional_missing.append('psutil')
         if missing:
             return CheckResult('Python 依赖', False, f'缺少: {", ".join(missing)}')
+        if optional_missing:
+            return CheckResult('Python 依赖', True,
+                               f'核心依赖均已安装（可选缺失: {", ".join(optional_missing)}，'
+                               f'已降级读取磁盘/内存）', is_warning=True)
         return CheckResult('Python 依赖', True, '核心依赖均已安装')
 
     def check_config_model(self) -> CheckResult:
@@ -645,7 +724,7 @@ class PreflightChecker:
         ckpts = sorted(Path(ckpt_dir).glob('step_*.pt'))
         latest = str(ckpts[-1].name) if ckpts else '无'
         try:
-            usage = psutil.disk_usage(ckpt_dir)
+            usage = _disk_usage(ckpt_dir)
             free_gib = usage.free / 1024**3
             return CheckResult('Checkpoint 目录', True,
                                f'{len(ckpts)} 个存档, 最新: {latest}, 空闲 {free_gib:.0f} GiB')
@@ -726,6 +805,8 @@ print(f'CUDA cleared | GPU: {{torch.cuda.get_device_name(0)}} | '
 " 2>> "$CRASH_LOG"
 
     python3 scripts/train/run_curriculum_training.py \
+        --use-lmdb \
+        --lmdb-path "$DATA_DIR/lmdb/chopinote_v0.3.4.lmdb" \
         --midi-train-list "$DATA_DIR/train.txt" \
         --musicxml-train-list "$DATA_DIR/train.txt" \
         --val-list "$DATA_DIR/val.txt" \
@@ -996,7 +1077,7 @@ class LaunchController:
         print(f'  [7/7] 点火完成！{_GREEN}训练已启动{_RESET}')
         print(f'  tmux: tmux attach -t chopinote:0')
         print(f'  TensorBoard: {self.config.tb_dir}')
-        print(f'  Monitor: python scripts/launch_control.py monitor')
+        print(f'  Monitor: python scripts/train/launch_control.py monitor')
 
         if enter_monitor:
             print(f'\n{_CYAN}进入实时监控模式（Ctrl+C 退出）{_RESET}\n')
@@ -1068,8 +1149,8 @@ class Monitor:
         tmux_alive = tmux_r.returncode == 0
 
         # 磁盘
-        disk = psutil.disk_usage(self.config.data_dir)
-        mem = psutil.virtual_memory()
+        disk = _disk_usage(self.config.data_dir)
+        mem = _virtual_memory()
 
         return {
             'gpu': gpu,
@@ -1370,8 +1451,8 @@ class StatusReporter:
 
         # 磁盘/内存
         try:
-            disk = psutil.disk_usage(self.config.data_dir)
-            mem = psutil.virtual_memory()
+            disk = _disk_usage(self.config.data_dir)
+            mem = _virtual_memory()
             print(f'  Disk:     {disk.used/1024**3:.0f}/{disk.total/1024**3:.0f} GiB ({disk.percent:.0f}%)')
             print(f'  RAM:      {mem.used/1024**3:.0f}/{mem.total/1024**3:.0f} GiB ({mem.percent:.0f}%)')
         except OSError:
@@ -1384,8 +1465,8 @@ class StatusReporter:
 
         print()
         print(f'{_DIM}命令:{_RESET}')
-        print(f'  python scripts/launch_control.py monitor  — 实时仪表盘')
-        print(f'  python scripts/launch_control.py abort     — 停止训练')
+        print(f'  python scripts/train/launch_control.py monitor  — 实时仪表盘')
+        print(f'  python scripts/train/launch_control.py abort     — 停止训练')
         print(f'  tmux attach -t chopinote:0                — 训练窗口')
         print(f'  tmux attach -t chopinote:1                — TensorBoard')
         print()

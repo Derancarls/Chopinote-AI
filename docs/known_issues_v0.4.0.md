@@ -1,11 +1,13 @@
-# v0.4.0 Known Issues
+# Chopinote-AI Known Issues（v0.4.4）
 
-> 基线: `v0.3.4` (`6cfa7c2a`)
-> 活动分支: `v0.4.X`
-> 更新至: v0.4.2-fix6。架构细节见 [`ARCHITECTURE.md`](ARCHITECTURE.md)，
-> 本轮修复清单见 [`ROADMAP.md`](ROADMAP.md#v042-fix6--全局一致性审查修复已实施)。
+> 基线: `v0.3.4` (`6cfa7c2a`)；当前版本: `v0.4.4`
+> 活动分支: `chopinote/connection-test`
+> 更新至: v0.4.4。架构细节见 [`ARCHITECTURE.md`](ARCHITECTURE.md)，
+> 全局一致性审查修复清单见 [`ROADMAP.md`](ROADMAP.md#v042-fix6--全局一致性审查修复已实施)。
 
 ## Open
+
+> 编号沿用历史台账（#8、#11 已移入下方 Resolved，故 Open 中缺号）。
 
 1. **真实大模型推理尚未验收**
    - 当前本地环境没有可用的正式 checkpoint/GPU 条件。
@@ -40,13 +42,6 @@
    - 修复前生成的旧 corpus 可能把默认 Voice 0 隐式省略；若要严格训练 Voice identity/bias，
      需要重新转换，或者在数据侧补齐 Voice marker。
 
-8. **重新标注管线此前会静默产出错语义语料（已修）**
-   - `process_midi_file_fast` 曾默认 `grid_size=16`，而唯一生产调用方不传该参数，
-     MIDI 语料（占 85%）会按 grid-16 生成；其 ID 在 grid-32 词表里含义全错。
-   - 训练侧 `max_id < vocab_size` 断言因 573 < 606 照样通过，无法发现。
-   - v0.4.2-fix6 已把默认值改为 32，并由 `tests/test_defaults_contract.py` 锁定。
-   - **但如果此前已用旧脚本跑过重标注，该批语料需作废重做。**
-
 9. **四声部的 `sub` 不等于左右手（部分缓解）**
    - `sub` 是「同一 program 内第几个 part」，标准钢琴双谱表恰好 0=右手/1=左手，
      但单谱表、多轨、单手片段不成立。
@@ -59,12 +54,6 @@
      converter 自 v0.3.0 起只发 `<Program N>`，这 129 个从未出现。
    - 它们仍在 `framework_token_ids` 里参与训练降权，属纯浪费。
    - 删除可把 vocab 606 → 477，代价是需要再次重标注（与上一条合并做更划算）。
-
-11. **SSF 训练目标已塌缩为 5 个 func 模板（未修）**
-    - 为避免信息泄露，训练侧 SSF 由 `func_bar_ids` 查模板展开，因此只有 5 个不同向量。
-    - 12 维连续表示实际等价于 `Embedding(5)`，且与 `func_bar_embedding` 信息完全冗余。
-    - key_head MSE / SSFReconHead MSE 三个辅助 loss 因此可被平凡拟合，失去"逼模型理解调性"的作用。
-    - 可能的出路：改用"前一 bar 直方图"或"滚动直方图"，既无泄露又保留 12 维信息量。
 
 12. **框架 token 在长曲目下会撑爆 4096 上下文（未修）**
     - 每 position 每声部都开槽，4/4 每 bar 64 Voice + 16 Position ≈ 91 token。
@@ -118,3 +107,11 @@
 - 空槽不再凭空生成 Rest（修掉时值抢占）。
 - Token↔XML 保真度比较加入 onset（`(bar, position, pitch, duration)`）。
 - 拍号容量解耦：position 固定十六分，14 个拍号不再截断（grid 32，vocab 606）。
+- **#8 重标注管线静默产出错语义语料（v0.4.2-fix6）**：`process_midi_file_fast` 曾默认
+  `grid_size=16`，MIDI 语料（占 85%）按 grid-16 生成、ID 在 grid-32 词表里含义全错；
+  默认值已改为 32 并由 `tests/test_defaults_contract.py` 锁定。
+  **注意**：此前若已用旧脚本跑过重标注，该批语料仍需作废重做。
+- **#11 SSF 训练目标塌缩为 5 个 func 模板（v0.4.2-fix9~fix11）**：训练侧改为
+  `dataset.py::_build_ssf_causal` 从 token 序列现场计算三粒度 × 12 = 36 维因果累积场，
+  推理侧调用同一 `compute_ssf_causal`；不再用 `func_bar_ids` 查 5 个模板展开，
+  key_head 也随 `ssf_dim` 变为 36 维 MSE。

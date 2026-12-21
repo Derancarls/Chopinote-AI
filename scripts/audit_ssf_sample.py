@@ -20,6 +20,12 @@ SSF 标注精度审计 — 随机抽样 10 首，分析 tokens ↔ SSF 一致性
 
 import sys, os, json, math, random, argparse
 from collections import Counter
+from pathlib import Path
+
+# scripts/ 不是包；从仓库根或任意 CWD 直接运行脚本时，仓库根必须可 import。
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 
 # ── 主音名 → pitch class ──────────────────────────────────
@@ -127,6 +133,49 @@ def _section_start_bars(ssf_data: dict, num_bars: int = 0) -> list[int]:
     if not starts or starts[0] != 0:
         starts = [0] + starts
     return starts
+
+
+def _resolve_progress_file(lmdb_path: str, filename: str) -> str:
+    """进度文件路径：CHOPINOTE_PROGRESS_DIR → `<lmdb_dir>/.progress/` → /tmp。
+
+    与 generate_ssf.py / generate_fig.py / annotate_function.py 同规则。
+    原先硬编码 `/root/autodl-tmp/<name>.txt`，在非 AutoDL 环境不存在。
+    """
+    prog_dir = os.environ.get('CHOPINOTE_PROGRESS_DIR') or os.path.join(
+        os.path.dirname(os.path.abspath(lmdb_path)), '.progress')
+    try:
+        os.makedirs(prog_dir, exist_ok=True)
+    except OSError:
+        prog_dir = os.path.join('/tmp', 'chopinote_progress')
+        os.makedirs(prog_dir, exist_ok=True)
+    return os.path.join(prog_dir, filename)
+
+
+def _scan_lmdb_ids(store, dtype: str) -> list[str]:
+    """从 LMDB 扫描已写 `v5:<file_id>:<dtype>` 的 file_id（升序去重）。
+
+    进度文件缺失时的兜底，避免硬编码 `/root/autodl-tmp/*_done.txt` 导致
+    非 AutoDL 环境直接崩或误报「没有样本」。
+    """
+    from chopinote_dataset.lmdb_store import LMDBStore
+
+    ids: list[str] = []
+    seen: set[str] = set()
+    with store.env.begin(db=store.main_db) as txn:
+        cursor = txn.cursor()
+        prefix = LMDBStore.version_prefix()
+        if cursor.set_range(prefix):
+            for key, _ in cursor:
+                if not key.startswith(prefix):
+                    break
+                parts = key.decode('utf-8').split(':')
+                if len(parts) >= 3 and parts[2] == dtype:
+                    fid = parts[1]
+                    if fid not in seen:
+                        seen.add(fid)
+                        ids.append(fid)
+        cursor.close()
+    return ids
 
 
 def analyze_one(file_id: str, tokens: list[int], ssf_data: dict, sec_data: dict | None,
@@ -432,6 +481,10 @@ def main():
     ap.add_argument('--seed', type=int, default=42)
     args = ap.parse_args()
 
+    if not os.path.isdir(args.lmdb_path):
+        print(f"ERROR: LMDB 路径不存在: {args.lmdb_path}")
+        sys.exit(1)
+
     from chopinote_dataset.lmdb_store import LMDBStore
     from chopinote_dataset.tokenizer import REMITokenizer
 
@@ -449,8 +502,15 @@ def main():
     note_ids = [t.encode_token(f'<Note_ON {i}>') for i in range(-60, 61)]
     note_on_range = (min(note_ids), max(note_ids), t.encode_token('<Note_ON 0>'))
 
+    # 用只读打开, 仅做 point read — 不会触发 cursor assertion
+    store = LMDBStore.open(args.lmdb_path, readonly=True, map_size=200 * 1024**3)
+
     # ── Phase 1: 从 done 文件读取已完成 file_id ──
-    DONE_FILE = '/root/autodl-tmp/ssf_done.txt'
+    #
+    # 进度文件路径与 generate_ssf.py 同规则：优先 CHOPINOTE_PROGRESS_DIR，
+    # 否则 LMDB 同级 `.progress/`，再退回 `/tmp/chopinote_progress`。
+    # 原先硬编码 `/root/autodl-tmp/ssf_done.txt`，在非 AutoDL 环境不存在。
+    DONE_FILE = _resolve_progress_file(args.lmdb_path, 'ssf_done.txt')
     print("=" * 70)
     print(f"[Phase 1] 从 {DONE_FILE} 读取已完成列表...")
 
@@ -461,10 +521,28 @@ def main():
                 line = line.strip()
                 if line:
                     done_ids.append(line)
-    print(f"  已有 SSF: {len(done_ids)}")
+        print(f"  已有 SSF (from file): {len(done_ids)}")
+    else:
+        print(f"  进度文件不存在: {DONE_FILE}")
+
+    # done 文件缺失或不足时，从 LMDB 扫描已写 `v5:<id>:ssf` 的 file_id
+    if len(done_ids) < args.num_samples:
+        try:
+            scanned = _scan_lmdb_ids(store, 'ssf')
+        except Exception as e:  # noqa: BLE001
+            # 并发写入/游标异常不应让审计直接崩；退回只用 done 文件。
+            print(f"  WARN: LMDB 扫描失败（{e}），仅使用进度文件")
+            scanned = []
+        print(f"  从 LMDB 扫描到 {len(scanned)} 首已有 SSF")
+        if scanned:
+            merged = sorted(set(done_ids) | set(scanned))
+            done_ids = merged
 
     if len(done_ids) < args.num_samples:
-        print(f"ERROR: only {len(done_ids)} files with SSF, need {args.num_samples}")
+        print(f"ERROR: only {len(done_ids)} files with SSF, need {args.num_samples}. "
+              f"请确认 LMDB 已用 scripts/generate_ssf.py 标注，或用 "
+              f"CHOPINOTE_PROGRESS_DIR 指向正确的进度目录（含 ssf_done.txt）。")
+        store.close()
         sys.exit(1)
 
     # ── 随机抽样 ──
@@ -476,8 +554,6 @@ def main():
     print("\n" + "=" * 70)
     print("[Phase 2] 逐首深度分析...\n")
 
-    # 用只读打开, 仅做 point read — 不会触发 cursor assertion
-    store = LMDBStore.open(args.lmdb_path, readonly=True, map_size=200 * 1024**3)
     results = []
     schema_errors = 0
 

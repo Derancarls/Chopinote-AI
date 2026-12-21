@@ -17,12 +17,15 @@ python experiments/tools/summarize.py
 python experiments/tools/summarize.py --suite arch --csv --out /tmp/arch.csv
 ```
 
+`infer` 档走 `scripts/train/batch_evaluate.py`，其 `--checkpoint` 为必填参数；`run.py`
+当前组装的命令未带 `--checkpoint`，实际执行 infer 档前需手动补上。
+
 ## 三档成本
 
 | 档 | 规模 | 入口 | 用途 |
 |---|---|---|---|
-| `infer` | 固定 checkpoint，只改生成侧 | `batch_evaluate.py` | ABC 层主档（分钟级/组） |
-| `proxy-s` | 256d/4L（3.9M 参数） | `run_curriculum_training.py` | 跑全部 30+ 组筛选 |
+| `infer` | 固定 checkpoint，只改生成侧 | `batch_evaluate.py`（需 `--checkpoint`） | ABC 层主档（分钟级/组） |
+| `proxy-s` | 256d/4L（3.9M 参数） | `run_curriculum_training.py` | 跑全部 51 组筛选（abc 16 / arch 18 / data 6 / loss 11） |
 | `proxy-l` | 512d/6L（19.5M 参数） | 同上 | 只复核有差异的 5-8 组 |
 | `full` | 1.21B 完整训练 | 同上 | 少数候选 |
 
@@ -43,15 +46,21 @@ record 里会标注该占比。
 
 ## 架构 flag 必须重训
 
-15 个 `use_*` flag 中，10 个控制 `nn.Module` 创建（`ssf_proj`、`fig_embedding`、
-`section_embedding` 等）。关掉任一个，`state_dict` 少对应键，而
-`train.py:293` / `main.py:74` 对 shape 不匹配的键是**静默跳过**——所以：
+ModelConfig 现有 19 个 `use_*` flag；`experiments/tools/schema.py` 收录 14 个架构 flag +
+4 个行为 flag（`use_cadence_contrastive` / `use_harmony_color` 未进 schema；行为 flag 里的
+`use_sequence_packing` 实际是 TrainingConfig 字段，见下）。其中 14 个控制 `nn.Module`
+创建（`ssf_proj`、`fig_embedding`、`section_embedding` 等）。关掉任一个，`state_dict` 少
+对应键，而 `train.py` / `main.py` 的 checkpoint 加载对 shape 不匹配的键是**静默跳过**——所以：
 
 - 架构消融**不能**用 `infer` 档（会静默失效）
 - `schema.py` 会拒绝 `tier: infer` + 关闭架构 flag 的组合
 
 纯行为 flag（`use_ssf_reconstruction`、`use_voice_weighted_loss`、
-`use_circular_ssf_loss`、`use_sequence_packing`）不创建参数，可用旧 checkpoint。
+`use_circular_ssf_loss`）不创建参数，可用旧 checkpoint。
+
+注意 `use_sequence_packing` 是 `TrainingConfig` 字段（不是 ModelConfig flag），
+在 suite 里应归 `train:` 而不是 `model:`；`run_curriculum_training.py` 会拒绝把它当
+model override。
 
 ## 目录
 
@@ -64,7 +73,7 @@ experiments/
 │   ├── schema.py      YAML 校验（拒绝未知字段）
 │   ├── run.py         组装命令 + 落 record
 │   └── summarize.py   汇总 Markdown / CSV
-├── records/           试验记录（提交，人可读）
+├── records/           试验记录（设计上入库，当前为空、尚未提交）
 └── results/           产物（.gitignore）
 ```
 
@@ -94,9 +103,10 @@ baseline 必须跑 **2 个不同 seed**（`baseline.repeat_seeds: [42, 7]`）。
 
 ## 前置依赖
 
-以下改动是板块可用的前提（见阶段二）：
+以下改动是板块可用的前提（已全部落地）：
 
 - `run_curriculum_training.py`: `--config-override` / `--train-override` /
   `--model-scale` / `--seed`
-- `batch_evaluate.py`: `--config-override` / `--gen-override` / `--seed`
-- `data/eval_seeds.txt`: 修掉 `/root/Chopinote-AI/...` 硬编码路径
+- `batch_evaluate.py`: `--config-override` / `--gen-override` / `--seed` /
+  `--checkpoint`（必填；`run.py` 组装命令时尚未带上）
+- `data/eval_seeds.txt`: 已改为相对仓库根的路径，不再依赖机器布局

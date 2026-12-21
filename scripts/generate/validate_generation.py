@@ -5,8 +5,8 @@
 重复循环、token 结构异常），但不追求 token 级无损 round-trip。
 
 用法:
-    python scripts/validate_generation.py output.musicxml
-    python scripts/validate_generation.py output.musicxml --seed-tokens seed.json
+    python scripts/generate/validate_generation.py output.musicxml
+    python scripts/generate/validate_generation.py output.musicxml --seed-tokens seed.json
 """
 import argparse
 import json
@@ -15,38 +15,28 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# scripts/generate/ 距仓库根 3 层；parent.parent 指向 scripts/，
+# 会让 `import chopinote_dataset` 只在 CWD 恰好是仓库根时可用。
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from chopinote_dataset.tokenizer import REMITokenizer
 from chopinote_dataset.converter import MusicXMLToREMI
 
 
 def _get_key_from_tokens(tokens: list[int], tokenizer: REMITokenizer) -> Optional[str]:
-    """从 token 序列中提取第一个 Key 调性标记。"""
+    """从 token 序列中提取第一个 Tonic 调性标记（兼容旧 <Key>）。"""
     for tid in tokens:
         t = tokenizer.decode_token(tid)
-        if t.startswith(tokenizer.KEY):
-            return t[len(tokenizer.KEY) + 1:-1]
+        if t.startswith(tokenizer.TONIC):
+            return t[len(tokenizer.TONIC) + 1:-1]
+        if t.startswith('<Key'):
+            # v0.2.x checkpoint token 流（只读兼容）
+            return t[len('<Key') + 1:-1]
     return None
 
 
 def _count_bars(tokens: list[int], tokenizer: REMITokenizer) -> int:
     return sum(1 for t in tokens if t == tokenizer.bar_token_id)
-
-
-def _extract_notes(tokens: list[int], tokenizer: REMITokenizer) -> list[dict]:
-    """从 token 序列中提取所有 NOTE_ON 事件的位置和音高。"""
-    notes = []
-    events = tokenizer.detokenize(tokens)
-    cur_bar = 0
-    for etype, evalue in events:
-        if etype == tokenizer.BAR:
-            if cur_bar > 0:
-                notes.append({'bar': cur_bar, 'type': 'bar_end'})
-            cur_bar += 1
-        elif etype == tokenizer.NOTE_ON:
-            notes.append({'bar': cur_bar, 'pitch': evalue, 'type': 'note'})
-    return notes
 
 
 def _count_token_types(tokens: list[int], tokenizer: REMITokenizer) -> dict:
@@ -67,7 +57,10 @@ def _positions_for_time_sig(time_sig, grid_size: int = 32) -> int:
     largest capacity, which silently disabled the duration-overflow check.
     """
     if time_sig is None:
-        return grid_size  # 默认 4/4 → 16
+        # 默认 4/4 → bar_capacity_for('4/4', grid_size) = 16；返回 grid_size(32)
+        # 会让 4/4 的时值溢出检查完全失效。
+        from chopinote_dataset.tokenizer import REMITokenizer
+        return REMITokenizer.bar_capacity_for('4/4', grid_size)
     num, den = time_sig
     from chopinote_dataset.tokenizer import REMITokenizer
     return REMITokenizer.bar_capacity_for(f'{num}/{den}', grid_size)
@@ -123,11 +116,14 @@ def _validate_notation_legality(
             i += 1
             continue
         elif etype == tokenizer.POSITION:
-            cur_pos = evalue
+            try:
+                cur_pos = int(evalue)
+            except (TypeError, ValueError):
+                cur_pos = 0
             i += 1
             continue
         elif etype == tokenizer.PROGRAM:
-            val_parts = evalue.split('_')
+            val_parts = str(evalue).split('_')
             cur_program = int(val_parts[0])
             cur_subtrack = int(val_parts[1]) if len(val_parts) > 1 else 0
             i += 1
@@ -151,7 +147,10 @@ def _validate_notation_legality(
             i += 1
             continue
         elif etype == tokenizer.NOTE_ON:
-            pitch = evalue
+            try:
+                pitch = int(evalue)
+            except (TypeError, ValueError):
+                pitch = 0
             bar_has_content[cur_bar] = True
 
             # 同音重复
@@ -167,10 +166,13 @@ def _validate_notation_legality(
             # 跳过后面的 Velocity
             if i + 1 < len(events) and events[i + 1][0] == tokenizer.VELOCITY:
                 i += 1
-            # 读取 Duration
+            # 读取 Duration（detokenize 返回字符串，必须转 int 才能与 cur_pos 比较）
             dur = 4
             if i + 1 < len(events) and events[i + 1][0] == tokenizer.DURATION:
-                dur = events[i + 1][1]
+                try:
+                    dur = int(events[i + 1][1])
+                except (TypeError, ValueError):
+                    dur = 4
                 i += 1
 
             # 零时值
@@ -194,7 +196,10 @@ def _validate_notation_legality(
 
             dur = 4
             if i + 1 < len(events) and events[i + 1][0] == tokenizer.DURATION:
-                dur = events[i + 1][1]
+                try:
+                    dur = int(events[i + 1][1])
+                except (TypeError, ValueError):
+                    dur = 4
                 i += 1
 
             if dur <= 0:
@@ -275,7 +280,11 @@ def validate_generated_xml(
     # ── 1. 空检查 ──────────────────────────────────────────────
     conv = MusicXMLToREMI(grid_size=tokenizer.grid_size,
                           velocity_levels=tokenizer.velocity_levels)
-    roundtrip_tokens, _ = conv.convert(musicxml_path, collect_metadata=False)
+    # MusicXMLToREMI.convert 在 collect_metadata=False 时返回 list（不是 tuple）
+    roundtrip_result = conv.convert(musicxml_path, collect_metadata=False)
+    roundtrip_tokens = (roundtrip_result[0]
+                        if isinstance(roundtrip_result, tuple)
+                        else roundtrip_result)
 
     if not roundtrip_tokens:
         checks['empty'] = {'passed': False, 'detail': 'round-trip 解析失败或 token 序列为空'}
@@ -312,8 +321,21 @@ def validate_generated_xml(
             all_passed = False
 
     # ── 4. 音高范围检查 ────────────────────────────────────────
+    # v0.3.0 起 <Note_ON N> 是相对当前主音的半音程（-60..+60），不是绝对
+    # 音高。必须先加回主音 MIDI 再检查 0..127，否则会把合法的负音程误判
+    # 为越界（旧实现直接比较字符串，必抛 TypeError）。
     events = tokenizer.detokenize(roundtrip_tokens)
-    pitches = [v for e, v in events if e == tokenizer.NOTE_ON]
+    intervals = []
+    for e, v in events:
+        if e != tokenizer.NOTE_ON:
+            continue
+        try:
+            intervals.append(int(v))
+        except (TypeError, ValueError):
+            intervals.append(0)
+    from chopinote_dataset.tokenizer import key_name_to_tonic_midi
+    _tonic_midi = key_name_to_tonic_midi(roundtrip_key or 'C')
+    pitches = [_tonic_midi + iv for iv in intervals]
     invalid_pitches = [p for p in pitches if not (0 <= p <= 127)]
     if invalid_pitches:
         checks['pitch_range'] = {

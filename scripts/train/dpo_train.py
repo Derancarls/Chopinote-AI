@@ -4,8 +4,8 @@
 用 DPO (Direct Preference Optimization) 微调模型。
 
 用法:
-    python scripts/dpo_train.py \
-        --checkpoint /root/autodl-tmp/chopinote/checkpoints/step_9000.pt \
+    python scripts/train/dpo_train.py \
+      --checkpoint /root/autodl-tmp/chopinote/checkpoints/step_9000.pt \
         --reward-dir /root/autodl-tmp/chopinote/rewards \
         --output-dir /root/autodl-tmp/chopinote/dpo_checkpoints \
         --epochs 3
@@ -34,7 +34,9 @@ import torch.nn.functional as F
 from torch.amp import autocast
 from torch.utils.data import DataLoader, Dataset
 
-_project_root = str(Path(__file__).resolve().parent.parent)
+# scripts/train/ 距仓库根 3 层；parent.parent 指向 scripts/，会让
+# `import chopinote_model` 只在 CWD 恰好是仓库根时可用。
+_project_root = str(Path(__file__).resolve().parents[2])
 if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
@@ -523,10 +525,42 @@ def main():
     from chopinote_model.checkpoint import load_checkpoint
     ckpt = load_checkpoint(args.checkpoint, map_location='cpu')
     saved_config = ckpt.get('config')
+    from dataclasses import fields
+
+    valid_fields = {f.name for f in fields(ModelConfig)}
     if isinstance(saved_config, dict):
-        config = ModelConfig(**saved_config)
+        config_kwargs = {
+            k: v for k, v in saved_config.items() if k in valid_fields
+        }
+        legacy_config = saved_config.get('behavior_version') is None
+    elif isinstance(saved_config, ModelConfig):
+        config_kwargs = {
+            f.name: getattr(saved_config, f.name)
+            for f in fields(ModelConfig)
+            if hasattr(saved_config, f.name)
+        }
+        legacy_config = 'behavior_version' not in vars(saved_config)
     else:
-        config = saved_config or ModelConfig()
+        config_kwargs = {}
+        legacy_config = False
+
+    # legacy checkpoint（v0.4.2 之前，grid=16）的 dur_sat_buckets=17 会触发
+    # ModelConfig.__post_init__ 断言；当前 grid-32 需要 33 桶。显式覆写并
+    # 保留 warning（shape 不匹配的旧权重由下方加载循环跳过）。
+    cur_dur_sat = REMITokenizer().grid_size + 1
+    saved_dur_sat = config_kwargs.get('dur_sat_buckets')
+    if saved_dur_sat is not None and saved_dur_sat != cur_dur_sat:
+        logger.warning(
+            "legacy checkpoint: dur_sat_buckets=%s 与当前 grid_size 不兼容，"
+            "覆写为 %s（旧 embedding 权重将因 shape 不匹配被跳过）",
+            saved_dur_sat, cur_dur_sat)
+        config_kwargs['dur_sat_buckets'] = cur_dur_sat
+
+    config = ModelConfig(**config_kwargs) if config_kwargs else ModelConfig()
+    if legacy_config:
+        logger.warning(
+            "legacy checkpoint 缺少 behavior_version：DPO 训练按当前 "
+            "attention/voice-bias 语义运行，旧权重不匹配的参数会被跳过")
 
     # 策略模型 + 参考模型（初始同权重）
     model = MusicTransformer(config)

@@ -48,8 +48,11 @@ use_qk_norm  use_head_scale
 
 ```
 use_ssf_reconstruction  use_circular_ssf_loss
-use_voice_weighted_loss  use_sequence_packing
+use_voice_weighted_loss
 ```
+
+> `use_sequence_packing` 属于 `TrainingConfig`，只能写在 `train:` 下（见下），
+> 写到 `model:` 会被 schema 拒绝。
 
 ### train 可用字段
 
@@ -92,7 +95,7 @@ baseline:
 trials:
   - id: no_ssf
     tier: proxy-s
-    desc: 去掉 SSF 12 维 chroma 调性注入
+    desc: 去掉 SSF 36 维（三粒度 × 12）chroma 调性注入
     model: {use_ssf: false}
     expect: val_loss 上升；生成样本调性一致性下降
     promote_to: proxy-l
@@ -138,7 +141,7 @@ trials:
 - python: `3.12.12` | torch: `2.15.0+cpu` | music21: `None`
 - 记录时间: 2026-12-14T06:51:26+00:00
 - 侧信道参数量占比: 1.490%（全量约 0.034%）⚠️ 消融幅度相对全量有失真，仅作方向性参考
-- 目的: 去掉 SSF 12 维 chroma 调性注入
+- 目的: 去掉 SSF 36 维（三粒度 × 12）chroma 调性注入
 - config override: `{"use_ssf": "False"}`
 - 预期: val_loss 上升
 

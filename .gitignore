@@ -10,9 +10,8 @@ docs/*
 !docs/known_issues_v0.4.0.md
 !docs/ARCHITECTURE.md
 
-# Claude 配置
+# Claude 配置（CLAUDE.md 已作为 AGENTS.md 的指针保留并跟踪，不再忽略）
 .claude/
-CLAUDE.md
 
 # Python 虚拟环境
 music_ai_env/
@@ -54,6 +53,7 @@ roundtrip_reports/
 __pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
 
 # 所有 XML 文件（测试/渲染输出均不追踪）
 *.xml

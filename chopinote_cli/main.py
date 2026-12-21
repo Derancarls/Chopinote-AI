@@ -28,7 +28,7 @@ from chopinote_model.config import ModelConfig
 from chopinote_model.checkpoint import load_checkpoint
 from chopinote_model.model import MusicTransformer
 from chopinote_model.generate import GenerationParams
-from chopinote_dataset.tokenizer import REMITokenizer
+from chopinote_dataset.tokenizer import REMITokenizer, normalize_tonic_name
 from chopinote_dataset.converter import MusicXMLToREMI
 from chopinote_cli.presets import Preset, get_preset, list_presets as _list_presets
 from chopinote_cli.config import load_config, find_config
@@ -54,12 +54,27 @@ def load_model(checkpoint_path: str, device: torch.device, infer_cfg=None):
 
     # 重建配置（优先用 checkpoint 中的值）
     saved_config = ckpt.get('config')
+    # legacy checkpoint（v0.4.2 之前 grid=16）的 dur_sat_buckets=17 会触发
+    # ModelConfig.__post_init__ 的 `dur_sat_buckets == grid_size + 1` 断言。
+    # 当前语料是 grid-32（33 桶）；旧 embedding 行会因 shape 不匹配被跳过，
+    # 这里显式覆写为当前值，而不是让加载直接抛 AssertionError。
+    cur_dur_sat = REMITokenizer().grid_size + 1
+
+    def _fix_legacy_dur_sat(kwargs: dict) -> None:
+        saved = kwargs.get('dur_sat_buckets')
+        if saved is not None and saved != cur_dur_sat:
+            kwargs['dur_sat_buckets'] = cur_dur_sat
+            print(f'      [!] legacy checkpoint: dur_sat_buckets={saved} 与当前 '
+                  f'grid_size 不兼容，按 {cur_dur_sat} 桶运行'
+                  f'（旧 embedding 权重因 shape 不匹配被跳过）')
+
     if isinstance(saved_config, dict):
         legacy_behavior = saved_config.get('behavior_version') is None
         valid_fields = {f.name for f in fields(ModelConfig)}
         config_kwargs = {
             k: v for k, v in saved_config.items() if k in valid_fields
         }
+        _fix_legacy_dur_sat(config_kwargs)
         if legacy_behavior:
             # v0.3.4 ran with SDPA ignoring attn_logit_cap and with the voice
             # bias scalars never entering forward. Keep old inference logits
@@ -78,6 +93,7 @@ def load_model(checkpoint_path: str, device: torch.device, infer_cfg=None):
                 for f in fields(ModelConfig)
                 if hasattr(saved_config, f.name)
             }
+            _fix_legacy_dur_sat(config_kwargs)
             config_kwargs['attn_logit_cap'] = 0.0
             config_kwargs['use_voice_bias'] = False
             config = ModelConfig(**config_kwargs)
@@ -463,17 +479,31 @@ def generate_with_progress(
     notes_this_pos: dict[tuple[int, int], int] = {}  # (program, subtrack) -> count
 
     # ── 调性跟踪（从 seed 反向扫描获取当前调性） ──────
+    # 前缀条件（--condition-key / --preset / --target-key，位于第一个
+    # <Bar> 之前）优先于 seed 自身调性，与 stage3 的 _detect_seed_key 一致。
     current_key: str | None = None
     current_tonic_midi: int = 60
-    for tid in reversed(seed_tokens[0].tolist()):
+    _seed_list = seed_tokens[0].tolist()
+    _prefix_tonic = None
+    for tid in _seed_list:
+        if tid == bar_id:
+            break
         ts = tokenizer.decode_token(tid)
         if ts.startswith(tokenizer.TONIC) or ts.startswith('<Key'):
             prefix = tokenizer.TONIC if ts.startswith(tokenizer.TONIC) else '<Key'
-            current_key = ts[len(prefix) + 1:-1]
-            if current_key.endswith('m'):
-                current_key = current_key[:-1]
-            current_tonic_midi = key_name_to_tonic_midi(current_key)
-            break
+            _prefix_tonic = ts[len(prefix) + 1:-1]
+    if _prefix_tonic is None:
+        for tid in reversed(_seed_list):
+            ts = tokenizer.decode_token(tid)
+            if ts.startswith(tokenizer.TONIC) or ts.startswith('<Key'):
+                prefix = tokenizer.TONIC if ts.startswith(tokenizer.TONIC) else '<Key'
+                _prefix_tonic = ts[len(prefix) + 1:-1]
+                break
+    if _prefix_tonic is not None:
+        current_key = _prefix_tonic
+        if current_key.endswith('m'):
+            current_key = current_key[:-1]
+        current_tonic_midi = key_name_to_tonic_midi(current_key)
 
     # ── seed 复杂度基线 ───────────────────────────
     seed_complexity = _estimate_seed_complexity(seed_tokens, tokenizer)
@@ -853,6 +883,10 @@ def prompt_params(max_bars_cli: Optional[int] = None,
     params = {}
     # v0.4.2-fix13: 情感色彩接线开关，透传给 GenerationParams
     params['affect_bias'] = bool(affect_bias)
+    # v0.4.4-fix: abc_switches 以前只作为形参接收、从未写入 params，
+    # 导致 `params.get('abc_switches')` 恒为空 dict —— 8 个 ABC 消融开关
+    # （--theory-bans/--range-bans/--contour-bias/...）从 CLI 全部静默失效。
+    params['abc_switches'] = dict(abc_switches or {})
 
     min_new = max(1, max(4, seed_bars * 2) - seed_bars)
 
@@ -1033,7 +1067,7 @@ def interactive_retry_loop(model, tokenizer, seed_tensor, device,
             save_to_musicxml(full_list, tokenizer, path, max_bars_total)
             print(f'    [OK] 已保存: {os.path.abspath(path)}')
             if do_validate:
-                from scripts.validate_generation import validate_generated_xml
+                from scripts.generate.validate_generation import validate_generated_xml
                 vr = validate_generated_xml(path, tokenizer=tokenizer)
                 if not vr['passed']:
                     print(f'    [!] 验证警告: {vr["summary"]}')
@@ -1062,7 +1096,7 @@ def interactive_retry_loop(model, tokenizer, seed_tensor, device,
             save_to_musicxml(full_list, tokenizer, gen_path, max_bars_total, save_tokens=True)
             print(f'\n  [OK] 已保存: {os.path.abspath(gen_path)}')
             if do_validate:
-                from scripts.validate_generation import validate_generated_xml
+                from scripts.generate.validate_generation import validate_generated_xml
                 vr = validate_generated_xml(gen_path, tokenizer=tokenizer)
                 if vr['passed']:
                     print('      验证通过: ' + vr['summary'])
@@ -1082,7 +1116,7 @@ def interactive_retry_loop(model, tokenizer, seed_tensor, device,
             save_to_musicxml(full_list, tokenizer, gen_path, max_bars_total, save_tokens=True)
             print(f'\n  [OK] 已保存: {os.path.abspath(gen_path)}')
             if do_validate:
-                from scripts.validate_generation import validate_generated_xml
+                from scripts.generate.validate_generation import validate_generated_xml
                 vr = validate_generated_xml(gen_path, tokenizer=tokenizer)
                 if vr['passed']:
                     print('      验证通过: ' + vr['summary'])
@@ -1123,17 +1157,34 @@ def _run_evaluate(args):
 
     # 解析乐谱 + 评估
     score_obj = parse_musicxml(args.input)
-    seed_score = parse_musicxml(args.seed_path) if args.seed_path else None
 
     from chopinote_dataset.tokenizer import REMITokenizer
-    tokenizer = REMITokenizer()
+    from chopinote_dataset.converter import MusicXMLToREMI
+    tokenizer = REMITokenizer(grid_size=32, velocity_levels=8)
+    _conv = MusicXMLToREMI(grid_size=tokenizer.grid_size,
+                           velocity_levels=tokenizer.velocity_levels)
 
-    # 从 Score 提取 token 用于评价
-    # (simplified: use score-level evaluation only)
+    # 旧实现传空 tokens 做 token 级评价：所有早退指标（密度/音域/力度）返回
+    # 中性值 1.0，空序列的内在分被抬高到 ~0.71。这里先转回 token 再评价；
+    # 转换失败才回退到 Score 级（空 token）评价。
+    def _tokens_of(path):
+        try:
+            res = _conv.convert(path, collect_metadata=False)
+            toks = res[0] if isinstance(res, tuple) else res
+            return list(toks or [])
+        except Exception:
+            return []
+
+    input_tokens = _tokens_of(args.input)
+    seed_tokens = _tokens_of(args.seed_path) if args.seed_path else None
+    if seed_tokens == []:
+        seed_tokens = None
+
     report = evaluate_generation(
-        [], tokenizer,  # tokens not available in standalone eval mode
-        seed_tokens=None,
+        input_tokens, tokenizer,
+        seed_tokens=seed_tokens,
         score=score_obj,
+        alpha=args.alpha,
     )
 
     print(f'  综合评分: {report.total_score:.4f}')
@@ -1159,50 +1210,29 @@ def _run_evaluate(args):
 
 # -- 段落感知生成入口 ----------------------------------------------------
 
-def _parse_structure_tokens(structure_tokens: list[int], tokenizer) -> list[dict]:
-    """将结构规划的输出 token 解析为 section_plan。"""
-    section_token_map = {
-        name: f'<Section {name}>' for name in tokenizer.SECTION_NAMES
-    }
+def _gen_params_from(params: dict) -> GenerationParams:
+    """把 CLI/配置收集的 params 完整映射为 GenerationParams。
 
-    plan = []
-    current_section = None
-    current_bars = 8
-    current_key = 'C'
-
-    for tid in structure_tokens:
-        ts = tokenizer.decode_token(tid)
-
-        # 检测 Section token
-        for sec_name, sec_str in section_token_map.items():
-            if ts == sec_str:
-                if current_section is not None:
-                    plan.append({
-                        'type': current_section,
-                        'bars': current_bars,
-                        'key': current_key,
-                    })
-                current_section = sec_name
-                current_bars = 8  # reset to default
-                break
-
-        if ts.startswith(tokenizer.TONIC):
-            current_key = ts[len(tokenizer.TONIC) + 1:-1]
-        elif ts.startswith('<Bar_'):
-            try:
-                current_bars = int(ts[len('<Bar_'):-1])
-            except ValueError:
-                pass
-
-    # 最后一个 section
-    if current_section is not None:
-        plan.append({
-            'type': current_section,
-            'bars': current_bars,
-            'key': current_key,
-        })
-
-    return plan
+    历史缺陷：两处 stage3 调用点只传 temperature/top_k/affect/abc_switches，
+    `--complexity` / `--rest-penalty` / `--key-bias` 等参数在默认 ABC 路径
+    静默失效（只走 legacy 路径）。这里统一映射，两处调用点共用。
+    """
+    return GenerationParams(
+        temperature=params.get('temperature', 1.0),
+        top_k=params.get('top_k', 20),
+        rest_penalty=params.get('rest_penalty', 0.0),
+        key_bias_strength=params.get('key_bias_strength', 2.0),
+        max_polyphony=params.get('max_polyphony', 10),
+        complexity=params.get('complexity', 5.0),
+        lock_key=params.get('lock_key', True),
+        lock_time=params.get('lock_time', True),
+        lock_tempo=params.get('lock_tempo', True),
+        lock_program=params.get('lock_program', True),
+        prog_switch_strength=params.get('prog_switch_strength', 1.0),
+        prog_switch_interval=params.get('prog_switch_interval', 12),
+        use_affect_bias=params.get('affect_bias', False),
+        **dict(params.get('abc_switches') or {}),
+    )
 
 
 @torch.no_grad()
@@ -1227,22 +1257,16 @@ def generate_section_aware_once(
             torch.cuda.manual_seed_all(_seed)
 
     start_time = time.time()
-    # v0.4.2-fix13: 传入 GenerationParams，否则 v0.4.1 的 ABC 开关与新加的
-    # --affect-bias 从命令行永远不生效。
-    from chopinote_model.generate import GenerationParams
-    # v0.4.2-fix26: 把 ABC 消融开关全部传进 GenerationParams。
-    # 此前只传了 temperature/top_k/use_affect_bias 三个，其余 11 个开关
-    # 从命令行无法控制，experiments/suites/abc.yaml 的试验跑不了。
-    _abc = dict(params.get('abc_switches') or {})
-    _gp = GenerationParams(
-        temperature=params.get('temperature', 1.0),
-        top_k=params.get('top_k', 20),
-        use_affect_bias=params.get('affect_bias', False),
-        **_abc,
-    )
+    # v0.4.2-fix13/fix26 + v0.4.4-fix: 全部采样/ABC 参数经 _gen_params_from 透传
+    _gp = _gen_params_from(params)
+    # --section-total-bars 仅在显式指定时覆盖 max_bars；默认沿用 max_bars，
+    # 避免配置默认值（64）悄悄改变两阶段入口的续写长度。
+    _max_bars = params.get('max_bars', 64)
+    if params.get('_section_total_bars_explicit'):
+        _max_bars = params.get('section_total_bars', _max_bars)
     full_tokens, report = stage3_iterative_generate(
         model, tokenizer, list(seed_tokens),
-        max_bars=params.get('max_bars', 64),
+        max_bars=_max_bars,
         form=params.get('section_form', 'free'),
         max_retries=params.get('max_retries', 1),
         base_temperature=params.get('temperature', 1.0),
@@ -1329,7 +1353,9 @@ def main():
     parser.add_argument('--preset', type=str, default=None,
                         help='预设模板（baroque/romantic/classical 等）')
     parser.add_argument('--target-key', type=str, default=None,
-                        help='目标调性（如 G, Am），在种子末尾插入 Anticipate token 引导转调')
+                        help='目标调性（如 G, Am, Bb）。在种子前放置 Tonic 提示，'
+                             '让规划/生成以该调为准；种子小节自身渲染不变。'
+                             '注意：它是规划提示，不是强制逐音转调指令')
     parser.add_argument('--condition-key', type=str, default=None,
                         help='指定调性，如 C, Am, G 等')
     parser.add_argument('--condition-time', type=str, default=None,
@@ -1354,9 +1380,11 @@ def main():
                         help='触发切换偏置的最少连续音符数 (1~128, 默认 12)')
     # ── 段落感知生成 ─────────────────────────────────────
     parser.add_argument('--section-aware', action='store_true', default=None,
-                        help='启用段落感知两阶段生成（结构规划 → 细节填充）')
+                        help='启用段落感知两阶段入口（实际走 Stage3 引擎；'
+                             '仅在 --no-feedback / --feedback-level off 时生效）')
     parser.add_argument('--section-form', type=str, default=None,
-                        choices=['sonata', 'rondo', 'aba', 'theme-variations', 'binary'],
+                        choices=['sonata', 'rondo', 'aba', 'theme-variations',
+                                 'theme_variations', 'binary', 'free'],
                         help='曲式约束 (默认: sonata)')
     parser.add_argument('--section-total-bars', type=int, default=None,
                         help='结构规划目标总小节数 (默认: 64)')
@@ -1397,20 +1425,13 @@ def main():
                         help='ABC 引擎强度: off=纯推理 light=A+C normal=A+B+C(默认) strict=A+B+C+自动重试')
     parser.add_argument('--feedback', action='store_true',
                         help='[已弃用] ABC Engine 现在默认启用，请使用 --no-feedback 关闭或 --feedback-level 调整')
-    parser.add_argument('--local-weight', type=float, default=0.5,
-                        help='B1 硬约束权重 (0~1, 默认 0.5)')
-    parser.add_argument('--global-weight', type=float, default=0.5,
-                        help='B2 调参权重 (0~1, 默认 0.5)')
-    parser.add_argument('--retry-threshold', type=float, default=0.55,
-                        help='C 层重试阈值 (0~1, 低于此值重试, 默认 0.55)')
     parser.add_argument('--max-retries', type=int, default=3,
-                        help='C 层最大重试次数 (默认 3)')
+                        help='C 层最大重试次数 (默认 3；仅 --feedback-level strict 生效，'
+                             'normal 模式恒为 1)')
     parser.add_argument('--seed-path', type=str, default=None,
                         help='种子乐谱文件路径（续写场景评价）')
     parser.add_argument('--alpha', type=float, default=0.3,
                         help='场景权重 0~1（1=纯内在评价，0.3=续写评价）')
-    parser.add_argument('--group', type=str, default='all',
-                        help='对比基准组名（all, timesig_4_4, source_musescore 等）')
     args = parser.parse_args()
 
     # 判断用户是否主动传了 CLI 参数（config 覆盖前计算，避免被配置默认值误判）
@@ -1429,6 +1450,7 @@ def main():
     cfg = load_config(args.config)
     cfg_path = find_config(args.config)
     # 配置文件覆盖 argparse 默认值（不影响 has_cli_params 判断）
+    _section_total_bars_explicit = args.section_total_bars is not None
     if args.seed_bars is None:
         args.seed_bars = cfg.seed_bars
     if args.num_samples is None:
@@ -1437,6 +1459,8 @@ def main():
         args.section_form = cfg.section_form
     if args.section_total_bars is None:
         args.section_total_bars = cfg.section_total_bars
+    if args.target_key is None:
+        args.target_key = cfg.target_key
     # max_bars 仅当实际配置文件存在时才覆盖（无配置文件时保持交互式询问）
     if args.max_bars is None and cfg_path:
         args.max_bars = cfg.max_bars
@@ -1603,7 +1627,7 @@ def main():
     params['section_aware'] = cfg.section_aware if args.section_aware is None else args.section_aware
     params['section_form'] = args.section_form if args.section_form is not None else cfg.section_form
     params['section_total_bars'] = args.section_total_bars if args.section_total_bars is not None else cfg.section_total_bars
-    params['structure_max_tokens'] = 64  # 结构规划最多 64 tokens
+    params['_section_total_bars_explicit'] = _section_total_bars_explicit
     params['max_retries'] = args.max_retries
     # ─────────────────────────────────────────────────────
 
@@ -1629,40 +1653,81 @@ def main():
         conds['tempo'] = args.condition_tempo
 
     if 'key' in conds:
-        condition_tokens.append(tokenizer.encode_token(f'{tokenizer.TONIC} {conds["key"]}>'))
-        condition_labels.append(f'调性 {conds["key"]}')
+        # 词表只有 12 个升号主音名；Bb / Am / F#m / G- 等必须先归一化，
+        # 否则 encode_token 会把未知 token 静默映射成 MASK（v0.4.4-fix）。
+        _norm_key = normalize_tonic_name(conds['key'])
+        if _norm_key is None:
+            print(f'  [!] 无效条件调性: {conds["key"]}（支持 C, Am, Bb, F#m 等），忽略')
+        else:
+            condition_tokens.append(
+                tokenizer.encode_token(f'{tokenizer.TONIC} {_norm_key}>'))
+            condition_labels.append(f'调性 {conds["key"]} → {_norm_key}')
     if 'time' in conds:
-        condition_tokens.append(tokenizer.encode_token(f'<TimeSig {conds["time"]}>'))
-        condition_labels.append(f'拍号 {conds["time"]}')
+        if str(conds['time']) not in tokenizer.TIME_SIGNATURES:
+            print(f'  [!] 无效条件拍号: {conds["time"]}'
+                  f'（支持 {", ".join(tokenizer.TIME_SIGNATURES)}），忽略')
+        else:
+            condition_tokens.append(
+                tokenizer.encode_token(f'<TimeSig {conds["time"]}>'))
+            condition_labels.append(f'拍号 {conds["time"]}')
     if 'tempo' in conds:
-        condition_tokens.append(tokenizer.encode_token(f'<Tempo {conds["tempo"]}>'))
-        condition_labels.append(f'速度 {conds["tempo"]} BPM')
+        try:
+            _tempo = int(round(float(conds['tempo']) / 10.0)) * 10
+        except (TypeError, ValueError):
+            _tempo = None
+        if _tempo is None:
+            print(f'  [!] 无效条件速度: {conds["tempo"]}，忽略')
+        else:
+            _tempo = max(30, min(240, _tempo))
+            condition_tokens.append(
+                tokenizer.encode_token(f'<Tempo {_tempo}>'))
+            condition_labels.append(f'速度 {_tempo} BPM')
     if 'program' in conds:
-        condition_tokens.append(tokenizer.encode_token(f'<Program {conds["program"]}>'))
-        condition_labels.append(f'音色 {conds["program"]}')
+        try:
+            _prog = int(conds['program'])
+        except (TypeError, ValueError):
+            _prog = None
+        if _prog is None:
+            print(f'  [!] 无效条件音色: {conds["program"]}，忽略')
+        else:
+            # 词表只保留 43 个 GM 音色；其余按 converter 同一规则回落。
+            if _prog not in tokenizer._prog_index:
+                from chopinote_dataset.tokenizer import _PROGRAM_FALLBACK
+                _prog = _PROGRAM_FALLBACK.get(_prog, 0)
+            condition_tokens.append(
+                tokenizer.encode_token(f'<Program {_prog}>'))
+            condition_labels.append(f'音色 {_prog}')
 
     if condition_tokens:
         seed_tokens = condition_tokens + seed_tokens
         print(f'      [条件] {" | ".join(condition_labels)}')
     # ────────────────────────────────────────────────────
 
-    # ── 目标调性（v0.3.0: 通过 Tonic token 置于 prefix）─────
+    # ── 目标调性：置于 seed 前（prefix），避免末尾追加多渲染一个小节 ──
     if args.target_key:
-        if args.target_key in REMITokenizer.TONIC_NAMES:
-            tonic_tid = tokenizer.encode_token(f'{tokenizer.TONIC} {args.target_key}>')
+        _target_key = normalize_tonic_name(args.target_key)
+        if _target_key is None:
+            print(f'  [!] 无效目标调性: {args.target_key}，忽略')
+        else:
+            tonic_tid = tokenizer.encode_token(
+                f'{tokenizer.TONIC} {_target_key}>')
             if tonic_tid < model_vocab_size:
-                seed_tokens.append(tonic_tid)
-                print(f'      [Tonic] 目标调性 {args.target_key}')
+                # 放在条件前缀之后、seed 第一个 <Bar> 之前：规划与
+                # `_detect_seed_key` 都取前缀最后一个 Tonic，因此目标调性
+                # 优先于 seed 自身与 --condition-key，且不改写 seed 小节渲染。
+                seed_tokens.insert(len(condition_tokens), tonic_tid)
+                print(f'      [Tonic] 目标调性 {args.target_key} → {_target_key}')
             else:
                 print(f'  [!] Tonic token 超出模型词表 (vocab_size={model_vocab_size})，忽略')
-        else:
-            print(f'  [!] 无效目标调性: {args.target_key}，忽略')
     # ────────────────────────────────────────────────────
 
     # ── 段落感知模式提示 ──────────────────────────────────
     if params.get('section_aware'):
+        _target = (params.get('section_total_bars')
+                   if params.get('_section_total_bars_explicit')
+                   else params.get('max_bars'))
         print(f'      [段落感知] 两阶段生成 | 曲式: {params.get("section_form")} | '
-              f'目标: {params.get("section_total_bars")} 小节')
+              f'目标: {_target} 小节')
     print()
 
     # ── ABC Engine 生成模式（默认） ─────────────────────
@@ -1704,14 +1769,7 @@ def main():
                 torch.cuda.manual_seed_all(_seed)
             print(f'  [Seed] 固定随机种子: {_seed}')
         print('[ABC] 开始三阶段逐段迭代生成...')
-        from chopinote_model.generate import GenerationParams
-        _abc2 = dict(params.get('abc_switches') or {})
-        _gp2 = GenerationParams(
-            temperature=params.get('temperature', 1.0),
-            top_k=params.get('top_k', 20),
-            use_affect_bias=params.get('affect_bias', False),
-            **_abc2,
-        )
+        _gp2 = _gen_params_from(params)
         all_tokens, abc_report = stage3_iterative_generate(
             model, tokenizer, seed_tokens,
             max_bars=params['max_bars'],

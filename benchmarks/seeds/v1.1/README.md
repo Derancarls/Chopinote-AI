@@ -1,8 +1,9 @@
 # Seed 库 v1.1（占位）
 
 **当前版本**：`benchmark_version = v1.1`（指标与协议在这一版冻结）。
-真实 seed 库**待填充**（先实现代码，seed 后补）——与本目录同级的 `v1.0/`
-是历史版本（v1.0 指标定义），不建议用于新评测。
+真实 seed 库**待填充**（先实现代码，seed 后补）；`manifest.jsonl` / `LICENSE` /
+`ATTRIBUTION.md` / `pd_real/` / `synthetic/` 均为规划中的资产（当前磁盘仅本 README）。
+`v1.0` 是规划中的历史版本（当前磁盘不存在），不建议用于新评测。
 
 ## 本版变更（相对 v1.0）
 

@@ -65,5 +65,7 @@ jobs:
       # the number keeps that honest instead of letting it hide in the summary.
       - name: Report skipped (CUDA-gated) tests
         run: |
-          python -m pytest tests/ -q --no-header -m "cuda" --co 2>/dev/null | tail -2 || true
-          echo "::notice::CUDA-gated cases are reported above; they never run on CI."
+          # Tests gate CUDA via pytest.mark.skipif (not pytest.mark.cuda), so
+          # `-m "cuda" --co` always collected 0. Report the skip summary instead.
+          python -m pytest tests/ -q --no-header -rs 2>/dev/null | tail -6 || true
+          echo "::notice::CUDA-gated cases skip themselves via skipif; they never run on CI."

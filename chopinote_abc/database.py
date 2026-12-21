@@ -12,6 +12,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Optional
 
+from chopinote_dataset.tokenizer import normalize_tonic_name
+
 
 # ═══════════════════════════════════════════════════════════════
 #  v0.3.2 gen5: Per-voice Fig helpers
@@ -353,8 +355,11 @@ class A1DB:
                 tokens.append(tokenizer.bar_token_id)
 
                 # ── Tonic ──
+                # 词表只认升号主音名；降号名（Bb/Eb/...）直接 encode 会被
+                # 静默映射成 MASK，这里统一归一化兜底。
+                _sec_key = normalize_tonic_name(sec.key) or sec.key
                 tonic_tid = tokenizer.encode_token(
-                    f'{tokenizer.TONIC} {sec.key}>')
+                    f'{tokenizer.TONIC} {_sec_key}>')
                 tokens.append(tonic_tid)
 
                 # ── TimeSig / Tempo（来自 seed 或段落计划）──
@@ -450,7 +455,8 @@ class A1DB:
             type_token = f'<Section {sec.type}>'
             tid = tokenizer.encode_token(type_token)
             tokens.append(tid)
-            tonic_token = f'{tokenizer.TONIC} {sec.key}>'
+            _sec_key = normalize_tonic_name(sec.key) or sec.key
+            tonic_token = f'{tokenizer.TONIC} {_sec_key}>'
             kid = tokenizer.encode_token(tonic_token)
             tokens.append(kid)
         # <SecSum> 收尾
@@ -1156,6 +1162,8 @@ def write_reward_log(output_path: str, report, novelty: float, diversity: float,
         archive_count = report.get('archive_commands_count',
                                     len(report.get('archive_commands', [])))
         total_bars = report.get('total_bars_generated', 0)
+        if total_score == 0.0:
+            total_score = report.get('total_score', 0.0)
     else:
         fixes = getattr(report, 'structural_fixes', [])
         archive_count = len(getattr(report, 'archive_commands', []))

@@ -77,7 +77,10 @@ class Config:
             'num_samples': (1, 10),
             'section_total_bars': (16, 256),
         }
-        valid_forms = {'sonata', 'rondo', 'aba', 'theme-variations', 'binary'}
+        valid_forms = {
+            'sonata', 'rondo', 'aba', 'theme-variations',
+            'theme_variations', 'binary', 'free',
+        }
 
         for field in fields(self.__class__):
             val = getattr(self, field.name)
@@ -121,11 +124,12 @@ class Config:
 
             # ── 目标调性校验 ──
             if field.name == 'target_key' and isinstance(val, str):
-                from chopinote_dataset.tokenizer import REMITokenizer
+                from chopinote_dataset.tokenizer import normalize_tonic_name
 
-                if val not in REMITokenizer.TONIC_NAMES:
+                if normalize_tonic_name(val) is None:
                     errors.append(
                         f'target_key: "{val}" 不是有效调性'
+                        '（支持 C, G, Am, Bb, F#m 等）'
                     )
 
         return errors

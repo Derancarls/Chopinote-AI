@@ -274,13 +274,6 @@ def _make_velocity_token(tokenizer, vel: int) -> int:
         return -1
 
 
-def _parse_duration_value(ts: str) -> int:
-    try:
-        return int(ts.split(' ')[-1].rstrip('>'))
-    except (ValueError, IndexError):
-        return 4
-
-
 def _flush_pending_notes(buf: list[int], count: int, vel: int, tokenizer):
     """为 pending 的 Note_ON 补上 Velocity + Duration。"""
     vel_token = _make_velocity_token(tokenizer, vel)

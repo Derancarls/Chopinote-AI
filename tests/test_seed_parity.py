@@ -69,16 +69,28 @@ def _dataset_constants() -> dict:
 
 @pytest.fixture(scope="module")
 def seed_tokens(tokenizer):
-    """4 小节，双声部，每小节两个音符。"""
+    """4 小节、双声部、每小节两个音符，和声进行 T → D → SD → SDom。
+
+    音符必须构成可判别功能的音组（单音或纯三度会因模板打平判
+    non-func），否则 func 侧信道恒为 0，无法验证与训练侧映射一致。
+    """
     tk = tokenizer
+    progression = [
+        (0, 7),    # C - G   → T
+        (7, 2),    # G - D   → D
+        (5, 9),    # F - A   → SD
+        (9, 1),    # A - C#  → SDom
+    ]
     toks = []
-    for _ in range(4):
+    for low, high in progression:
         toks += [tk.bar_token_id, tk.encode_token('<Tonic C>')]
         toks += [tk.encode_token('<Position 0>'), tk.encode_token('<Voice 0>'),
-                 tk.encode_token('<Note_ON 0>'), tk.encode_token('<Velocity 4>'),
+                 tk.encode_token(f'<Note_ON {low}>'),
+                 tk.encode_token('<Velocity 4>'),
                  tk.encode_token('<Duration 4>')]
         toks += [tk.encode_token('<Position 4>'), tk.encode_token('<Voice 1>'),
-                 tk.encode_token('<Note_ON 4>'), tk.encode_token('<Velocity 4>'),
+                 tk.encode_token(f'<Note_ON {high}>'),
+                 tk.encode_token('<Velocity 4>'),
                  tk.encode_token('<Duration 4>')]
     return toks
 
@@ -164,11 +176,42 @@ def test_fig_side_channel_covers_seed_bars(annotation, seed_tokens, tokenizer):
 
 
 def test_func_side_channel_covers_seed_bars(annotation, seed_tokens, tokenizer):
+    """真实 seed 的 func 侧信道必须非零，且逐 token 等于训练侧映射。
+
+    训练侧 dataset 用 ``_FUNC_NAME_TO_ID`` 把 bar 级 func 名映射为
+    1-4；推理侧若错用 ``generate._func_category``（只认罗马数字），
+    'T'/'SD'/'D'/'SDom' 全部落 0，func_bar_ids 恒 0。
+    """
     side = _side_channels(
         annotation, len(seed_tokens), tokenizer.bar_token_id, seed_tokens)
 
     assert 'func_bar_ids' in side
     assert len(side['func_bar_ids']) == len(seed_tokens)
+    assert any(v != 0 for v in side['func_bar_ids']), (
+        'func 侧信道全 0 —— 与训练侧不一致')
+
+    func_to_id = _dataset_constants()['_FUNC_NAME_TO_ID']
+    labels = [b['func'] for b in annotation['func']['bar_funcs']]
+    assert labels == ['T', 'D', 'SD', 'SDom'], labels
+    expected_bar_ids = [func_to_id[label] for label in labels]
+    assert expected_bar_ids == [1, 3, 2, 4]
+
+    expected_token_ids = []
+    bar_idx = -1
+    for t in seed_tokens:
+        if t == tokenizer.bar_token_id:
+            bar_idx += 1
+        expected_token_ids.append(
+            expected_bar_ids[bar_idx] if bar_idx >= 0 else 0)
+    assert side['func_bar_ids'] == expected_token_ids
+
+
+def test_seed_func_mapping_comes_from_dataset_table():
+    """func 侧信道必须复用 dataset 的映射表，而非 planner 的罗马数字表。"""
+    src = (ROOT / 'chopinote_model/seed_annotation.py').read_text(
+        encoding='utf-8')
+    assert 'from chopinote_model.dataset import _FUNC_NAME_TO_ID' in src
+    assert '_func_category' not in src
 
 
 def test_side_channel_length_mismatch_returns_empty(annotation, tokenizer):
@@ -181,7 +224,7 @@ def _side_channels(annotation, n_tokens, bar_token_id, tokens):
     """Load side_channels_from_annotation without importing torch.
 
     seed_annotation imports chopinote_model.dataset inside the function, which
-    pulls torch; exec the source with the two mapping constants injected.
+    pulls torch; exec the source with the mapping constants injected.
     """
     import re
 
@@ -193,15 +236,12 @@ def _side_channels(annotation, n_tokens, bar_token_id, tokens):
     exec(m.group(0), ns)  # noqa: S102
 
     # The function resolves its imports at call time; redirect them to stubs.
+    consts = _dataset_constants()
     fake_dataset = types.ModuleType('chopinote_model.dataset')
-    fake_dataset._CADENCE_NAME_TO_ID = _dataset_constants()['_CADENCE_NAME_TO_ID']
-    fake_generate = types.ModuleType('chopinote_model.generate')
-    fake_generate._func_category = lambda name: {
-        'T': 1, 'SD': 2, 'D': 3, 'SDom': 4}.get(name, 0)
-    saved = {k: sys.modules.get(k) for k in (
-        'chopinote_model.dataset', 'chopinote_model.generate')}
+    fake_dataset._CADENCE_NAME_TO_ID = consts['_CADENCE_NAME_TO_ID']
+    fake_dataset._FUNC_NAME_TO_ID = consts['_FUNC_NAME_TO_ID']
+    saved = {k: sys.modules.get(k) for k in ('chopinote_model.dataset',)}
     sys.modules['chopinote_model.dataset'] = fake_dataset
-    sys.modules['chopinote_model.generate'] = fake_generate
     try:
         return ns['side_channels_from_annotation'](
             annotation, n_tokens, bar_token_id, tokens)

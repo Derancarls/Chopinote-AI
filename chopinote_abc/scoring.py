@@ -212,6 +212,34 @@ _CADENCE_SIMILARITY = {
 }
 
 
+# ── 调名规范化（key_match 比较用）──────────────────
+_KEY_FLAT_TO_SHARP = {
+    'Db': 'C#', 'Eb': 'D#', 'Gb': 'F#', 'Ab': 'G#', 'Bb': 'A#',
+    'Cb': 'B', 'Fb': 'E',
+}
+
+
+def _canonical_tonic(key_name: str | None) -> str:
+    """把各种调名写法归一为可比较的主音名（如 'C_major' → 'C'）。
+
+    parser 输出 `f"{name}_{mode}"`（'C_major' / 'A_minor'，music21 的
+    降号写成 `G-_major`），而 seed token 只有 `<Tonic C>` / `<Key Am>`
+    这类主音名。比较前统一取主音并转升号名，否则集合交集恒空 →
+    key_match 恒为 0.5。
+    """
+    if not key_name:
+        return ''
+    raw = str(key_name).strip()
+    tonic = raw.split('_', 1)[0]
+    # 旧式 <Key Am> 没有 '_mode' 后缀，小调标记是末尾的 'm'
+    if '_' not in raw and len(tonic) > 1 and tonic.endswith('m'):
+        tonic = tonic[:-1]
+    # music21 的降号写法：'G-' → 'Gb'，再并入升号名
+    if len(tonic) == 2 and tonic[1] == '-':
+        tonic = tonic[0] + 'b'
+    return _KEY_FLAT_TO_SHARP.get(tonic, tonic)
+
+
 def _detect_cadence_from_tokens(tokens: list[int], tokenizer) -> str | None:
     """从 token 序列提取终止式类型 — 扫描 <Cad X> token。"""
     for tid in reversed(tokens[-512:]):  # 只看最后 512 tokens
@@ -234,7 +262,7 @@ def _detect_cadence_from_score(score: Score,
 
     last_two = measures[-2:]
     key_name = str(last_two[-1].key_signature or 'C')
-    tonic_name = key_name.split('_', 1)[0].removesuffix('m')
+    tonic_name = _canonical_tonic(key_name)
     tonic_pc = {
         'C': 0, 'C#': 1, 'Db': 1, 'D': 2, 'D#': 3, 'Eb': 3,
         'E': 4, 'F': 5, 'F#': 6, 'Gb': 6, 'G': 7, 'G#': 8,
@@ -408,7 +436,9 @@ def _evaluate_specific(score: Score, seed_tokens: list[int],
         elif s.startswith('<Key'):
             name = s[len('<Key') + 1:-1]
             seed_keys.add(name[:-1] if name.endswith('m') else name)
-    key_match = 1.0 if not seed_keys or seed_keys & gen_keys else 0.5
+    seed_tonics = {_canonical_tonic(k) for k in seed_keys} - {''}
+    gen_tonics = {_canonical_tonic(k) for k in gen_keys} - {''}
+    key_match = 1.0 if not seed_tonics or seed_tonics & gen_tonics else 0.5
 
     consistency = {
         'pitch_class_continuity': pc_score,

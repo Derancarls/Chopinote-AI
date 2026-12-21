@@ -30,7 +30,8 @@ from pathlib import Path
 # scripts/train/ 距仓库根 3 层；parent.parent 指向 scripts/，会让
 # `import chopinote_model` 只在 CWD 恰好是仓库根时可用。
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(_PROJECT_ROOT))
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
 # ── CUDA 分配器配置（必须在 torch import 前设置）───────────────
 import os
@@ -153,6 +154,17 @@ def main():
                         help='随机种子。消融必须固定，否则无法区分组件无效与随机波动')
     args = parser.parse_args()
 
+    # v0.4.2-fix34: --use-lmdb 必须真正传进 TrainingConfig，否则 Trainer
+    # 内部的 TokenDataset 仍按文件模式加载（fig/cadence 侧信道恒为 0）。
+    # 未显式给 --lmdb-path 时与 TokenDataset 默认口径一致：<data-dir>/lmdb/...
+    if args.use_lmdb:
+        if not args.lmdb_path:
+            args.lmdb_path = str(Path(args.data_dir) / 'lmdb' /
+                                 'chopinote_v0.3.4.lmdb')
+        if not os.path.isdir(args.lmdb_path):
+            parser.error(f'--use-lmdb 指定的 LMDB 不存在: {args.lmdb_path}'
+                         f'（用 --lmdb-path 指定有效路径）')
+
     # ── 随机种子（必须在建模型前设置）──────────────────────────────
     if args.seed is not None:
         random.seed(args.seed)
@@ -235,6 +247,10 @@ def main():
         output_dir=args.output_dir,
         log_dir=args.log_dir,
         data_dir=args.data_dir,
+        # v0.4.2-fix34: LMDB 模式必须写进 TrainingConfig —— Trainer 的
+        # _train_multiphase 读的是 config.use_lmdb/lmdb_path，而不是 CLI args。
+        use_lmdb=args.use_lmdb,
+        lmdb_path=args.lmdb_path,
         phases=[phase1, phase2],
         # DPO (C 进化层)
         dpo_enabled=args.dpo_enabled,
@@ -285,6 +301,11 @@ def main():
     trainer = Trainer(model, model_config, train_config, device)
 
     if args.resume:
+        # legacy checkpoint（v0.4.2 之前，无 behavior_version、dur_sat_buckets=17）
+        # 的 saved config 不会被用于构造 ModelConfig —— 本脚本的 model_config
+        # 来自 CLI/--config-override（当前 grid-32 → 33 桶）。Trainer.load_checkpoint
+        # 只按 shape 加载权重：旧 17 桶 embedding 等不匹配参数会被跳过并给出
+        # warning，不会触发 __post_init__ 断言。
         trainer.load_checkpoint(args.resume)
 
     # 构建验证集 DataLoader（如果提供了 --val-list）

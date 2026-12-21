@@ -112,6 +112,23 @@ def tonic_name_to_midi(tonic_name: str | None) -> int:
 key_name_to_tonic_midi = tonic_name_to_midi
 
 
+def normalize_tonic_name(name: str | None) -> str | None:
+    """把任意调名（`Bb` / `Am` / `F#m` / `G-`）归一化为词表 Tonic 名。
+
+    词表只有 12 个升号主音名（`TONIC_NAMES`），不承载调式：
+    `Am` 与 `A` 都映射到 `<Tonic A>`（与 converter `_key_name_to_tonic` 一致）。
+    无法归一化时返回 None。
+    """
+    if not name:
+        return None
+    raw = str(name).strip()
+    if len(raw) > 1 and raw.endswith('m'):
+        raw = raw[:-1]
+    raw = raw.replace('-', 'b') if raw.endswith('-') else raw
+    raw = _FLAT_TO_SHARP.get(raw, raw)
+    return raw if raw in REMITokenizer.TONIC_NAMES else None
+
+
 class REMITokenizer:
     """REMI tokenizer — v0.3.0 vocabulary.
 

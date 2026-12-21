@@ -14,7 +14,7 @@
   - bar_funcs:     小节级 (TonicField + LocalField + Markov)
   - beat_funcs:    节拍级 (BeatField + 局部 Markov) ← 主粒度
 
-输出格式 (LMDB key: v4:<file_id>:func):
+输出格式 (LMDB key: v5:<file_id>:func):
   {
     "version": 3,
     "section_funcs": [{"section": i, "func": "T"|"SD"|"D"|"SDom"|"non-func", "ratio": 0.X}, ...],
@@ -29,6 +29,12 @@
 """
 import sys, os, time, json, math, argparse, gc, multiprocessing as mp
 from collections import Counter
+from pathlib import Path
+
+# scripts/ 不是包；从仓库根或任意 CWD 直接运行脚本时，仓库根必须可 import。
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 
 # ── 功能模板 (v3: 按和弦音设计, 主音锚定, 12 维) ─────────────

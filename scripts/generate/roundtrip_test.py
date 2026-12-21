@@ -7,10 +7,10 @@ Covers: notes, rests, structure (key/timesig/clef), dynamics, articulations,
 ornaments, arpeggios, slurs, grace notes, tuplets, pedal, hairpin, octave.
 
 Usage:
-    python scripts/roundtrip_test.py input.musicxml
-    python scripts/roundtrip_test.py --dir /path/to/dir --sample 100
-    python scripts/roundtrip_test.py --dir /path/to/dir --all
-    python scripts/roundtrip_test.py --summarize reports/roundtrip/
+    python scripts/generate/roundtrip_test.py input.musicxml
+    python scripts/generate/roundtrip_test.py --dir /path/to/dir --sample 100
+    python scripts/generate/roundtrip_test.py --dir /path/to/dir --all
+    python scripts/generate/roundtrip_test.py --summarize reports/roundtrip/
 """
 
 import argparse
@@ -25,15 +25,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+# scripts/generate/ 距仓库根 3 层；parent.parent 指向 scripts/，会让
+# `import chopinote_dataset` 只在 CWD 恰好是仓库根时可用。
+_project_root = str(Path(__file__).resolve().parents[2])
+if _project_root not in sys.path:
+    sys.path.insert(0, _project_root)
+
 import music21
 from music21 import (
     chord, clef, converter as m21conv, dynamics, expressions, key,
     meter, note, spanner, tempo,
 )
-
-_project_root = str(Path(__file__).resolve().parent.parent)
-if _project_root not in sys.path:
-    sys.path.insert(0, _project_root)
 
 
 # ── Data structures ────────────────────────────────────────────

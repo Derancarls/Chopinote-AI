@@ -2,7 +2,7 @@
 """批量生成+评价脚本 — 自动填充 reward_log，为 DPO 自动触发提供偏好数据。
 
 两种用法:
-  1. 独立运行: python batch_evaluate.py --checkpoint step_50000.pt --seeds seeds.txt
+  1. 独立运行: python scripts/train/batch_evaluate.py --checkpoint step_50000.pt --seeds seeds.txt
   2. 被 train.py 内联调用: run_batch_evaluation(model, tokenizer, ...)
 
 流程:
@@ -369,7 +369,8 @@ def main():
 
     config_override = None
     if args.config_override:
-        import json
+        # 注意：不要在这里 `import json` —— 函数内 import 会把 json 变成 main
+        # 的局部变量，未传 --config-override 时末尾 json.dump 会 UnboundLocalError。
         try:
             config_override = json.loads(args.config_override)
         except json.JSONDecodeError as e:
@@ -377,7 +378,6 @@ def main():
 
     gen_override = None
     if args.gen_override:
-        import json
         try:
             gen_override = json.loads(args.gen_override)
         except json.JSONDecodeError as e:
@@ -400,16 +400,35 @@ def main():
     from chopinote_model.checkpoint import load_checkpoint
     ckpt = load_checkpoint(args.checkpoint, map_location='cpu')
     saved_config = ckpt.get('config')
+    from dataclasses import fields
+    valid_fields = {f.name for f in fields(ModelConfig)}
     if isinstance(saved_config, dict):
-        from dataclasses import fields
-        valid_fields = {f.name for f in fields(ModelConfig)}
-        cfg = ModelConfig(**{
+        config_kwargs = {
             k: v for k, v in saved_config.items() if k in valid_fields
-        })
+        }
     elif isinstance(saved_config, ModelConfig):
-        cfg = saved_config
+        config_kwargs = {
+            f.name: getattr(saved_config, f.name)
+            for f in fields(ModelConfig)
+            if hasattr(saved_config, f.name)
+        }
     else:
-        cfg = ModelConfig()
+        config_kwargs = {}
+
+    # legacy checkpoint（v0.4.2 之前，grid=16）保存的 dur_sat_buckets=17 会触发
+    # ModelConfig.__post_init__ 的 `dur_sat_buckets == grid_size + 1` 断言。
+    # 当前语料是 grid-32（33 桶），旧 embedding 行会被 load_state_dict 跳过，
+    # 这里显式覆写为当前值并保留 warning，而不是静默失败或让脚本崩溃。
+    cur_dur_sat = REMITokenizer().grid_size + 1
+    saved_dur_sat = config_kwargs.get('dur_sat_buckets')
+    if saved_dur_sat is not None and saved_dur_sat != cur_dur_sat:
+        logger.warning(
+            'legacy checkpoint: dur_sat_buckets=%s 与当前 grid_size 不兼容，'
+            '覆写为 %s（旧 embedding 权重将因 shape 不匹配被跳过）',
+            saved_dur_sat, cur_dur_sat)
+        config_kwargs['dur_sat_buckets'] = cur_dur_sat
+
+    cfg = ModelConfig(**config_kwargs) if config_kwargs else ModelConfig()
     saved_dict = (
         saved_config if isinstance(saved_config, dict)
         else getattr(saved_config, '__dict__', {})

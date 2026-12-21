@@ -10,6 +10,7 @@ provide:
 from __future__ import annotations
 
 from .database import SectionPlan, ChordAtBar, A1DB, DramaticCurve
+from chopinote_dataset.tokenizer import normalize_tonic_name
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -163,6 +164,20 @@ def plan_structure(seed_tokens: list[int], tokenizer,
     if not seed_programs:
         seed_programs = [0]
 
+    # 4.1 前缀条件覆盖：CLI 的 --condition-key/time/tempo 与 --preset 条件
+    # 会把控制 token 放在 seed 之前（第一个 <Bar> 之前）。若不让它们覆盖
+    # seed 自身的元数据，条件会被 seed 的 Tonic/TimeSig/Tempo/Program 盖掉，
+    # 等于没生效（--condition-* 写而不读）。
+    prefix_conds = _prefix_conditions(seed_tokens, tokenizer)
+    if 'key' in prefix_conds:
+        seed_key = prefix_conds['key']
+    if 'time_signature' in prefix_conds:
+        seed_timesig = prefix_conds['time_signature']
+    if 'tempo' in prefix_conds:
+        seed_tempo = prefix_conds['tempo']
+    if prefix_conds.get('programs'):
+        seed_programs = prefix_conds['programs']
+
     # 5. 取模板（兼容 CLI 使用的连字符命名）
     form_aliases = {
         'theme-variations': 'theme_variations',
@@ -224,20 +239,77 @@ def plan_structure(seed_tokens: list[int], tokenizer,
     return sections
 
 
+def _prefix_conditions(seed_tokens: list[int], tokenizer) -> dict:
+    """解析 seed 前缀（第一个 <Bar> 之前）的控制 token。
+
+    返回 ``{'key', 'time_signature', 'tempo', 'programs'}`` 的子集。
+    前缀是 CLI 条件注入/预设条件的位置；没有前缀时返回空 dict。
+    """
+    bar_id = tokenizer.bar_token_id
+    prefix: list[int] = []
+    for tid in seed_tokens:
+        if tid == bar_id:
+            break
+        prefix.append(tid)
+    out: dict = {}
+    programs: list[int] = []
+    for tid in prefix:
+        ts = tokenizer.decode_token(tid)
+        if ts.startswith(tokenizer.TONIC) and ts.endswith('>'):
+            norm = normalize_tonic_name(ts[len(tokenizer.TONIC) + 1:-1])
+            if norm is not None:
+                out['key'] = norm
+        elif ts.startswith(tokenizer.TIMESIG):
+            value = ts[len(tokenizer.TIMESIG) + 1:-1]
+            if value in tokenizer.TIME_SIGNATURES:
+                out['time_signature'] = value
+        elif ts.startswith(tokenizer.TEMPO):
+            try:
+                out['tempo'] = int(ts[len(tokenizer.TEMPO) + 1:-1])
+            except ValueError:
+                pass
+        elif ts.startswith(tokenizer.PROGRAM):
+            try:
+                prog = int(ts[len(tokenizer.PROGRAM) + 1:-1].split('_')[0])
+            except ValueError:
+                continue
+            if prog not in programs:
+                programs.append(prog)
+    if programs:
+        out['programs'] = programs
+    return out
+
+
 def _relative_key(key_str: str) -> str:
-    """返回关系调（大调→属调，小调→关系大调）。"""
+    """返回关系调（大调→属调，小调→关系大调）。
+
+    返回值保证是词表 Tonic 名（12 个升号主音之一）：词表只接受升号名，
+    返回 ``Bb`` 这类降号名会被 ``encode_token`` 静默映射成 ``<MASK>``。
+    """
     major_keys = ['C', 'G', 'D', 'A', 'E', 'B', 'F#', 'C#',
                   'F', 'Bb', 'Eb', 'Ab', 'Db', 'Gb', 'Cb']
     minor_keys = ['Am', 'Em', 'Bm', 'F#m', 'C#m', 'G#m', 'D#m', 'A#m',
                   'Dm', 'Gm', 'Cm', 'Fm', 'Bbm', 'Ebm', 'Abm']
+    # 词表升号名（A#/D#/G#）不在 major_keys 里：先映射到等音降号键再查表
+    flat_equiv = {'A#': 'Bb', 'D#': 'Eb', 'G#': 'Ab'}
+    # 兼容 "G-" 这类降号写法（music21 / 配置文件常见）
+    if key_str.endswith('-'):
+        key_str = key_str[:-1] + 'b'
+
+    def _vocab(name: str) -> str:
+        return normalize_tonic_name(name) or 'C'
 
     if key_str in major_keys:
         idx = major_keys.index(key_str)
-        return major_keys[(idx + 1) % len(major_keys)]  # 属方向
-    elif key_str in minor_keys:
+        return _vocab(major_keys[(idx + 1) % len(major_keys)])  # 属方向
+    if key_str in minor_keys:
         # 小调 → 关系大调
         idx = minor_keys.index(key_str)
-        return major_keys[idx % len(major_keys)] if idx < len(major_keys) else 'C'
+        return _vocab(major_keys[idx % len(major_keys)]) if idx < len(major_keys) else 'C'
+    equiv = flat_equiv.get(key_str)
+    if equiv in major_keys:
+        idx = major_keys.index(equiv)
+        return _vocab(major_keys[(idx + 1) % len(major_keys)])
     return 'C'
 
 

@@ -10,7 +10,8 @@ Features:
   - PID lock prevents concurrent instances
 
 Usage:
-    python scripts/run_fast_preprocess.py
+    python scripts/preprocess/run_fast_preprocess.py
+    # 数据盘可用 CHOPINOTE_DATA_DISK / CHOPINOTE_PROCESSED_DIR 覆盖
 """
 import os
 import sys
@@ -25,7 +26,12 @@ from pathlib import Path
 from multiprocessing import Pool, cpu_count
 from functools import partial
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# scripts/preprocess/ 距仓库根 3 层；parent.parent 指向 scripts/，会让
+# `import chopinote_dataset` 只在 CWD 恰好是仓库根时可用。
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 from chopinote_dataset.fast_converter import process_midi_file_fast, compute_file_hash
 
 logging.basicConfig(
@@ -39,16 +45,22 @@ logger = logging.getLogger(__name__)
 CONVERTER_VERSION = 'v0.3.4'  # hand-based 4-voice split
 
 # ── Paths ──
-DATA_DISK = '/root/autodl-tmp'
-PROCESSED_DIR = os.path.join(DATA_DISK, 'data', 'processed')
+# 数据盘根目录可用环境变量覆盖（默认保留原 AutoDL 路径）；所有派生路径都从
+# 这里算，避免多处各写一份 `/root/autodl-tmp`。
+DATA_DISK = os.environ.get('CHOPINOTE_DATA_DISK', '/root/autodl-tmp')
+PROCESSED_DIR = os.environ.get(
+    'CHOPINOTE_PROCESSED_DIR', os.path.join(DATA_DISK, 'data', 'processed'))
 TOKEN_DIR = os.path.join(PROCESSED_DIR, 'tokens_v0.3.4')
 META_DIR = os.path.join(PROCESSED_DIR, 'metadata_v0.3.4')
 MANIFEST_DIR = os.path.join(PROCESSED_DIR, 'manifests_v0.3.4')
 STATE_FILE = os.path.join(PROCESSED_DIR, 'conversion_state_v0.3.4.json')
 PID_LOCK_PATH = os.path.join(PROCESSED_DIR, 'preprocess_v0.3.4.lock')
-os.makedirs(TOKEN_DIR, exist_ok=True)
-os.makedirs(META_DIR, exist_ok=True)
-os.makedirs(MANIFEST_DIR, exist_ok=True)
+
+
+def _ensure_dirs() -> None:
+    """按需创建输出目录（不在 import 时创建，保证 --help / import 冒烟不碰磁盘）。"""
+    for d in (TOKEN_DIR, META_DIR, MANIFEST_DIR):
+        os.makedirs(d, exist_ok=True)
 
 # ── Quality thresholds ──
 MIN_NOTES = 10
@@ -61,13 +73,16 @@ PER_FILE_TIMEOUT = 120
 
 # ── MIDI datasets ──
 MIDI_DIRS = [
-    '/root/autodl-tmp/data/raw/MIDI/bread-midi-dataset',
-    '/root/autodl-tmp/data/raw/MIDI/lmd_full',
-    '/root/autodl-tmp/data/raw/MIDI/aria-midi-v1-pruned-ext',
-    '/root/autodl-tmp/data/raw/MIDI/maestro-v3.0.0',
-    '/root/autodl-tmp/data/raw/MIDI/musicnet_midis',
-    '/root/autodl-tmp/data/raw/MIDI/POP909',
-    '/root/autodl-tmp/data/raw/MIDI/giant-midi-repo',
+    os.path.join(DATA_DISK, 'data', 'raw', 'MIDI', name)
+    for name in (
+        'bread-midi-dataset',
+        'lmd_full',
+        'aria-midi-v1-pruned-ext',
+        'maestro-v3.0.0',
+        'musicnet_midis',
+        'POP909',
+        'giant-midi-repo',
+    )
 ]
 
 # ═══════════════════════════════════════════════════════════════
@@ -78,7 +93,7 @@ _LOCK_FD = None
 
 def acquire_lock():
     global _LOCK_FD
-    os.makedirs(PROCESSED_DIR, exist_ok=True)
+    _ensure_dirs()
     try:
         _LOCK_FD = os.open(PID_LOCK_PATH, os.O_CREAT | os.O_WRONLY | os.O_EXCL)
     except FileExistsError:
@@ -408,6 +423,12 @@ def regenerate_splits(token_files: list, processed_dir: str, data_disk: str) -> 
 # ═══════════════════════════════════════════════════════════════
 
 def main():
+    import argparse
+    argparse.ArgumentParser(
+        description='Fast MIDI → REMI token 预处理（路径由 CHOPINOTE_DATA_DISK / '
+                    'CHOPINOTE_PROCESSED_DIR 覆盖）',
+    ).parse_args()
+    _ensure_dirs()
     acquire_lock()
     atexit.register(release_lock)
 

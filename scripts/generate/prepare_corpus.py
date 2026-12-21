@@ -2,8 +2,8 @@
 从 music21 内置语料库和本地 MusicXML 文件准备训练数据。
 
 用法:
-    python scripts/prepare_corpus.py                          # 只处理 corpus
-    python scripts/prepare_corpus.py --include-local           # 也处理 data/raw/ 下的本地文件
+    python scripts/generate/prepare_corpus.py                          # 只处理 corpus
+    python scripts/generate/prepare_corpus.py --include-local           # 也处理 data/raw/ 下的本地文件
 """
 import json
 import os
@@ -11,10 +11,15 @@ import sys
 from pathlib import Path
 import argparse
 
+# scripts/generate/ 距仓库根 3 层；parent.parent 指向 scripts/，会让
+# `import chopinote_dataset` 只在 CWD 恰好是仓库根时可用。
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 from music21 import corpus, converter
 from tqdm import tqdm
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from chopinote_dataset.converter import MusicXMLToREMI
 
 

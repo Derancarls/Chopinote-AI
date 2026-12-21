@@ -7,8 +7,14 @@ Fig + Func 标注精度审计 — 随机抽样 10 首，独立重算后对比。
       --lmdb-path /root/autodl-tmp/data/processed/lmdb/chopinote_v0.3.4.lmdb \
       --num-samples 10
 """
-import sys, os, json, math, random, argparse, struct
+import sys, os, random, argparse, struct
 from collections import Counter
+from pathlib import Path
+
+# scripts/ 不是包；从仓库根或任意 CWD 直接运行脚本时，仓库根必须可 import。
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 # ── Tokenizer constants ─────────────────────────────────────
 def _get_constants():
@@ -18,7 +24,8 @@ def _get_constants():
     tonic_ids = {t.encode_token(f'<Tonic {n}>'): n for n in t.TONIC_NAMES}
     voice_ids = {t.encode_token(f'<Voice {v}>'): v for v in range(4)}
     note_ids = [t.encode_token(f'<Note_ON {i}>') for i in range(-60, 61)]
-    pos_ids = [t.encode_token(f'<Position {i}>') for i in range(16)]
+    # grid 32（v0.4.2）：Position 词表上界是 t.grid_size，不是 16。
+    pos_ids = [t.encode_token(f'<Position {i}>') for i in range(t.grid_size)]
     bar_id = t.bar_token_id
 
     return {
@@ -34,13 +41,17 @@ def _get_constants():
 
 
 # ═══════════════════════════════════════════════════════════════
-# Fig 独立重算
+# Fig 重算（复用 generate_fig 的权威实现）
 # ═══════════════════════════════════════════════════════════════
-
-FIG_NONE, FIG_BLOCK, FIG_ALBERTI, FIG_ARPEGGIO = 0, 1, 2, 3
-FIG_STRIDE, FIG_OCTAVE_TREMOLO, FIG_WALKING_BASS = 4, 5, 6
-FIG_COUNTERMELODY, FIG_PEDAL, FIG_WALTZ = 7, 8, 9
-FIG_BROKEN_OCTAVE, FIG_TREMOLO = 10, 11
+#
+# 这里曾有一份与 generate_fig.py 并行维护的旧分类实现（classify_window /
+# _is_alberti / _is_stride / _is_waltz，pos 只建到 15、强拍硬编码 `pos%4==0`、
+# 按 voice 分别分类）。v0.4.2-fix38 把 generate_fig 改为「合并所有 voice 的
+# 全小节分类 + 拍号感知强拍」后，这份副本没同步：同一 seed 上 stored=4
+# (stride) 而重算=1 (block)，审计必然报假 mismatch。
+#
+# 审计要校验的是「LMDB 里存的标注是否与当前分类器一致」，不是再实现一遍
+# 分类器。所以直接调用 scripts.generate_fig.classify_tokens，避免第二份事实源。
 
 FIG_NAMES = {
     1:'block',2:'alberti',3:'arpeggio',4:'stride',5:'octave_tremolo',
@@ -49,139 +60,17 @@ FIG_NAMES = {
 }
 
 
-def _is_alberti(intervals):
-    if len(intervals) < 6:
-        return False
-    for period in (3, 4):
-        for offset in range(period):
-            errors = 0
-            for i in range(offset, len(intervals) - period, period):
-                if abs(intervals[i] - intervals[i+period]) > 1:
-                    errors += 1
-            if errors <= len(intervals) // (period * 3):
-                return True
-    return False
+def recompute_fig(ids, C=None):
+    """重算 fig：直接复用 generate_fig.classify_tokens（唯一权威分类器）。
 
+    C 仅为兼容既有调用签名保留（当前实现不再需要手工解析 token）。
+    """
+    del C  # 未使用：分类与拍号解析全部交给 generate_fig
+    import scripts.generate_fig as gen_fig
 
-def _is_stride(notes):
-    strong = [n for n in notes if n[1] % 4 == 0]
-    if len(strong) < 2:
-        return False
-    strong_pitches = [s[0] for s in strong]
-    jumps = [abs(strong_pitches[i+1] - strong_pitches[i]) for i in range(len(strong_pitches)-1)]
-    return any(j > 12 for j in jumps)
-
-
-def _is_waltz(notes):
-    pos_groups = {}
-    for n in notes:
-        pos_groups.setdefault(n[1], []).append(n[0])
-    if len(pos_groups) < 2:
-        return False
-    return max(len(v) for v in pos_groups.values()) >= 2
-
-
-def _pitch_variance(pitches):
-    mean = sum(pitches) / len(pitches)
-    return sum((p - mean) ** 2 for p in pitches) / len(pitches)
-
-
-def classify_window(notes):
-    """与 generate_fig.py 完全一致的分类逻辑。"""
-    if len(notes) < 4:
-        return FIG_NONE
-    pitches = [n[0] for n in notes]
-    intervals = [pitches[i+1] - pitches[i] for i in range(len(pitches)-1)]
-
-    pos_counts = Counter(n[1] for n in notes)
-    if max(pos_counts.values()) >= 3:
-        return FIG_BLOCK
-
-    if len(intervals) >= 4 and all(abs(i) in (0, 12) for i in intervals):
-        if any(abs(i) == 12 for i in intervals):
-            return FIG_OCTAVE_TREMOLO
-
-    if len(intervals) >= 4 and sum(1 for i in intervals if abs(i) <= 1) >= len(intervals)*0.7:
-        return FIG_TREMOLO
-
-    if _is_alberti(intervals):
-        return FIG_ALBERTI
-
-    if all(abs(i) in (0, 12) for i in intervals):
-        return FIG_BROKEN_OCTAVE
-
-    if _is_stride(notes):
-        return FIG_STRIDE
-
-    if _is_waltz(notes):
-        return FIG_WALTZ
-
-    if len(intervals) >= 4 and all(abs(i) <= 2 for i in intervals):
-        return FIG_WALKING_BASS
-
-    if len(set(pitches)) <= 2:
-        return FIG_PEDAL
-
-    if len(pitches) >= 8 and _pitch_variance(pitches) > 30:
-        return FIG_COUNTERMELODY
-
-    return FIG_ARPEGGIO
-
-
-def recompute_fig(ids, C):
-    """独立重算 fig，与 generate_fig.py 完全一致。"""
-    per_bar_voice = {}
-    bar_idx = -1
-    current_voice = 0
-    current_pos = 0
-
-    for tid in ids:
-        if tid == C['bar_id']:
-            bar_idx += 1
-            per_bar_voice.setdefault(bar_idx, {})
-        elif tid in C['voice_ids']:
-            current_voice = C['voice_ids'][tid]
-        elif C['pos_min'] <= tid <= C['pos_max']:
-            current_pos = tid - C['pos_min']
-        elif C['note_min'] <= tid <= C['note_max']:
-            interval = tid - C['note_zero']
-            per_bar_voice.setdefault(bar_idx, {}).setdefault(current_voice, []).append(
-                (interval, current_pos))
-
-    if bar_idx < 0:
-        return {}
-
-    WINDOW_BARS = 4
-    bar_figs = {}
-    all_voices = set()
-    for bar in per_bar_voice.values():
-        all_voices.update(bar.keys())
-
-    for voice in all_voices:
-        voice_bars = {}
-        for b in range(bar_idx + 1):
-            notes = per_bar_voice.get(b, {}).get(voice, [])
-            if notes:
-                voice_bars[b] = notes
-
-        if len(voice_bars) < WINDOW_BARS:
-            continue
-
-        sorted_bars = sorted(voice_bars.keys())
-        for i in range(0, len(sorted_bars) - WINDOW_BARS + 1, max(1, WINDOW_BARS // 2)):
-            window_bars = sorted_bars[i:i+WINDOW_BARS]
-            window_notes = []
-            for b in window_bars:
-                window_notes.extend(voice_bars[b])
-            if len(window_notes) < 4:
-                continue
-            fig = classify_window(window_notes)
-            if fig == FIG_NONE:
-                continue
-            for b in window_bars:
-                bar_figs.setdefault(b, {})[voice] = fig
-
-    return {str(b): {str(v): f for v, f in vf.items()} for b, vf in bar_figs.items()}
+    gen_fig._init_constants()
+    data = gen_fig.classify_tokens(list(ids))
+    return data.get('bar_figs', {})
 
 
 def audit_fig(file_id, tokens, stored_fig, C):
@@ -242,64 +131,16 @@ def audit_fig(file_id, tokens, stored_fig, C):
 
 
 # ═══════════════════════════════════════════════════════════════
-# Func v3 独立重算
+# Func v3 重算（复用 annotate_function 的权威实现）
 # ═══════════════════════════════════════════════════════════════
-
-FUNCTION_TEMPLATES = {
-    'T':    [1.0, 0.0, 0.1, 0.0, 0.8, 0.0, 0.0, 0.8, 0.0, 0.1, 0.0, 0.0],
-    'SD':   [0.6, 0.0, 0.1, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.8, 0.0, 0.1],
-    'D':    [0.1, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.1, 0.0, 0.7],
-    'SDom': [0.5, 0.0, 0.1, 0.0, 0.1, 1.0, 0.0, 0.0, 0.7, 0.1, 0.0, 0.0],
-}
-FUNC_NAMES = ['T', 'SD', 'D', 'SDom']
-SIM_THRESHOLD = 0.35
-RATIO_THRESHOLD = 1.20
-_MARKOV_WEIGHT = 0.2
-MARKOV_TRANSITION = {
-    'T':    {'T': 0.25, 'SD': 0.40, 'D': 0.30, 'SDom': 0.05},
-    'SD':   {'T': 0.15, 'SD': 0.20, 'D': 0.55, 'SDom': 0.10},
-    'D':    {'T': 0.65, 'SD': 0.10, 'D': 0.15, 'SDom': 0.10},
-    'SDom': {'T': 0.10, 'SD': 0.00, 'D': 0.80, 'SDom': 0.10},
-}
-
-
-def _cos(a, b):
-    dot = sum(x*y for x,y in zip(a,b))
-    na = math.sqrt(sum(x*x for x in a))
-    nb = math.sqrt(sum(y*y for y in b))
-    return dot/(na*nb) if na and nb else 0.0
-
-
-def classify_ssf_vector_v3(ssf_vec, prev_func=None):
-    """与 annotate_function.py v3 完全一致。"""
-    if all(v == 0.5 for v in ssf_vec) or all(v == 0.0 for v in ssf_vec):
-        return {'func': 'non-func', 'ratio': 0.0, 'best_sim': 0.0, 'reason': 'empty'}
-
-    sim_scores = {f: _cos(ssf_vec, FUNCTION_TEMPLATES[f]) for f in FUNC_NAMES}
-    sorted_funcs = sorted(sim_scores, key=sim_scores.get, reverse=True)
-    best_f, second_f = sorted_funcs[0], sorted_funcs[1]
-    best_sim, second_sim = sim_scores[best_f], sim_scores[second_f]
-
-    if best_sim < SIM_THRESHOLD:
-        return {'func': 'non-func', 'ratio': round(best_sim / max(second_sim, 0.01), 3),
-                'best_sim': round(best_sim, 3), 'reason': 'low_sim'}
-
-    if prev_func and prev_func in MARKOV_TRANSITION:
-        adjusted = {}
-        for f in FUNC_NAMES:
-            prior = MARKOV_TRANSITION.get(prev_func, {}).get(f, 0.25)
-            adjusted[f] = sim_scores[f] * (1.0 + _MARKOV_WEIGHT * prior)
-        sorted_funcs = sorted(adjusted, key=adjusted.get, reverse=True)
-        best_f, second_f = sorted_funcs[0], sorted_funcs[1]
-        best_sim, second_sim = sim_scores[best_f], sim_scores[second_f]
-
-    ratio = best_sim / max(second_sim, 0.01)
-    if ratio < RATIO_THRESHOLD:
-        return {'func': 'non-func', 'ratio': round(ratio, 3),
-                'best_sim': round(best_sim, 3), 'reason': 'ambiguous'}
-
-    return {'func': best_f, 'ratio': round(ratio, 3),
-            'best_sim': round(best_sim, 3), 'reason': None}
+#
+# 这里同样曾有一份与 annotate_function.py 并行维护的旧 v3 副本：单模板
+# FUNCTION_TEMPLATES、RATIO_THRESHOLD=1.20、_MARKOV_WEIGHT=0.2、手写
+# MARKOV_TRANSITION，且不区分 bar/beat 模板、无平局检测、无 func_distinct。
+# v0.4.2-fix37~43 对 annotate_function 连续校准后，这份副本全部过时——
+# 审计会报出大量假 mismatch。
+#
+# 现在直接调用 scripts.annotate_function.annotate_from_ssf（唯一权威实现）。
 
 
 def _section_start_bars(ssf_data: dict) -> list[int]:
@@ -323,64 +164,22 @@ def _section_start_bars(ssf_data: dict) -> list[int]:
 
 
 def recompute_func(ssf_data):
-    """独立重算 func v3。"""
-    tonic_fields = ssf_data.get('tonic_fields', [])
-    local_fields = ssf_data.get('local_fields', {})
-    beat_fields = ssf_data.get('beat_fields', {})
-    section_boundaries = _section_start_bars(ssf_data)
+    """重算 func v3：直接复用 annotate_function.annotate_from_ssf。
 
-    section_funcs = []
-    for i, tf in enumerate(tonic_fields):
-        r = classify_ssf_vector_v3(tf) ; r['section'] = i
-        section_funcs.append(r)
+    保留 `_section_start_bars` 的 schema 校验（无 section_start_bars 时抛
+    ValueError，由调用方按 schema_mismatch 上报）。
+    """
+    _section_start_bars(ssf_data)
+    import scripts.annotate_function as ann_func
 
-    bar_funcs = []
-    prev = 'T'
-    if beat_fields:
-        num_bars = max(int(k) for k in beat_fields.keys()) + 1
-    elif local_fields:
-        num_bars = max(int(k) for k in local_fields.keys()) + 1
-    else:
-        num_bars = max(1, len(tonic_fields) * 8)
-
-    for b in range(num_bars):
-        sec_idx = 0
-        for i in range(len(section_boundaries)):
-            if b >= section_boundaries[i]: sec_idx = i
-        base_tf = tonic_fields[sec_idx] if sec_idx < len(tonic_fields) else [0.5]*12
-        bar_ssf = list(base_tf)
-        b_str = str(b)
-        if b_str in local_fields:
-            delta = local_fields[b_str]
-            for j in range(12): bar_ssf[j] = max(0.0, min(1.0, bar_ssf[j] + delta[j]))
-        if b_str in beat_fields and beat_fields[b_str]:
-            beats = beat_fields[b_str]
-            agg = [0.0]*12 ; n = 0
-            for pos_str, bf in beats.items():
-                for j in range(12): agg[j] += bf[j]
-                n += 1
-            bar_ssf = [v/n for v in agg]
-        r = classify_ssf_vector_v3(bar_ssf, prev_func=prev) ; r['bar'] = b
-        bar_funcs.append(r)
-        if r['func'] != 'non-func': prev = r['func']
-
-    beat_funcs = []
-    for b_str, beats in sorted(beat_fields.items(), key=lambda x: int(x[0])):
-        b = int(b_str) ; prev_beat = 'T'
-        for pos_str, bf in sorted(beats.items(), key=lambda x: int(x[0])):
-            pos = int(pos_str)
-            r = classify_ssf_vector_v3(bf, prev_func=prev_beat)
-            r['bar'] = b ; r['pos'] = pos
-            beat_funcs.append(r)
-            if r['func'] != 'non-func': prev_beat = r['func']
-
-    return {'section_funcs': section_funcs, 'bar_funcs': bar_funcs, 'beat_funcs': beat_funcs}
+    return ann_func.annotate_from_ssf(ssf_data)
 
 
 def audit_func(file_id, ssf_data, stored_func):
     """对比存储的 func v3 与独立重算结果。"""
     if ssf_data is None:
         return {'status': 'skip', 'reason': 'no_ssf', 'issues': []}
+    stored_func = stored_func or {}
 
     recomputed = recompute_func(ssf_data)
 
@@ -447,6 +246,46 @@ def audit_func(file_id, ssf_data, stored_func):
 # Main
 # ═══════════════════════════════════════════════════════════════
 
+def _resolve_progress_file(lmdb_path: str, filename: str) -> str:
+    """进度文件路径：CHOPINOTE_PROGRESS_DIR → `<lmdb_dir>/.progress/` → /tmp。
+
+    与 generate_ssf.py / generate_fig.py / audit_ssf_sample.py 同规则。
+    原先硬编码 `/root/autodl-tmp/func_done.txt`，在非 AutoDL 环境直接
+    FileNotFoundError。
+    """
+    prog_dir = os.environ.get('CHOPINOTE_PROGRESS_DIR') or os.path.join(
+        os.path.dirname(os.path.abspath(lmdb_path)), '.progress')
+    try:
+        os.makedirs(prog_dir, exist_ok=True)
+    except OSError:
+        prog_dir = os.path.join('/tmp', 'chopinote_progress')
+        os.makedirs(prog_dir, exist_ok=True)
+    return os.path.join(prog_dir, filename)
+
+
+def _scan_lmdb_ids(store, dtype: str) -> list[str]:
+    """从 LMDB 扫描已写 `v5:<file_id>:<dtype>` 的 file_id（升序去重）。"""
+    from chopinote_dataset.lmdb_store import LMDBStore
+
+    ids: list[str] = []
+    seen: set[str] = set()
+    with store.env.begin(db=store.main_db) as txn:
+        cursor = txn.cursor()
+        prefix = LMDBStore.version_prefix()
+        if cursor.set_range(prefix):
+            for key, _ in cursor:
+                if not key.startswith(prefix):
+                    break
+                parts = key.decode('utf-8').split(':')
+                if len(parts) >= 3 and parts[2] == dtype:
+                    fid = parts[1]
+                    if fid not in seen:
+                        seen.add(fid)
+                        ids.append(fid)
+        cursor.close()
+    return ids
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--lmdb-path', required=True)
@@ -454,22 +293,49 @@ def main():
     ap.add_argument('--seed', type=int, default=123)
     args = ap.parse_args()
 
+    if not os.path.isdir(args.lmdb_path):
+        print(f"ERROR: LMDB 路径不存在: {args.lmdb_path}")
+        sys.exit(1)
+
     C = _get_constants()
 
     from chopinote_dataset.lmdb_store import LMDBStore
+
+    store = LMDBStore.open(args.lmdb_path, readonly=True, map_size=350 * 1024**3)
 
     # Phase 1: 抽样
     print("=" * 60)
     print("[Phase 1] 抽样...")
 
-    DONE_FILE = '/root/autodl-tmp/func_done.txt'
+    DONE_FILE = _resolve_progress_file(args.lmdb_path, 'func_done.txt')
     done_ids = []
-    with open(DONE_FILE) as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                done_ids.append(line)
-    print(f"  已完成 func: {len(done_ids)}")
+    if os.path.exists(DONE_FILE):
+        with open(DONE_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    done_ids.append(line)
+        print(f"  已完成 func (from file): {len(done_ids)}")
+    else:
+        print(f"  进度文件不存在: {DONE_FILE}")
+
+    # done 文件缺失或不足时，从 LMDB 扫描已写 `v5:<id>:func` 的 file_id
+    if len(done_ids) < args.num_samples:
+        try:
+            scanned = _scan_lmdb_ids(store, 'func')
+        except Exception as e:  # noqa: BLE001
+            print(f"  WARN: LMDB 扫描失败（{e}），仅使用进度文件")
+            scanned = []
+        print(f"  从 LMDB 扫描到 {len(scanned)} 首已有 func")
+        if scanned:
+            done_ids = sorted(set(done_ids) | set(scanned))
+
+    if len(done_ids) < args.num_samples:
+        print(f"ERROR: only {len(done_ids)} files with func, need {args.num_samples}. "
+              f"请确认 LMDB 已用 scripts/annotate_function.py 标注，或用 "
+              f"CHOPINOTE_PROGRESS_DIR 指向正确的进度目录（含 func_done.txt）。")
+        store.close()
+        sys.exit(1)
 
     random.seed(args.seed)
     sampled = random.sample(done_ids, args.num_samples)
@@ -479,7 +345,6 @@ def main():
     print("\n" + "=" * 60)
     print("[Phase 2] 逐首分析 Fig + Func...\n")
 
-    store = LMDBStore.open(args.lmdb_path, readonly=True, map_size=350 * 1024**3)
     fig_results = []
     func_results = []
 
@@ -543,8 +408,9 @@ def main():
     # Fig
     fig_rates = [r.get('match_rate', 0) for r in fig_results]
     fig_mismatches = [r.get('mismatches', 0) for r in fig_results]
+    fig_avg = sum(fig_rates) / len(fig_rates) if fig_rates else 0.0
     print(f"\n📊 Fig 织体标注:")
-    print(f"   平均匹配率: {sum(fig_rates)/len(fig_rates):.1%}")
+    print(f"   平均匹配率: {fig_avg:.1%}")
     print(f"   完全一致 (100%): {sum(1 for r in fig_rates if r >= 0.99)}/{len(fig_rates)}")
     print(f"   高一致 (≥95%):  {sum(1 for r in fig_rates if r >= 0.95)}/{len(fig_rates)}")
     print(f"   总 mismatch:    {sum(fig_mismatches)}")
@@ -557,13 +423,19 @@ def main():
     func_bar_rates = [r.get('bar_match_rate', 0) for r in func_results]
     func_beat_rates = [r.get('beat_match_rate', 0) for r in func_results]
     beat_func_pcts = [r.get('beat_func_pct', 0) for r in func_results]
+    func_bar_avg = (sum(func_bar_rates) / len(func_bar_rates)
+                    if func_bar_rates else 0.0)
+    func_beat_avg = (sum(func_beat_rates) / len(func_beat_rates)
+                     if func_beat_rates else 0.0)
+    beat_pct_avg = (sum(beat_func_pcts) / len(beat_func_pcts)
+                    if beat_func_pcts else 0.0)
 
     print(f"\n📊 Func 功能和声标注 (v3):")
-    print(f"   平均 bar 匹配率:   {sum(func_bar_rates)/len(func_bar_rates):.1%}")
+    print(f"   平均 bar 匹配率:   {func_bar_avg:.1%}")
     print(f"   完全一致 (100%):    {sum(1 for r in func_bar_rates if r >= 0.99)}/{len(func_results)}")
     print(f"   高一致 (≥95%):     {sum(1 for r in func_bar_rates if r >= 0.95)}/{len(func_results)}")
-    print(f"   平均 beat 匹配率:  {sum(func_beat_rates)/len(func_beat_rates):.1%}")
-    print(f"   平均功能拍比例:     {sum(beat_func_pcts)/len(beat_func_pcts):.1%}")
+    print(f"   平均 beat 匹配率:  {func_beat_avg:.1%}")
+    print(f"   平均功能拍比例:     {beat_pct_avg:.1%}")
 
     # 汇总分布
     all_beat_dist = Counter()
@@ -581,14 +453,20 @@ def main():
 
     # 打印第一首详细信息
     if func_results:
+        detail = next((r for r in func_results if r.get('status') == 'ok'),
+                      None)
+        if detail is None:
+            detail = func_results[0]
         print(f"\n{'='*60}")
         print("[样本详情] 第一首")
         print("=" * 60)
-        r = func_results[0]
-        print(f"  bar_match={r['bar_match_rate']}, beat_match={r['beat_match_rate']}")
-        print(f"  beat func pct={r['beat_func_pct']}, avg_ratio={r['avg_ratio']}")
-        print(f"  beat dist: {r['beat_func_distribution']}")
-        print(f"  transitions: {r['top_transitions']}")
+        r = detail
+        print(f"  bar_match={r.get('bar_match_rate', 0)}, "
+              f"beat_match={r.get('beat_match_rate', 0)}")
+        print(f"  beat func pct={r.get('beat_func_pct', 0)}, "
+              f"avg_ratio={r.get('avg_ratio', 0)}")
+        print(f"  beat dist: {r.get('beat_func_distribution', {})}")
+        print(f"  transitions: {r.get('top_transitions', {})}")
 
     print("\n✅ 审计完成")
     schema_errors = sum(1 for r in func_results if r.get('reason') == 'schema_mismatch')

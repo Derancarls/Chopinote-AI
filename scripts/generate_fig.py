@@ -9,7 +9,7 @@ Figuration 标注脚本 — v0.3.3 LMDB 版。
   5=octave_tremolo, 6=walking_bass, 7=countermelody, 8=pedal,
   9=waltz, 10=broken_octave, 11=tremolo
 
-输出格式 (LMDB key: v4:<file_id>:fig):
+输出格式 (LMDB key: v5:<file_id>:fig):
   {
     "version": 1,
     "bar_figs": {"<bar>": {"<voice>": <fig_type>, ...}, ...}
@@ -22,6 +22,12 @@ Figuration 标注脚本 — v0.3.3 LMDB 版。
 """
 import gc, os, sys, json, argparse, time, multiprocessing as mp
 from collections import Counter
+from pathlib import Path
+
+# scripts/ 不是包；从仓库根或任意 CWD 直接运行脚本时，仓库根必须可 import。
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 FIG_NONE = 0
 FIG_BLOCK = 1
@@ -523,6 +529,23 @@ def _process_one(file_id: str) -> dict:
 
 # ── CLI ────────────────────────────────────────────────────
 
+def _progress_dir(lmdb_path: str) -> str:
+    """进度文件目录（与 generate_ssf.py 同规则）。
+
+    优先 CHOPINOTE_PROGRESS_DIR；否则 LMDB 同级的 `.progress/`；创建失败
+    退回 `/tmp/chopinote_progress`。原先硬编码 `/root/autodl-tmp/`，在
+    非 AutoDL 环境不存在且无权创建。
+    """
+    prog_dir = os.environ.get('CHOPINOTE_PROGRESS_DIR') or os.path.join(
+        os.path.dirname(os.path.abspath(lmdb_path)), '.progress')
+    try:
+        os.makedirs(prog_dir, exist_ok=True)
+    except OSError:
+        prog_dir = os.path.join('/tmp', 'chopinote_progress')
+        os.makedirs(prog_dir, exist_ok=True)
+    return prog_dir
+
+
 def main():
     ap = argparse.ArgumentParser(description='Figuration annotation (LMDB)')
     ap.add_argument('command', choices=['annotate'])
@@ -534,8 +557,9 @@ def main():
 
     from chopinote_dataset.lmdb_store import LMDBStore
 
-    PENDING_FILE = '/root/autodl-tmp/fig_pending.txt'
-    DONE_FILE = '/root/autodl-tmp/fig_done.txt'
+    _prog_dir = _progress_dir(args.lmdb_path)
+    PENDING_FILE = os.path.join(_prog_dir, 'fig_pending.txt')
+    DONE_FILE = os.path.join(_prog_dir, 'fig_done.txt')
 
     # ── Phase 1: 获取待处理列表 ──
     print("[Phase 1] 获取待处理列表...", flush=True)

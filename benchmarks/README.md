@@ -11,13 +11,14 @@ benchmarks/
 ├── judge_config.example.yaml  # LLM 裁判配置示例（复制后填 key 环境变量名）
 ├── seeds/
 │   ├── README.md             # seed manifest schema + 抽样/冻结规则
-│   ├── v1.0/                 # benchmark v1.0 的 seed 库（历史）
-│   └── v1.1/                 # benchmark v1.1 的 seed 库（当前）
-│       ├── manifest.jsonl    # 一行一条 seed 元数据
-│       ├── LICENSE           # 数据许可（与代码 MIT 分离）
-│       ├── ATTRIBUTION.md    # 逐条来源/作者/许可
-│       ├── pd_real/          # 公开领域乐谱（钢琴独奏）
-│       └── synthetic/        # 规则合成 seed（无版权）
+│   ├── v1.0/                 # 规划中的历史版本目录（当前磁盘不存在）
+│   └── v1.1/                 # benchmark v1.1（当前版本；仅 README，seed 资产待填充）
+│       ├── README.md         # v1.1 版本说明与变更
+│       ├── manifest.jsonl    # 待填充：一行一条 seed 元数据
+│       ├── LICENSE           # 待填充：数据许可（与代码 MIT 分离）
+│       ├── ATTRIBUTION.md    # 待填充：逐条来源/作者/许可
+│       ├── pd_real/          # 待填充：公开领域乐谱（钢琴独奏）
+│       └── synthetic/        # 待填充：规则合成 seed（无版权）
 └── hidden/                   # 不公开：参考续写 / 隐藏测试集（.gitignore）
 ```
 

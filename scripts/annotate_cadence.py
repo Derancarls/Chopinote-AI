@@ -23,9 +23,12 @@ import time
 from pathlib import Path
 from typing import Optional
 
-import msgpack
+# scripts/ 不是包；从仓库根或任意 CWD 直接运行脚本时，仓库根必须可 import。
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import msgpack
 
 logging.basicConfig(
     level=logging.INFO,

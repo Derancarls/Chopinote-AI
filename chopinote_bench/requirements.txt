@@ -7,9 +7,10 @@
 # 各依赖的用途：
 #   music21  — MusicXML 解析（bench 用第三方库，不是本仓库代码）
 #   numpy    — 只有 L2 的判别性 AUC 需要；其余指标是纯 Python。
-#              不装 numpy 时 bench 仍能跑，AUC 会标 available:false + reason。
+#              这里列出便于一次装齐；不装 numpy 时 bench 仍能跑，
+#              AUC 会标 available:false + reason（代码里是延迟 import）。
 music21>=9.9
-numpy>=1.26
+numpy>=1.26   # 可选：仅 L2 AUC / FMD 需要
 
 # 开发/测试（可选）：
 #   pytest>=8.0
