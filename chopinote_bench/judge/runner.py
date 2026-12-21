@@ -147,12 +147,18 @@ def evaluate_with_judge(parsed: list[dict], seed_scores: dict,
                 if v.get("rationale"):
                     abs_rationales.append(v["rationale"][:300])
 
+    # 绝对分在分支分叉之前构造：普通 / 辩论两条路径共用同一份真实打分
+    from ..report import mean_std
+
+    absolute = {d: mean_std(abs_scores[d]) for d in _dim_names()}
+
     # 成对比较 vs 参考：按 seed_id 配对（普通 / 辩论共用同一规则）
     pairwise = {"win": 0, "tie": 0, "loss": 0, "n": 0,
                 "inconsistent": 0}
     inconsistent_pairs = []
     debate_block = None
     pairs, ref_summary = pair_with_references(parsed, references)
+    debate_providers: list[str] = []
     if pairs and parsed:
         if debate:
             from .debate import evaluate_debate
@@ -168,10 +174,14 @@ def evaluate_with_judge(parsed: list[dict], seed_scores: dict,
                     "debate": debate_result.get("debate"),
                 }
                 n_calls += int(debate_result.get("n_calls", 0))
+                debate_providers = _merge_debate_usage(pool, debate_result)
+            else:
+                pairwise = _finalize_pairwise(pairwise)
             # 走辩论后不再走下面的普通成对比较
             return _finish_l5(pool, cfg, n_calls, call_limit, absolute,
                               pairwise, debate_block, abs_rationales,
-                              absolute_errors, ref_summary)
+                              absolute_errors, ref_summary,
+                              extra_providers=debate_providers)
         for idx, pr in enumerate(pairs):
             it = pr["item"]
             if _limit_reached():
@@ -225,28 +235,51 @@ def evaluate_with_judge(parsed: list[dict], seed_scores: dict,
             else:
                 pairwise["tie"] += 1
 
-    from ..report import mean_std
-
-    absolute = {d: mean_std(abs_scores[d]) for d in _dim_names()}
-    n_pair = pairwise["n"]
-    pairwise["win_rate"] = (round(
-        (pairwise["win"] + 0.5 * pairwise["tie"]) / n_pair, 6)
-        if n_pair else None)
-    pairwise["swap_inconsistency_rate"] = (round(
-        pairwise["inconsistent"] / n_pair, 6) if n_pair else None)
-
+    pairwise = _finalize_pairwise(pairwise)
     return _finish_l5(pool, cfg, n_calls, call_limit, absolute,
                       pairwise, debate_block, abs_rationales,
                       absolute_errors, ref_summary)
 
 
+def _finalize_pairwise(pairwise: dict) -> dict:
+    """补上 win_rate / swap_inconsistency_rate（普通 / 辩论路径同一口径）。"""
+    out = dict(pairwise)
+    n_pair = out["n"]
+    out["win_rate"] = (round(
+        (out["win"] + 0.5 * out["tie"]) / n_pair, 6) if n_pair else None)
+    out["swap_inconsistency_rate"] = (round(
+        out["inconsistent"] / n_pair, 6) if n_pair else None)
+    return out
+
+
+def _merge_debate_usage(pool, debate_result: dict) -> list[str]:
+    """把辩论裁判内层 pool 的 token usage 并入外层 pool，返回辩论侧 providers。
+
+    ``evaluate_debate`` 自己构造 ``JudgePool``，所有辩论调用的 token 记在
+    那个内层对象上；不合并的话 ``_finish_l5`` 报出的 usage 会漏掉整段辩论。
+    """
+    from .client import JudgeUsage
+
+    inner = debate_result.get("usage")
+    if isinstance(inner, dict):
+        u = JudgeUsage(prompt_tokens=int(inner.get("prompt_tokens", 0)),
+                       completion_tokens=int(inner.get("completion_tokens", 0)))
+        pool.usage.add(u)
+    return [str(n) for n in debate_result.get("providers") or []]
+
+
 def _finish_l5(pool, cfg, n_calls, call_limit, absolute, pairwise,
                debate_block, abs_rationales, absolute_errors,
-               reference_pairing: dict | None = None) -> dict:
+               reference_pairing: dict | None = None,
+               extra_providers: list[str] | None = None) -> dict:
     """组装 L5 结果 dict。"""
+    providers = [c.name for c in pool.clients]
+    for name in extra_providers or []:
+        if name not in providers:
+            providers.append(name)
     out = {
         "available": True,
-        "providers": [c.name for c in pool.clients],
+        "providers": providers,
         "n_calls": n_calls,
         "max_calls": call_limit,
         "absolute": absolute,
