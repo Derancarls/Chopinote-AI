@@ -88,12 +88,24 @@ def _seed_scores(snapshot: dict, root: str | Path) -> dict:
 
 
 def _load_reference_scores(reference_manifest: str | Path | None,
-                           reference_corpus: str | Path | None) -> list:
-    """载入参考续写（优先 manifest 的 reference_file，其次背景语料目录）。"""
+                           reference_corpus: str | Path | None) -> dict:
+    """载入参考续写，返回 ``{"scores": [...], "by_seed": {...}, "mode": ...}``。
+
+    - reference_manifest：每条带 ``seed_id`` + ``reference_file``，按 seed_id 建立
+      配对映射（**严格配对模式**，``mode="paired"``）；同一 seed_id 重复出现以首条为准。
+    - reference_corpus：目录内乐谱没有 seed 信息，只能做分布对比
+      （**非配对模式**，``mode="unpaired"``，``by_seed`` 为空）。
+
+    L2（分布）用 ``scores``；L5 成对比较必须用 ``by_seed`` 按 seed_id 取参考，
+    禁止按列表顺序取模配对。
+    """
     from .score import ScoreParseError, load_score
 
-    scores = []
+    scores: list = []
+    by_seed: dict[str, object] = {}
+    mode = None
     if reference_manifest:
+        mode = "paired"
         entries = load_manifest(reference_manifest)
         base = Path(reference_manifest).parent
         for e in entries:
@@ -102,17 +114,23 @@ def _load_reference_scores(reference_manifest: str | Path | None,
                 continue
             p = base / ref if not Path(ref).is_absolute() else Path(ref)
             try:
-                scores.append(load_score(p))
+                sc = load_score(p)
             except ScoreParseError:
                 continue
+            scores.append(sc)
+            sid = e.get("seed_id")
+            if sid is not None and sid not in by_seed:
+                by_seed[sid] = sc
     elif reference_corpus:
+        mode = "unpaired"
         root = Path(reference_corpus)
         for p in sorted(root.glob("**/*.musicxml")):
             try:
                 scores.append(load_score(p))
             except ScoreParseError:
                 continue
-    return scores
+    return {"scores": scores, "by_seed": by_seed,
+            "mode": mode if scores else None}
 
 
 # ── 主评测 ───────────────────────────────────────────────────
@@ -180,8 +198,8 @@ def evaluate_submission(submission_dir: str | Path,
                        "_strata": strata_of.get(sid) or {}})
 
     # ── L2 ──
-    reference_scores = _load_reference_scores(reference_manifest,
-                                              reference_corpus)
+    references = _load_reference_scores(reference_manifest, reference_corpus)
+    reference_scores = references["scores"]
     gen_scores = [p["score"] for p in parsed]
     l2 = L2_DIST.evaluate_distribution(gen_scores, reference_scores,
                                        embedding_provider=embedding_provider)
@@ -213,7 +231,7 @@ def evaluate_submission(submission_dir: str | Path,
     l4 = L4_CONT.aggregate_continuation(l4_pairs)
 
     # ── L5 ──
-    l5 = _evaluate_judge(parsed, seed_scores, reference_scores, meta,
+    l5 = _evaluate_judge(parsed, seed_scores, references, meta,
                          judge_config, use_judge, judge_k, max_judge_calls,
                          k, judge_mode=judge_mode)
 
@@ -258,6 +276,8 @@ def evaluate_submission(submission_dir: str | Path,
                 "manifest": str(reference_manifest) if reference_manifest else None,
                 "corpus": str(reference_corpus) if reference_corpus else None,
                 "n_scores": len(reference_scores),
+                "pairing_mode": references["mode"],
+                "n_seeds_with_reference": len(references["by_seed"]),
             },
             "generated_at": datetime.now(timezone.utc).isoformat(),
         },
@@ -377,10 +397,14 @@ def _per_stratum(parsed, legality_results, l4_pairs, l3,
     return out
 
 
-def _evaluate_judge(parsed, seed_scores, reference_scores, meta,
+def _evaluate_judge(parsed, seed_scores, references, meta,
                     judge_config, use_judge, judge_k, max_judge_calls,
                     k_samples, judge_mode: str = "single") -> dict:
-    """L5：LLM 裁判。无 key / 未配置 → available:false（不伪造分数）。"""
+    """L5：LLM 裁判。无 key / 未配置 → available:false（不伪造分数）。
+
+    ``references`` 为 ``_load_reference_scores`` 的返回（``scores`` / ``by_seed`` /
+    ``mode``）；成对比较只按 ``seed_id`` 取参考，缺失的样本记为 unmatched。
+    """
     if not use_judge:
         return {"available": False, "reason": "judge_disabled"}
     try:
@@ -388,7 +412,7 @@ def _evaluate_judge(parsed, seed_scores, reference_scores, meta,
     except Exception as e:  # noqa: BLE001
         return {"available": False, "reason": f"judge_module_unavailable: {e}"}
     return judge_runner.evaluate_with_judge(
-        parsed, seed_scores, reference_scores, judge_config,
+        parsed, seed_scores, references, judge_config,
         judge_k=judge_k, max_calls=max_judge_calls,
         debate=(judge_mode == "debate"))
 

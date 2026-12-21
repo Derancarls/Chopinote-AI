@@ -147,7 +147,9 @@ def test_debate_with_fake_answers(monkeypatch):
 
     parsed = [{"seed_id": "s1", "k": 0, "score": _make_score()}]
     seed_scores = {"s1": _make_score()}
-    out = D.evaluate_debate(parsed, seed_scores, [_make_score()], None,
+    refs = {"scores": [_make_score()], "by_seed": {"s1": _make_score()},
+            "mode": "paired"}
+    out = D.evaluate_debate(parsed, seed_scores, refs, None,
                             debate_rounds=1, roles=["general_public", "critic"])
     assert out["available"] is True
     assert out["roles"] == ["general_public", "critic"]
@@ -157,6 +159,7 @@ def test_debate_with_fake_answers(monkeypatch):
     assert set(out["by_role"]) == {"general_public", "critic"}
     assert out["debate"]["rounds"] == 1
     assert out["debate"]["n_pairs"] == 1
+    assert out["reference_pairing"]["n_matched"] == 1
 
 
 def test_debate_unavailable_without_key(monkeypatch):

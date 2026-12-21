@@ -220,6 +220,14 @@ python -m chopinote_bench evaluate --submission <提交包> --snapshot <快照> 
 
 退出码：`0` 成功；`2` 校验错误；`3` 需要裁判但不可用。
 
+**参考续写的配对规则（L5 成对比较）**：隐藏参考 manifest 每条必须带
+`seed_id` + `reference_file`，成对比较**只按 `seed_id` 取参考**，与提交包 / manifest
+的行序和 k 排列无关；某个 seed 缺参考时，该 seed 的样本记为 unmatched 并跳过（报告
+`L5_judge.reference_pairing` 与 `meta.reference` 给出 `n_matched / n_unmatched /
+unmatched_seed_ids`），**不会**用其他 seed 的参考补位。用 `--reference-corpus`
+（无 seed 信息的背景语料）只能做 L2 分布对比；若传入无 seed 信息的参考列表，报告会
+明确标为 `unpaired`（非严格配对），不得当作配对评估结果解读。
+
 ## 模块
 
 ```

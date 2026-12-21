@@ -373,6 +373,25 @@ def render_markdown(report: dict) -> str:
                          f"tie={pw.get('tie', '—')} loss={pw.get('loss', '—')} "
                          f"n={pw.get('n', '—')}")
             lines.append(f"- 胜率 win_rate: {_fmt(pw.get('win_rate'))}")
+        rp = l5.get("reference_pairing")
+        if isinstance(rp, dict):
+            mode = rp.get("mode")
+            mode_label = {"paired": "严格配对（按 seed_id）",
+                          "unpaired": "非配对（参考无 seed 信息）"}.get(
+                              mode, mode or "—")
+            lines.append("")
+            lines.append(f"- 参考配对模式: {mode_label}")
+            lines.append(f"- 参考配对: 匹配 {rp.get('n_matched', '—')} / "
+                         f"总 {rp.get('n_total', '—')}；"
+                         f"未匹配 {rp.get('n_unmatched', '—')}"
+                         f"（缺参考 seed: {len(rp.get('unmatched_seed_ids') or [])}）")
+            if rp.get("mode") == "unpaired":
+                lines.append("  - ⚠ 非配对比较：参考语料不含 seed 信息，"
+                             "成对结果**不构成**严格配对评估")
+            if rp.get("unmatched_seed_ids"):
+                lines.append("  - 缺少参考的 seed: "
+                             + ", ".join(rp["unmatched_seed_ids"][:20])
+                             + (" …" if len(rp["unmatched_seed_ids"]) > 20 else ""))
         val = l5.get("validity")
         if isinstance(val, dict):
             lines.append("")

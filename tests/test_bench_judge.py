@@ -318,13 +318,19 @@ def test_runner_l5_with_fake_client(monkeypatch):
     monkeypatch.setattr(C2, "OpenAICompatibleClient", lambda p: FakeClient())
     parsed = [{"seed_id": "s1", "k": 0, "score": _make_score()}]
     seed_scores = {"s1": _make_score()}
-    out = JR.evaluate_with_judge(parsed, seed_scores, [_make_score()],
+    # 参考按 seed_id 配对（裸 list 无 seed 信息，不会进入成对比较）
+    refs = {"scores": [_make_score()], "by_seed": {"s1": _make_score()},
+            "mode": "paired"}
+    out = JR.evaluate_with_judge(parsed, seed_scores, refs,
                                  None, judge_k=1, max_calls=0)
     assert out["available"] is True
     assert out["providers"] == ["fake"]
     assert out["absolute"]["harmonic_coherence"]["mean"] == 4.0
     assert out["pairwise"]["n"] >= 1
     assert out["pairwise"]["win_rate"] is not None
+    assert out["reference_pairing"]["mode"] == "paired"
+    assert out["reference_pairing"]["n_matched"] == 1
+    assert out["reference_pairing"]["n_unmatched"] == 0
 
 
 @pytest.mark.music21

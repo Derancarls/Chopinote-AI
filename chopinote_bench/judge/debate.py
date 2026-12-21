@@ -51,20 +51,25 @@ def _normalize_to_gen_side(winner: str, swap: bool) -> str | None:
 
 
 def evaluate_debate(parsed: list[dict], seed_scores: dict,
-                    reference_scores: list | None, judge_config,
+                    references, judge_config,
                     *, debate_rounds: int = 1, max_calls: int = 0,
                     roles: list[str] | None = None,
                     cache=None) -> dict:
     """跑多角色/辩论式成对比较。
+
+    参考续写按 ``seed_id`` 配对（与普通裁判共用了
+    ``judge.runner.pair_with_references``），不按列表顺序取模。
 
     Returns:
         ``{"available": True, "providers", "roles", "n_calls",
         "pairwise": {win, tie, loss, n, win_rate, swap_inconsistency_rate},
         "by_role": {role: {win, tie, loss, n, win_rate}},
         "debate": {rounds, changed_verdict_rate, n_pairs},
+        "reference_pairing": {...},
         "usage": {...}}``
     """
     from .client import JudgePool, JudgeUnavailable, load_judge_config
+    from .runner import pair_with_references
 
     try:
         cfg = load_judge_config(judge_config) if judge_config else load_judge_config(None)
@@ -84,10 +89,12 @@ def evaluate_debate(parsed: list[dict], seed_scores: dict,
             cache = None
 
     role_names = list(roles or DEFAULT_ROLES.keys())
-    if not reference_scores or not parsed:
+    pairs, ref_summary = pair_with_references(parsed, references)
+    if not pairs:
         return {"available": False, "reason": "no_reference_for_pairwise",
                 "providers": [c.name for c in pool.clients],
-                "roles": role_names}
+                "roles": role_names,
+                "reference_pairing": ref_summary}
 
     n_calls = 0
     call_limit = int(max_calls or 0)
@@ -100,15 +107,15 @@ def evaluate_debate(parsed: list[dict], seed_scores: dict,
         r: {"win": 0, "tie": 0, "loss": 0, "n": 0} for r in role_names}
     changed_pairs = 0
     debated_pairs = 0
-    n_ref = len(reference_scores)
 
-    for idx, it in enumerate(parsed):
+    for pr in pairs:
         if _limit():
             break
+        it = pr["item"]
         seed_score = seed_scores.get(it["seed_id"])
         if seed_score is None:
             continue
-        ref = reference_scores[idx % n_ref]
+        ref = pr["ref"]
         seed_abc = score_to_abc(seed_score, max_bars=4)
         gen_abc = score_to_abc(it["score"])
         ref_abc = score_to_abc(ref)
@@ -230,6 +237,7 @@ def evaluate_debate(parsed: list[dict], seed_scores: dict,
         "max_calls": call_limit,
         "pairwise": pairwise,
         "by_role": by_role,
+        "reference_pairing": ref_summary,
         "debate": {
             "rounds": int(debate_rounds),
             "n_pairs": debated_pairs,

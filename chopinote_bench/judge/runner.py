@@ -22,12 +22,61 @@ def _dim_names() -> list[str]:
     return [k for k, _ in DIMENSIONS]
 
 
+def pair_with_references(parsed: list[dict], references) -> tuple[list[dict], dict]:
+    """按 ``seed_id`` 为每个 generated item 配对参考续写（普通/辩论裁判共用）。
+
+    ``references`` 可为 ``_load_reference_scores`` 的返回 dict（``by_seed`` +
+    ``mode``），或旧的裸乐谱 list（视为 unpaired，没有 seed 信息）。
+
+    Returns:
+        ``pairs``: 每项 ``{"item", "ref", "ref_seed_id"}``，仅含成功配对的样本；
+        ``summary``: ``{"n_total", "n_matched", "n_unmatched", "n_missing_seed",
+        "unmatched_seed_ids", "mode"}``。
+
+    匹配只看 ``seed_id``，与 parsed / manifest 的顺序和 K 的排列无关；
+    没有参考的 seed 不会被其他 seed 的参考补位。
+    """
+    by_seed = {}
+    mode = "unpaired"
+    if isinstance(references, dict):
+        by_seed = dict(references.get("by_seed") or {})
+        mode = references.get("mode") or "unpaired"
+    elif references:
+        # 旧式裸列表：无 seed 信息，不能做严格配对
+        by_seed = {}
+        mode = "unpaired"
+
+    pairs: list[dict] = []
+    unmatched_seed_ids: set[str] = set()
+    n_missing_seed = 0
+    for it in parsed:
+        sid = it.get("seed_id")
+        ref = by_seed.get(sid)
+        if ref is None:
+            if sid is None:
+                n_missing_seed += 1
+            else:
+                unmatched_seed_ids.add(sid)
+            continue
+        pairs.append({"item": it, "ref": ref, "ref_seed_id": sid})
+    return pairs, {
+        "n_total": len(parsed),
+        "n_matched": len(pairs),
+        "n_unmatched": len(parsed) - len(pairs),
+        "n_missing_seed": n_missing_seed,
+        "unmatched_seed_ids": sorted(unmatched_seed_ids),
+        "mode": mode,
+    }
+
+
 def evaluate_with_judge(parsed: list[dict], seed_scores: dict,
-                        reference_scores: list | None, judge_config,
+                        references, judge_config,
                         *, judge_k: int = 1, max_calls: int = 0,
                         debate: bool = False) -> dict:
     """L5 主入口。``judge_config`` 可为 None（用默认 DeepSeek）或 yaml 路径。
 
+    ``references``：``_load_reference_scores`` 的返回 dict（按 seed_id 配对）；
+    传入裸乐谱 list 时视为 unpaired（无 seed 信息，不能做严格配对）。
     ``debate=True`` → 成对比较走多角色/辩论式（`judge.debate.evaluate_debate`）；
     绝对评分仍是单 prompt。
     """
@@ -98,39 +147,39 @@ def evaluate_with_judge(parsed: list[dict], seed_scores: dict,
                 if v.get("rationale"):
                     abs_rationales.append(v["rationale"][:300])
 
-    # 成对比较 vs 参考（A/B 双向）
+    # 成对比较 vs 参考：按 seed_id 配对（普通 / 辩论共用同一规则）
     pairwise = {"win": 0, "tie": 0, "loss": 0, "n": 0,
                 "inconsistent": 0}
     inconsistent_pairs = []
     debate_block = None
-    if debate and reference_scores and parsed:
-        from .debate import evaluate_debate
-        debate_result = evaluate_debate(
-            parsed, seed_scores, reference_scores, judge_config,
-            debate_rounds=1, max_calls=call_limit - n_calls,
-            cache=cache)
-        if debate_result.get("available"):
-            pairwise = debate_result.get("pairwise") or pairwise
-            debate_block = {
-                "roles": debate_result.get("roles"),
-                "by_role": debate_result.get("by_role"),
-                "debate": debate_result.get("debate"),
-            }
-            n_calls += int(debate_result.get("n_calls", 0))
-        # 走辩论后不再走下面的普通成对比较
-        return _finish_l5(pool, cfg, n_calls, call_limit, absolute,
-                          pairwise, debate_block, abs_rationales,
-                          absolute_errors)
-    if reference_scores and parsed:
-        n_ref = len(reference_scores)
-        refs = reference_scores[:n_ref]
-        for idx, it in enumerate(parsed):
+    pairs, ref_summary = pair_with_references(parsed, references)
+    if pairs and parsed:
+        if debate:
+            from .debate import evaluate_debate
+            debate_result = evaluate_debate(
+                parsed, seed_scores, references, judge_config,
+                debate_rounds=1, max_calls=call_limit - n_calls,
+                cache=cache)
+            if debate_result.get("available"):
+                pairwise = debate_result.get("pairwise") or pairwise
+                debate_block = {
+                    "roles": debate_result.get("roles"),
+                    "by_role": debate_result.get("by_role"),
+                    "debate": debate_result.get("debate"),
+                }
+                n_calls += int(debate_result.get("n_calls", 0))
+            # 走辩论后不再走下面的普通成对比较
+            return _finish_l5(pool, cfg, n_calls, call_limit, absolute,
+                              pairwise, debate_block, abs_rationales,
+                              absolute_errors, ref_summary)
+        for idx, pr in enumerate(pairs):
+            it = pr["item"]
             if _limit_reached():
                 break
             seed_score = seed_scores.get(it["seed_id"])
             if seed_score is None:
                 continue
-            ref = refs[idx % len(refs)]
+            ref = pr["ref"]
             seed_abc = score_to_abc(seed_score, max_bars=4)
             gen_abc = score_to_abc(it["score"])
             ref_abc = score_to_abc(ref)
@@ -188,11 +237,12 @@ def evaluate_with_judge(parsed: list[dict], seed_scores: dict,
 
     return _finish_l5(pool, cfg, n_calls, call_limit, absolute,
                       pairwise, debate_block, abs_rationales,
-                      absolute_errors)
+                      absolute_errors, ref_summary)
 
 
 def _finish_l5(pool, cfg, n_calls, call_limit, absolute, pairwise,
-               debate_block, abs_rationales, absolute_errors) -> dict:
+               debate_block, abs_rationales, absolute_errors,
+               reference_pairing: dict | None = None) -> dict:
     """组装 L5 结果 dict。"""
     out = {
         "available": True,
@@ -206,6 +256,8 @@ def _finish_l5(pool, cfg, n_calls, call_limit, absolute, pairwise,
         "usage": {"prompt_tokens": pool.usage.prompt_tokens,
                   "completion_tokens": pool.usage.completion_tokens},
     }
+    if reference_pairing is not None:
+        out["reference_pairing"] = reference_pairing
     if debate_block is not None:
         out["debate"] = debate_block
     return out
