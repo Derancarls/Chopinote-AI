@@ -3,6 +3,7 @@ REMI (REvamped MIDI-derived) Tokenizer for piano scores — v0.3.0.
 Manages vocabulary and conversion between REMI events and token IDs.
 """
 from typing import List, Tuple, Optional
+import json
 
 
 # ── 主音名 → MIDI 音高映射 ──────────────────────────────────
@@ -127,6 +128,31 @@ def normalize_tonic_name(name: str | None) -> str | None:
     raw = raw.replace('-', 'b') if raw.endswith('-') else raw
     raw = _FLAT_TO_SHARP.get(raw, raw)
     return raw if raw in REMITokenizer.TONIC_NAMES else None
+
+
+def write_token_file(path: str, token_ids: List[int]) -> None:
+    """Write token IDs as a JSON array (the canonical `.tokens` format)."""
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(list(token_ids), f)
+
+
+def read_token_file(path: str) -> List[int]:
+    """Read token IDs from `.tokens`, accepting JSON arrays and old
+    whitespace-separated files.
+
+    Raises ValueError (or OSError) when the file cannot be parsed.
+    """
+    with open(path, 'r', encoding='utf-8') as f:
+        raw = f.read()
+    text = raw.strip()
+    if not text:
+        return []
+    if text[0] in '[{':
+        data = json.loads(text)
+        if not isinstance(data, list):
+            raise ValueError(f'expected a JSON array of token ids, got {type(data).__name__}')
+        return [int(x) for x in data]
+    return [int(x) for x in text.split()]
 
 
 class REMITokenizer:

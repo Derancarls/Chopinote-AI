@@ -807,7 +807,7 @@ class REMIToMusicXML:
                 lambda v: (
                     '<direction placement="below">'
                     '<direction-type>'
-                    f'<pedal type="{v}" line="yes" sign="yes"/>'
+                    f'<pedal type="{"stop" if v == "end" else v}" line="yes" sign="yes"/>'
                     '</direction-type>'
                     '</direction>'
                 ))
@@ -824,26 +824,35 @@ class REMIToMusicXML:
                 ))
 
         # Octave shifts
+        open_octave_size: dict = {}
         for ev in parsed['octave_events']:
             m_num, pos, prog, sub, val = ev
             target = key_to_occurrence.get((prog, sub), 1)
             if target > len(parts):
                 continue
             if val == 'end':
+                size = open_octave_size.pop((prog, sub), 8)
                 snippet = (
                     '<direction placement="below">'
                     '<direction-type>'
-                    '<octave-shift type="stop" size="8" number="1"/>'
+                    f'<octave-shift type="stop" size="{size}" number="1"/>'
                     '</direction-type>'
                     '</direction>'
                 )
             else:
+                # MusicXML octave-shift directions are the reverse of
+                # music21's Ottava naming: a music21 '8va' (sounds an octave
+                # up) exports as type="down". The converter stores
+                # REMITokenizer.OCTAVE values '8va'/'8vb' (music21 naming), so
+                # invert here to round-trip the source XML direction.
                 is_down = 'b' in val
-                shift_type = 'down' if is_down else 'up'
+                shift_type = 'up' if is_down else 'down'
+                size = 15 if val.startswith('15') else 8
+                open_octave_size[(prog, sub)] = size
                 snippet = (
                     '<direction placement="below">'
                     '<direction-type>'
-                    f'<octave-shift type="{shift_type}" size="8" number="1"/>'
+                    f'<octave-shift type="{shift_type}" size="{size}" number="1"/>'
                     '</direction-type>'
                     '</direction>'
                 )
@@ -950,17 +959,21 @@ def _index_events(ev_list: list, has_value: bool = True) -> dict:
 
 
 def _pair_slurs(slur_events: list) -> list:
-    """Pair slur start/end events into (start_m, start_pos, end_m, end_pos, prog, sub)."""
-    open_slurs: dict[Tuple, Tuple[int, int]] = {}  # (prog, sub) → (m, pos)
+    """Pair slur start/end events into (start_m, start_pos, end_m, end_pos, prog, sub).
+
+    Slurs overlap freely within a part, so keep a stack per (prog, sub)
+    instead of a single open entry (which overwrote earlier starts).
+    """
+    open_slurs: dict[Tuple, list] = defaultdict(list)  # (prog, sub) → [(m, pos)]
     spans = []
     for ev in slur_events:
         m, pos, prog, sub, val = ev
         key = (prog, sub)
         if val == 'start':
-            open_slurs[key] = (m, pos)
+            open_slurs[key].append((m, pos))
         elif val == 'end':
-            if key in open_slurs:
-                sm, sp = open_slurs.pop(key)
+            if open_slurs[key]:
+                sm, sp = open_slurs[key].pop()
                 spans.append((sm, sp, m, pos, prog, sub))
     return spans
 

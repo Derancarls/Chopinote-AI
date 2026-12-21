@@ -9,7 +9,7 @@ from collections import defaultdict
 import logging
 
 from music21 import (
-    analysis, converter, stream, note, chord, clef, meter,
+    converter, stream, note, chord, clef, meter,
     dynamics, tempo, bar, expressions, spanner, repeat,
     instrument,
 )
@@ -29,6 +29,134 @@ def _key_name_to_tonic(key_name: str | None) -> str | None:
     return key_name[:-1] if key_name.endswith('m') else key_name
 
 logger = logging.getLogger(__name__)
+
+
+def _locate_measure_pos(elem, part, quarter_per_position: float, grid_size: int):
+    """Find (measure_idx, position) for a spanner anchor or marking.
+
+    Anchor measures may belong to a different PartStaff (e.g. a slur read
+    from staff 1 whose notes live on staff 2), so fall back to matching the
+    measure number within the part being converted.
+    """
+    if elem is None:
+        return None
+    ctx = elem.getContextByClass('Measure')
+    if isinstance(ctx, list):
+        ctx = ctx[0] if ctx else None
+    if ctx is None:
+        return None
+    measures = list(part.getElementsByClass('Measure'))
+    match_idx = None
+    chosen = None
+    for mi, m in enumerate(measures):
+        if m is ctx:
+            match_idx = mi
+            chosen = m
+            break
+    if match_idx is None:
+        num = getattr(ctx, 'number', None)
+        if num is not None:
+            for mi, m in enumerate(measures):
+                if getattr(m, 'number', None) == num:
+                    match_idx = mi
+                    chosen = m
+                    break
+    if match_idx is None:
+        return None
+    measure_dur = chosen.duration.quarterLength
+    if measure_dur <= 0:
+        return None
+    try:
+        rel_offset = elem.getOffsetInHierarchy(ctx)
+    except Exception:
+        rel_offset = elem.offset
+    positions_in_measure = max(1, int(measure_dur / quarter_per_position))
+    pos = min(grid_size - 1, min(positions_in_measure - 1,
+              int(round(rel_offset / quarter_per_position))))
+    return (match_idx, pos)
+
+
+def _collect_pedal_events(part, part_idx: int, quarter_per_position: float,
+                          grid_size: int) -> list:
+    """Emit pedal start/end events from PedalMark spanners.
+
+    PedalMark is a spanner without a ``type`` attribute (it has ``pedalType``
+    and ``pedalForm``); its down/up moments are the first and last spanned
+    notes. A bare mark with no spanned elements only gives a start event.
+    """
+    events = []
+    for p_mark in part.flatten().getElementsByClass(expressions.PedalMark):
+        first = p_mark.getFirst()
+        last = p_mark.getLast()
+        if first is None and last is None:
+            mp = _locate_measure_pos(p_mark, part, quarter_per_position, grid_size)
+            if mp:
+                events.append((mp[0], mp[1], part_idx,
+                               REMITokenizer.PEDAL, 'start'))
+            continue
+        for anchor, ped_event in ((first, 'start'), (last, 'end')):
+            if anchor is None:
+                continue
+            mp = _locate_measure_pos(anchor, part, quarter_per_position, grid_size)
+            if mp:
+                events.append((mp[0], mp[1], part_idx,
+                               REMITokenizer.PEDAL, ped_event))
+    return events
+
+
+def _analyze_key_safe(score):
+    """Analyze key on a note-only probe so the source score is not mutated.
+
+    score.analyze('key') flattens the score, which rewrites spanner anchor
+    offsets (a slur start at 0.5 becomes an absolute offset). The pitch-class
+    content of the probe is identical, so the analysis result is unchanged.
+    """
+    probe = stream.Stream()
+    for elem in score.recurse().notes:
+        if isinstance(elem, chord.Chord):
+            obj = chord.Chord([p.nameWithOctave for p in elem.pitches])
+        elif isinstance(elem, note.Note):
+            obj = note.Note(elem.pitch.nameWithOctave)
+        else:
+            continue
+        obj.quarterLength = elem.quarterLength
+        probe.append(obj)
+    return probe.analyze('key')
+
+
+def _key_changes_by_measure(score, block_size: int = 4) -> List[Tuple[int, str]]:
+    """Key changes in blocks of ``block_size`` measures, collapsing repeats."""
+    if not score.parts:
+        return []
+    measures = list(score.parts[0].getElementsByClass('Measure'))
+    if not measures:
+        return []
+    key_changes: List[Tuple[int, str]] = []
+    for start in range(0, len(measures), block_size):
+        end = min(start + block_size - 1, len(measures) - 1)
+        probe = stream.Stream()
+        for mi in range(start, end + 1):
+            for elem in measures[mi].recurse().notes:
+                if isinstance(elem, chord.Chord):
+                    obj = chord.Chord([p.nameWithOctave for p in elem.pitches])
+                elif isinstance(elem, note.Note):
+                    obj = note.Note(elem.pitch.nameWithOctave)
+                else:
+                    continue
+                obj.quarterLength = elem.quarterLength
+                probe.append(obj)
+        if not probe.notes:
+            continue
+        try:
+            k_obj = probe.analyze('key')
+        except Exception:  # noqa: BLE001
+            continue
+        if k_obj is None:
+            continue
+        seg_key = k_obj.tonic.name.replace('-', 'b') + ('m' if k_obj.mode == 'minor' else '')
+        if not key_changes or seg_key != key_changes[-1][1]:
+            key_changes.append((start, seg_key))
+    return key_changes
 
 
 def _set_voice(merged: list, idx: int, voice: int):
@@ -414,7 +542,7 @@ class MusicXMLToREMI(_BaseREMI):
             try:
                 ks_objs2 = score.flatten().getElementsByClass(m21key.KeySignature)
                 sig_sharps = ks_objs2[0].sharps if ks_objs2 else None
-                analyzed = score.analyze('key')
+                analyzed = _analyze_key_safe(score)
                 if (analyzed is not None and sig_sharps is not None
                         and analyzed.sharps == sig_sharps
                         and analyzed.mode != ('minor' if key_name.endswith('m')
@@ -432,17 +560,9 @@ class MusicXMLToREMI(_BaseREMI):
         # ── 分段调性检测（Anticipate 用）───────────────────
         key_changes: List[Tuple[int, str]] = []
         try:
-            key_analyzer = analysis.key.KeyAnalyzer(score)
-            measure_map = list(score.parts[0].getElementsByClass('Measure'))
-            for start in range(0, len(measure_map), 4):
-                end = min(start + 3, len(measure_map))
-                segment = score.measures(start + 1, end + 1)
-                k_obj = key_analyzer.analyze(segment)
-                seg_key = k_obj.tonic.name.replace('-', 'b') + ('m' if k_obj.mode == 'minor' else '')
-                if not key_changes or seg_key != key_changes[-1][1]:
-                    key_changes.append((start, seg_key))
-        except Exception:
-            pass
+            key_changes = _key_changes_by_measure(score)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("分段调性检测失败，仅使用初始调性: %s", e)
         # ──────────────────────────────────────────────────────
 
         # 构建 part → (program, subtrack) 映射
@@ -468,29 +588,6 @@ class MusicXMLToREMI(_BaseREMI):
         last_timesig: Optional[str] = None
 
         # ── 收集 Spanner 类标记（不在 measure.flatten 中）───
-        def _get_measure_pos(elem, part, quarter_per_position, grid_size):
-            """Find (measure_idx, position) for a spanner anchor element."""
-            ctx = elem.getContextByClass('Measure')
-            if ctx is None:
-                return None
-            if isinstance(ctx, list):
-                ctx = ctx[0] if ctx else None
-            if ctx is None:
-                return None
-            # Find measure index
-            measures = list(part.getElementsByClass('Measure'))
-            for mi, m in enumerate(measures):
-                if m is ctx:
-                    measure_dur = m.duration.quarterLength
-                    if measure_dur <= 0:
-                        return None
-                    max_pos = grid_size - 1
-                    positions_in_measure = max(1, int(measure_dur / quarter_per_position))
-                    pos = min(max_pos, min(positions_in_measure - 1,
-                              int(round(elem.offset / quarter_per_position))))
-                    return (mi, pos)
-            return None
-
         for part_idx, part in enumerate(parts):
             part_flat = part.flatten()
 
@@ -499,7 +596,7 @@ class MusicXMLToREMI(_BaseREMI):
                 for anchor, sval in [(sl.getFirst(), 'start'), (sl.getLast(), 'end')]:
                     if anchor is None:
                         continue
-                    mp = _get_measure_pos(anchor, part, self.quarter_per_position, self.grid_size)
+                    mp = _locate_measure_pos(anchor, part, self.quarter_per_position, self.grid_size)
                     if mp:
                         extra.append((mp[0], mp[1], part_idx,
                                       REMITokenizer.SLUR, sval))
@@ -509,14 +606,14 @@ class MusicXMLToREMI(_BaseREMI):
                 anchor = h.getFirst()
                 if anchor is None:
                     continue
-                mp = _get_measure_pos(anchor, part, self.quarter_per_position, self.grid_size)
+                mp = _locate_measure_pos(anchor, part, self.quarter_per_position, self.grid_size)
                 if mp:
                     extra.append((mp[0], mp[1], part_idx, REMITokenizer.HAIRPIN, 'cresc'))
             for h in part_flat.getElementsByClass(dynamics.Diminuendo):
                 anchor = h.getFirst()
                 if anchor is None:
                     continue
-                mp = _get_measure_pos(anchor, part, self.quarter_per_position, self.grid_size)
+                mp = _locate_measure_pos(anchor, part, self.quarter_per_position, self.grid_size)
                 if mp:
                     extra.append((mp[0], mp[1], part_idx, REMITokenizer.HAIRPIN, 'dim'))
 
@@ -529,26 +626,14 @@ class MusicXMLToREMI(_BaseREMI):
                                        (o.getLast(), 'end')]:
                     if anchor is None:
                         continue
-                    mp = _get_measure_pos(anchor, part, self.quarter_per_position, self.grid_size)
+                    mp = _locate_measure_pos(anchor, part, self.quarter_per_position, self.grid_size)
                     if mp:
                         extra.append((mp[0], mp[1], part_idx,
                                       REMITokenizer.OCTAVE, otype))
 
-            # 踏板
-            for p_mark in part_flat.getElementsByClass(expressions.PedalMark):
-                ped_type = getattr(p_mark, 'type', 'start')
-                if ped_type in ('start', 0):
-                    elem = p_mark.getFirst()
-                    ped_event = 'start'
-                else:
-                    elem = p_mark.getLast()
-                    ped_event = 'end'
-                if elem is None:
-                    continue
-                mp = _get_measure_pos(elem, part, self.quarter_per_position, self.grid_size)
-                if mp:
-                    extra.append((mp[0], mp[1], part_idx,
-                                  REMITokenizer.PEDAL, ped_event))
+            # 踏板：每个 PedalMark 是一次按下到松开的完整区间
+            extra.extend(_collect_pedal_events(
+                part, part_idx, self.quarter_per_position, self.grid_size))
 
         # ── 逐小节提取 ────────────────────────────────────────
         for part_idx, part in enumerate(parts):
@@ -1192,17 +1277,9 @@ class MIDIToREMI(_BaseREMI):
         # ── 分段调性检测（Anticipate 用）───────────────────
         key_changes: List[Tuple[int, str]] = []
         try:
-            key_analyzer = analysis.key.KeyAnalyzer(score)
-            measure_map = list(score.parts[0].getElementsByClass('Measure'))
-            for start in range(0, len(measure_map), 4):
-                end = min(start + 3, len(measure_map))
-                segment = score.measures(start + 1, end + 1)
-                k_obj = key_analyzer.analyze(segment)
-                seg_key = k_obj.tonic.name.replace('-', 'b') + ('m' if k_obj.mode == 'minor' else '')
-                if not key_changes or seg_key != key_changes[-1][1]:
-                    key_changes.append((start, seg_key))
-        except Exception:
-            pass
+            key_changes = _key_changes_by_measure(score)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("分段调性检测失败，仅使用初始调性: %s", e)
         # ──────────────────────────────────────────────────────
 
         # 构建 part → (program, subtrack) 映射，跳过鼓轨
@@ -1237,6 +1314,9 @@ class MIDIToREMI(_BaseREMI):
             if part_idx not in valid_part_indices:
                 continue
 
+            extra.extend(_collect_pedal_events(
+                part, part_idx, self.quarter_per_position, self.grid_size))
+
             for measure_idx, measure in enumerate(part.getElementsByClass('Measure')):
                 measure_dur = measure.duration.quarterLength
                 if measure_dur <= 0:
@@ -1265,11 +1345,6 @@ class MIDIToREMI(_BaseREMI):
                             extra.append((measure_idx, 0, part_idx,
                                           REMITokenizer.TIMESIG, ts_str))
                             last_timesig = ts_str
-
-                    elif isinstance(elem, expressions.PedalMark):
-                        ped_type = 'start' if getattr(elem, 'type', 0) in (0, 'start') else 'end'
-                        extra.append((measure_idx, pos, part_idx,
-                                      REMITokenizer.PEDAL, ped_type))
 
                 # ── 音符提取 ────────────────────────────────────
                 for elem in flat.notesAndRests:

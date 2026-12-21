@@ -185,8 +185,8 @@ def _find_tokens_for_entry(entry, reward_dir, data_dir):
 def _load_tokens_file(path):
     """从单个 .tokens 文件加载 token 列表。"""
     try:
-        with open(path) as f:
-            tokens = [int(x) for x in f.read().strip().split()]
+        from chopinote_dataset.tokenizer import read_token_file
+        tokens = read_token_file(path)
         if len(tokens) > 20:
             return tokens
     except (OSError, ValueError):
@@ -196,10 +196,10 @@ def _load_tokens_file(path):
 
 def _load_best_tokens(tok_paths, tokenizer, **kwargs):
     """从候选 token 文件中加载 token 序列。"""
+    from chopinote_dataset.tokenizer import read_token_file
     for p in tok_paths:
         try:
-            with open(p) as f:
-                tokens = [int(x) for x in f.read().strip().split()]
+            tokens = read_token_file(p)
             if len(tokens) > 20:
                 return tokens
         except (OSError, ValueError):

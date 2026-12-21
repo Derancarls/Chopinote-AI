@@ -6,10 +6,9 @@
 
 用法:
     python scripts/generate/validate_generation.py output.musicxml
-    python scripts/generate/validate_generation.py output.musicxml --seed-tokens seed.json
+    python scripts/generate/validate_generation.py output.musicxml --seed-tokens seed.tokens
 """
 import argparse
-import json
 import os
 import sys
 from pathlib import Path
@@ -467,7 +466,7 @@ def main():
     )
     parser.add_argument('input', help='生成的 MusicXML 文件路径')
     parser.add_argument('--seed-tokens', type=str, default=None,
-                        help='原始 seed token JSON 文件（用于对比调性等）')
+                        help='原始 seed token 文件，JSON 数组或空格分隔（用于对比调性等）')
     parser.add_argument('--lock-key', action='store_true',
                         help='检查是否存在 key 偏移')
     parser.add_argument('--model-vocab-size', type=int, default=None,
@@ -476,8 +475,8 @@ def main():
 
     seed = None
     if args.seed_tokens:
-        with open(args.seed_tokens, 'r', encoding='utf-8') as f:
-            seed = json.load(f)
+        from chopinote_dataset.tokenizer import read_token_file
+        seed = read_token_file(args.seed_tokens)
 
     result = validate_generated_xml(
         args.input,

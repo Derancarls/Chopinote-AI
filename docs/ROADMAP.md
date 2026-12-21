@@ -838,6 +838,32 @@ JSON 整数且在 `0..K-1` 内，`file` 必须恰好是 `outputs/{seed_id}__k{k}
 
 ---
 
+### v0.4.4-fix4 — 转换/渲染低风险缺陷五项修复
+
+- **调性分段检测恒为空**：`converter.py` 引用不存在的 `music21.analysis.key.KeyAnalyzer`，
+  异常被 `except: pass` 吞掉 → `key_changes` 恒为 `[]`，`<Tonic>` 变化从不产出。改为独立的
+  `_key_changes_by_measure(score, block_size=4)`：每 4 小节构造音符探针流再 `analyze('key')`，
+  连续相同调性折叠；异常改为 `logger.warning`。同时 `_analyze_key_safe` 用音符探针代替
+  `score.analyze('key')`，避免 flatten 改写 spanner 锚点偏移（slur 错位）。
+- **踏板只发 start**：`PedalMark` 没有 `type` 属性（是 spanner），改成
+  `_collect_pedal_events()` 从 `getFirst()`/`getLast()` 分别发 start/end；MIDI/MusicXML
+  两条路径共用。renderer 写出 `type="end"` 不是合法 MusicXML → 映射为 `stop`。
+- **slur 锚点与小节定位**：锚点小节可能属于另一半谱表（`m is ctx` 失败）→
+  `_locate_measure_pos()` 按小节号回退匹配，并用 `getOffsetInHierarchy()` 取相对偏移。
+  renderer 的 `_pair_slurs()` 每个声部只留一个 open 项，重叠 slur 互相覆盖 → 改为 per-part
+  栈。
+- **八度方向反了**：MusicXML `octave-shift` 方向与 music21 `Ottava.type` 相反，
+  renderer 按 `'b' in val` 直接写 `up/down` → `8va` 写成 `up`。改为反向映射
+  （`8va`/`15ma`→`down`，`8vb`/`15mb`→`up`），并按 `15` 写 size=15。
+- **`.tokens` 格式不一致**：数据集侧（`processor`/`fast_converter`/`dataset`/标注脚本）
+  读写 JSON 数组，CLI 与 DPO 脚本按空格分隔解析 → 互相读不出。`tokenizer.py` 新增
+  `write_token_file`（JSON 数组，作为规范格式）与 `read_token_file`（同时接受 JSON 数组
+  与旧空格分隔），CLI / DPO / 标注脚本 / `TokenDataset` 全部改走这两个函数。
+- 验证：新增 `tests/test_v044_lowrisk_fixes.py` 11 项；全量 `pytest tests/ -q` →
+  **864 passed / 45 skipped**。
+
+---
+
 ## 待实施
 
 ### Voice 槽由模型自主生成（方向 A，未排期）

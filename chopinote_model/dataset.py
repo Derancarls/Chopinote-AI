@@ -487,8 +487,8 @@ class TokenDataset(Dataset):
                                 meta = json.load(f)
                             self.file_lengths.append(meta['num_tokens'])
                         else:
-                            with open(path, 'r', encoding='utf-8') as f:
-                                data = json.load(f)
+                            from chopinote_dataset.tokenizer import read_token_file
+                            data = read_token_file(str(path))
                             self.file_lengths.append(len(data))
                     else:
                         self.file_lengths.append(0)
@@ -534,8 +534,8 @@ class TokenDataset(Dataset):
         if file_idx in self._cache:
             return self._cache[file_idx]
         path = self._resolve_path(self.file_paths[file_idx])
-        with open(path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
+        from chopinote_dataset.tokenizer import read_token_file
+        data = read_token_file(str(path))
         self._cache[file_idx] = data
         self._cache.move_to_end(file_idx)
         if len(self._cache) > self._cache_max:

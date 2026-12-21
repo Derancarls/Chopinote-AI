@@ -320,9 +320,9 @@ def process_file(fpath: str) -> dict:
     _bar_capacity_limit = MAX_BAR_CAPACITY
 
     # 加载 tokens
+    from chopinote_dataset.tokenizer import read_token_file
     try:
-        with open(fpath, 'rb') as f:
-            ids = json.load(f)
+        ids = read_token_file(fpath)
     except Exception as e:
         return {'status': 'error', 'file': fpath, 'reason': str(e)}
 

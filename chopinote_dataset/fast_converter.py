@@ -17,7 +17,9 @@ from dataclasses import dataclass, asdict
 import mido
 import numpy as np
 
-from .tokenizer import REMITokenizer, key_name_to_tonic_midi
+from .tokenizer import (
+    REMITokenizer, key_name_to_tonic_midi, write_token_file,
+)
 
 logger = logging.getLogger(__name__)
 _NO_KEY_WARNED = False
@@ -777,8 +779,7 @@ def process_midi_file_fast(file_path: str, output_dir: str,
     }
 
     # Write token file
-    with open(token_path, 'w', encoding='utf-8') as f:
-        json.dump(token_ids, f)
+    write_token_file(token_path, token_ids)
 
     # Write metadata
     with open(meta_path, 'w', encoding='utf-8') as f:

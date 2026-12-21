@@ -28,7 +28,9 @@ from chopinote_model.config import ModelConfig
 from chopinote_model.checkpoint import load_checkpoint
 from chopinote_model.model import MusicTransformer
 from chopinote_model.generate import GenerationParams
-from chopinote_dataset.tokenizer import REMITokenizer, normalize_tonic_name
+from chopinote_dataset.tokenizer import (
+    REMITokenizer, normalize_tonic_name, read_token_file, write_token_file,
+)
 from chopinote_dataset.converter import MusicXMLToREMI
 from chopinote_cli.presets import Preset, get_preset, list_presets as _list_presets
 from chopinote_cli.config import load_config, find_config
@@ -780,8 +782,7 @@ def save_to_musicxml(
     if save_tokens and token_ids:
         tok_path = output_path.rsplit('.musicxml', 1)[0] + '.tokens'
         try:
-            with open(tok_path, 'w', encoding='utf-8') as f:
-                f.write(' '.join(str(t) for t in token_ids))
+            write_token_file(tok_path, list(token_ids))
         except OSError as e:
             logger.warning('保存 token 文件失败: %s', e)
 
@@ -807,10 +808,9 @@ def save_to_musicxml(
 # -- token 文件读写 -----------------------------------------------
 
 def load_tokens_file(tokens_path: str) -> list[int] | None:
-    """从 .tokens 文件加载 token ID 列表。"""
+    """从 .tokens 文件加载 token ID 列表（JSON 数组或空格分隔）。"""
     try:
-        with open(tokens_path, encoding='utf-8') as f:
-            return [int(x) for x in f.read().strip().split()]
+        return read_token_file(tokens_path)
     except (OSError, ValueError) as e:
         logger.warning('加载 token 文件失败: %s', e)
         return None

@@ -117,8 +117,8 @@ class _BasePreprocessor:
         mid = f"{metadata.file_id}.meta.json"
         tp = os.path.join(output_dir, "tokens_v0.3.4", tid)
         os.makedirs(os.path.dirname(tp), exist_ok=True)
-        with open(tp, 'w', encoding='utf-8') as f:
-            json.dump(tokens, f)
+        from .tokenizer import write_token_file
+        write_token_file(tp, tokens)
         metadata.processing_time = time.time() - t0
         md = asdict(metadata)
         md.update(conversion_metadata)

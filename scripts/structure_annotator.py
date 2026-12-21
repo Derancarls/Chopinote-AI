@@ -27,7 +27,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 # 导入 tokenizer 用于解码整数 token ID
-from chopinote_dataset.tokenizer import REMITokenizer
+from chopinote_dataset.tokenizer import REMITokenizer, read_token_file
 
 logging.basicConfig(
     level=logging.INFO,
@@ -659,8 +659,7 @@ def _analyze_tokens(tokens: list) -> Optional[dict]:
 def annotate_file(token_path: str, output_dir: str) -> Optional[str]:
     """文件模式：读 token JSON → 标注 → 写 .sec.json"""
     try:
-        with open(token_path, 'r', encoding='utf-8') as f:
-            tokens = json.load(f)
+        tokens = read_token_file(token_path)
     except Exception as e:
         logger.warning(f'读取失败 {token_path}: {e}')
         return None
