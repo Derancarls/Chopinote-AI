@@ -1231,6 +1231,8 @@ def _gen_params_from(params: dict) -> GenerationParams:
         prog_switch_strength=params.get('prog_switch_strength', 1.0),
         prog_switch_interval=params.get('prog_switch_interval', 12),
         use_affect_bias=params.get('affect_bias', False),
+        # 显式情感目标（AffectVector）。None = 没有目标：A1 规划层用曲式默认。
+        affect_target=params.get('affect_target'),
         **dict(params.get('abc_switches') or {}),
     )
 

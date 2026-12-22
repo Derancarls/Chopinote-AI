@@ -110,7 +110,9 @@ def voice_count_to_plan(count: int) -> list[int]:
 def plan_structure(seed_tokens: list[int], tokenizer,
                    target_bars: int = 64,
                    form: str = 'free',
-                   seed_bar_count: int | None = None) -> list[SectionPlan]:
+                   seed_bar_count: int | None = None,
+                   modulation_allowance: float | None = None,
+                   cadence_strength: float | None = None) -> list[SectionPlan]:
     """Stage 1 规则规划器 — 分配段落。
 
     Args:
@@ -119,9 +121,20 @@ def plan_structure(seed_tokens: list[int], tokenizer,
         target_bars: 目标总小节数（含 seed）
         form: 曲式名，对应 FORM_TEMPLATES 的 key
         seed_bar_count: seed 已有小节数，None=自动统计
+        modulation_allowance: ∈[0,1]，是否允许发展/变奏段转调。None = 用
+            曲式默认（发展段转关系调）。< 0.5 → 全曲留在主调；>= 0.5 → 转调。
+            不影响调性合法性：转调段一律经 pivot chord 过渡。
+        cadence_strength: ∈[0,1]，段落终止式强弱。None = 用曲式默认。
+            < 0.33 → 弱化为 HC（开放，停在属和弦）；> 0.66 → 非发展/过渡段
+            强化为 PAC；其余保留曲式默认。
 
     Returns:
         SectionPlan 列表
+
+    Note:
+        这两个参数作用在 **A1 规划层**。调性变化与终止式由框架 token
+        `<Tonic>` / `<Cad>` 表达，Stage3 的 content_mask 不允许模型采样它们，
+        所以采样层的 logits 偏置对它们恒无效。
     """
     # 1. 统计 seed 小节数
     if seed_bar_count is None:
@@ -205,7 +218,10 @@ def plan_structure(seed_tokens: list[int], tokenizer,
         if i == 0:
             key = seed_key
         elif sec_type in ('development', 'variation', 'bridge', 'episode'):
-            key = _relative_key(seed_key)  # 转关系调
+            if modulation_allowance is None or modulation_allowance >= 0.5:
+                key = _relative_key(seed_key)  # 转关系调
+            else:
+                key = seed_key  # 不允许转调：留在主调
         else:
             key = seed_key  # 再现/尾声回主调
 
@@ -216,6 +232,17 @@ def plan_structure(seed_tokens: list[int], tokenizer,
             cadence = 'HC'
         else:
             cadence = 'IAC'
+
+        # cadence_strength：只沿「更弱 / 更强」方向改写终止式，不改动和声模板。
+        #   < 0.33 → 弱化为 HC（开放，停在属和弦）
+        #   > 0.66 → 非发展/过渡段强化为 PAC（完全终止）
+        #   其余   → 保持曲式默认
+        if cadence_strength is not None:
+            if cadence_strength < 0.33:
+                cadence = 'HC'
+            elif cadence_strength > 0.66 and sec_type not in (
+                    'development', 'bridge', 'transition'):
+                cadence = 'PAC'
 
         # 发展配方
         dev_ops = None
@@ -347,10 +374,22 @@ _CADENCE_CHORDS: dict[str, list[str]] = {
 
 def tonal_progression_template(
     section_type: str, n_bars: int, cadence: str = 'IAC',
+    harmonic_rhythm: float | None = None,
 ) -> list[ChordAtBar]:
     """给定段落类型 + 小节数 + 终止式 → 和声进行序列。
 
     原理：取模板进行，循环填充到 n_bars，最后 2 bar 替换为终止式和弦。
+
+    ``harmonic_rhythm``（和弦数 / 小节数）真正改变**和声节奏**：
+
+    - None → 默认每小节一个和弦。
+    - < 1.0 → 每个和弦持续 ``round(1 / harmonic_rhythm)`` 小节（变化更疏）。
+    - >= 1.0 → 每小节一个和弦（饱和）。``ChordAtBar`` 是「每小节一个和弦」
+      的结构，比这更密的和声节奏无法表达，因此不做任何改动，而不是用
+      「跳过模板和弦」冒充更快的和声节奏 —— 那只会丢掉和弦、不改变节奏。
+
+    终止式和弦始终占最后 2 小节，不受 harmonic_rhythm 影响 —— 否则终止式
+    会被拉长或挤掉，破坏终止式的和声语义。
     """
     base = _HARMONY_TEMPLATES.get(section_type,
                                    _HARMONY_TEMPLATES['theme1'])
@@ -359,8 +398,17 @@ def tonal_progression_template(
         if cadence and cadence != 'none' else []
     )
 
+    if harmonic_rhythm is None:
+        hold_bars = 1
+    else:
+        hr = max(0.2, min(4.0, float(harmonic_rhythm)))
+        hold_bars = max(1, int(round(1.0 / hr)))
+
     chords: list[ChordAtBar] = []
     base_idx = 0
+    held_func: str | None = None
+    held_inv = 'root'
+    held_left = 0
 
     for bar in range(n_bars):
         if bar >= n_bars - 2 and len(cadence_pair) > 0:
@@ -368,23 +416,34 @@ def tonal_progression_template(
             func = cadence_pair[bar - (n_bars - len(cadence_pair))]
             # 终止式用 root 位
             chords.append(ChordAtBar(bar=bar, func=func, inv='root'))
-        else:
-            func = base[base_idx % len(base)]
-            # 非终止式偶尔用转位
-            inv = '1st' if (bar % 4 == 2) else 'root'
-            chords.append(ChordAtBar(bar=bar, func=func, inv=inv))
-            base_idx += 1
+            continue
+        if held_left > 0 and held_func is not None:
+            # 和声保持：同一和弦延续到下一小节
+            chords.append(ChordAtBar(bar=bar, func=held_func, inv=held_inv))
+            held_left -= 1
+            continue
+        func = base[base_idx % len(base)]
+        # 非终止式偶尔用转位
+        inv = '1st' if (bar % 4 == 2) else 'root'
+        chords.append(ChordAtBar(bar=bar, func=func, inv=inv))
+        held_func, held_inv = func, inv
+        held_left = hold_bars - 1
+        base_idx += 1
 
     return chords
 
 
 def plan_harmony(A1: A1DB, seed_tokens: list[int],
-                 tokenizer) -> list[ChordAtBar]:
+                 tokenizer,
+                 harmonic_rhythm: float | None = None) -> list[ChordAtBar]:
     """Stage 2 规则和声规划器。
 
     1. 从 seed 末尾提取当前调性
     2. 按段落类型套用模板进行 + 终止式约束
     3. 段间转调用 pivot chord 替换段首和弦（不额外增加 bar）
+
+    ``harmonic_rhythm`` 透传给 ``tonal_progression_template``，控制每个和弦
+    持续的小节数（None = 每小节一个和弦）。
     """
     # 从 seed 推测当前和声上下文
     seed_key = A1.seed_context.final_key if A1.seed_context else 'C'
@@ -402,7 +461,8 @@ def plan_harmony(A1: A1DB, seed_tokens: list[int],
 
         # 模板进行
         sec_chords = tonal_progression_template(
-            section.type, section.bars, section.cadence)
+            section.type, section.bars, section.cadence,
+            harmonic_rhythm=harmonic_rhythm)
 
         for idx, c in enumerate(sec_chords):
             if idx == 0 and pivot_func:
@@ -424,7 +484,8 @@ def _pivot_chord(from_key: str, to_key: str) -> str | None:
     return None
 
 
-def reharmonize_from_bar(A1: A1DB, from_bar: int, seed_bar_offset: int = 0) -> list[ChordAtBar]:
+def reharmonize_from_bar(A1: A1DB, from_bar: int, seed_bar_offset: int = 0,
+                         harmonic_rhythm: float | None = None) -> list[ChordAtBar]:
     """B 触发和声回退时调用。仅重规划 from_bar 及之后的段落。
 
     Phase 1 实现（纯规则）:
@@ -432,6 +493,9 @@ def reharmonize_from_bar(A1: A1DB, from_bar: int, seed_bar_offset: int = 0) -> l
     2. 从当前调性出发，套用和声模板重新生成
     3. 保留 from_bar 前的和声不变
     4. 后续段如果调性不同，用 pivot chord 替换段首和弦
+
+    ``harmonic_rhythm`` 必须与首次规划时一致，否则回退后的和声节奏会
+    与已生成的小节脱节。
     """
     # 转为 0-based 段落内偏移（A1 的 start_bar 从 0 开始）
     local_bar = from_bar - seed_bar_offset
@@ -450,7 +514,8 @@ def reharmonize_from_bar(A1: A1DB, from_bar: int, seed_bar_offset: int = 0) -> l
 
     remaining_bars = section.bars - (local_bar - section.start_bar)
     new_chords = tonal_progression_template(
-        section.type, remaining_bars, section.cadence)
+        section.type, remaining_bars, section.cadence,
+        harmonic_rhythm=harmonic_rhythm)
 
     # 调整 bar offset
     for c in new_chords:
@@ -465,7 +530,8 @@ def reharmonize_from_bar(A1: A1DB, from_bar: int, seed_bar_offset: int = 0) -> l
             pivot_func = _pivot_chord(current_key, sec.key)
             current_key = sec.key
         sec_chords = tonal_progression_template(
-            sec.type, sec.bars, sec.cadence)
+            sec.type, sec.bars, sec.cadence,
+            harmonic_rhythm=harmonic_rhythm)
         for idx, c in enumerate(sec_chords):
             if idx == 0 and pivot_func:
                 c.func = pivot_func

@@ -20,22 +20,41 @@
 3. **不碰 `temperature`**。那个由调用方单独处理（已有逻辑）。
 4. **可选关闭**。由 `GenerationParams.use_affect_bias` 控制。
 
-## 各参数的语义与接法
+## 两类控制必须分层
+
+| 层级 | 负责 | 谁能改 |
+|------|------|--------|
+| **A1 Planner** | 调性变化、终止式、和声节奏 | 规划阶段改 `SectionPlan` / `ChordAtBar` |
+| **Stage3 Sampler** | 当前槽允许生成什么、概率分布 | 本模块的 logits 偏置 |
+
+Stage3 的 `_content_ids_for_state()` 只放行 Note_ON / Rest / Velocity /
+Duration / 装饰 token；`<Tonic>` 与 `<Cad>` 由 A1 框架预插入、模型不采样，
+`content_mask` 把它们设成 `-inf`。**有限偏置加在 -inf 上仍是 -inf**，
+所以调性/终止式/和声节奏这类参数在本层无论怎么调都不会生效 ——
+它们已改接到 A1 Planner（`planner.plan_structure` / `plan_harmony`），
+本模块**不再**对它们做表面接线。
+
+## 本模块实际接线的参数（9 个）
 
 | 参数 | 来源维度 | 接法 |
 |------|---------|------|
 | `major_key_bias` | brightness | 大调音级的 Note_ON 加分（明亮→偏大调） |
 | `dissonance_tolerance` | tension | 高不协和音程的惩罚（容忍度高→少罚） |
 | `tonic_field_strength` | stability | 偏离主音的 Note_ON 惩罚（稳定→更贴主音） |
-| `modulation_allowance` | stability | `<Tonic>` 变更的偏置（允许→加分） |
 | `density_ceiling` | energy | 本 bar 音符数接近上限时压制 Note_ON |
 | `rest_penalty` | energy | `<Rest>` 的偏置（能量高→少休止） |
 | `register_bias_low` | warmth | 低音区（< C4）Note_ON 偏置 |
 | `register_bias_high` | warmth | 高音区（> C6）Note_ON 偏置 |
-| `harmonic_rhythm` | depth | 当前 bar 已有音符数→和声变化频率约束 |
 | `step_bonus` | motion | 级进（±1..2 半音）加分 |
 | `leap_penalty` | motion | 大跳（>4 半音）惩罚 |
-| `cadence_strength` | closure | 终止区内的 `<Cad>` 与收束行为 |
+
+## 已移交 A1 Planner 的参数（3 个，本模块不接线）
+
+| 参数 | 来源维度 | 生效位置 |
+|------|---------|----------|
+| `modulation_allowance` | stability | `planner.plan_structure`：是否让发展/变奏段转调 |
+| `cadence_strength` | closure | `planner.plan_structure`：段落终止式强弱（PAC/HC/PC…） |
+| `harmonic_rhythm` | depth | `planner.tonal_progression_template`：每个和弦持续的小节数 |
 
 ## 幅度约束
 
@@ -173,16 +192,6 @@ def apply_affect_to_logits(
             if (iv % 12) != 0:
                 _add(_note_on_id(iv), -tfs, 'tonic_field_strength')
 
-    # ── 4. modulation_allowance：是否允许换调 ──────────────
-    ma = _rel(bias, 'modulation_allowance') * LOGIT_SCALE
-    if abs(ma) > 1e-9:
-        try:
-            for name in getattr(tokenizer, 'TONIC_NAMES', []):
-                _add(tokenizer.encode_token(f'<Tonic {name}>'), ma,
-                     'modulation_allowance')
-        except Exception:  # noqa: BLE001
-            pass
-
     # ── 5. density_ceiling：接近上限时压制 Note_ON ─────────
     # 只在已经超过 80% 上限后才开始压制，避免影响正常段落
     ceiling_rel = _rel(bias, 'density_ceiling') / 10.0   # -1..+1 量级
@@ -220,18 +229,10 @@ def apply_affect_to_logits(
         for iv in range(_HIGH_REGISTER, _MAX_INTERVAL + 1):
             _add(_note_on_id(iv), rbh * LOGIT_SCALE, 'register_bias_high')
 
-    # ── 9. harmonic_rhythm：和声变化频率 ──────────────────
-    # 值越小 → 越倾向保持（压制本 bar 内新的 Note_ON 密集出现）
-    hr = -_rel(bias, 'harmonic_rhythm') * (LOGIT_SCALE / 4.0)
-    if abs(hr) > 1e-9 and notes_in_bar > 0:
-        cnt = 0
-        for iv in range(_MIN_INTERVAL, _MAX_INTERVAL + 1):
-            tid = _note_on_id(iv)
-            if tid is not None:
-                vec[tid] += _clamp(hr)
-                cnt += 1
-        if cnt:
-            applied['harmonic_rhythm'] = cnt
+    # ── 9. harmonic_rhythm：不在本层接线 ──────────────────
+    # 和声节奏由 A1 规划（`tonal_progression_template` 的 chords_per_bar）。
+    # 旧实现在这里压制全部 Note_ON —— 那只改变音符密度，和「多久换一个
+    # 和弦」无关，且会与 density_ceiling 叠加。已移除，避免看似有效的假象。
 
     # ── 10/11. step_bonus / leap_penalty：旋律走向 ────────
     if current_interval is not None:
@@ -245,15 +246,9 @@ def apply_affect_to_logits(
                 if abs(iv - current_interval) > 4:
                     _add(_note_on_id(iv), lp, 'leap_penalty')
 
-    # ── 12. cadence_strength：终止区收束 ──────────────────
-    if in_cadence_zone:
-        cs = _rel(bias, 'cadence_strength') * LOGIT_SCALE
-        if abs(cs) > 1e-9:
-            try:
-                for name in getattr(tokenizer, 'CADENCE_NAMES', []):
-                    _add(tokenizer.encode_token(f'<Cad {name}>'), cs,
-                         'cadence_strength')
-            except Exception:  # noqa: BLE001
-                pass
+    # ── 12. cadence_strength：不在本层接线 ─────────────────
+    # `<Cad>` 由 A1 框架预插入、不在 `_content_ids_for_state()` 的允许集合内，
+    # content_mask 之后加有限偏置仍是 -inf。终止式强弱改由
+    # `planner.plan_structure` 决定段落 cadence。
 
     return applied

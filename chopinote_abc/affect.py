@@ -53,7 +53,11 @@ _EMOTION_TO_PRESET: dict[str, str] = {
 
 @dataclass
 class AffectVector:
-    """八维情感向量, 每维 ∈ [0, 1]."""
+    """八维情感向量, 每维 ∈ [0, 1].
+
+    ``fallbacks`` 记录哪些维度因为上下文不可用而退回中性值 —— 调用方据此
+    判断结果是否可用于决策，而不是把「缺上下文」当成「实测值」。
+    """
     brightness: float = 0.5
     tension: float = 0.5
     stability: float = 0.5
@@ -62,6 +66,7 @@ class AffectVector:
     depth: float = 0.5
     motion: float = 0.5
     closure: float = 0.5
+    fallbacks: list[str] = field(default_factory=list)
 
     def to_list(self) -> list[float]:
         return [getattr(self, d) for d in DIMENSION_NAMES]
@@ -116,6 +121,9 @@ _KEY_BRIGHTNESS: dict[str, float] = {
     'A': 0.72, 'E': 0.78, 'B': 0.85, 'F#': 0.92,
     'C#': 0.08, 'Gb-': 0.08, 'D#': 0.22, 'A#': 0.35,
     'D-': 0.15, 'E-': 0.28, 'A-': 0.22, 'B-': 0.35,
+    # 词表 TONIC_NAMES 用升号名；G# 此前缺失，会落到 .get 默认 0.5 ——
+    # 恰好等于 C 的亮度，等于把 G# 调静默当成 C 调算。
+    'G#': 0.22,
 }
 
 
@@ -132,10 +140,22 @@ class AffectCalculator:
         beat_positions: list[int],           # 每个 note 的 beat position (0-15)
         durations: list[int],                # 每个 note 的 duration (grid units)
         tonic_field: list[float],            # 12-dim 段落级 TonicField
-        tonic_name: str = 'C',               # 主音名
+        tonic_name: str | None = None,       # 主音名；None = 未知
         cadence_type: str | None = None,     # PAC/IAC/HC/DC/PC or None
+        section_depth: float | None = None,  # 段落级 depth；None = 未知
     ) -> AffectVector:
         """对单个 bar 计算全部八维。
+
+        上下文参数全部**显式传入**，不做推断：
+
+        - ``tonic_name`` 未知（None）→ brightness 退回中性 0.5，并记
+          ``fallbacks=['brightness:tonic_name']``；此前签名默认 'C'，
+          会把所有调性静默按 C 调计算。
+        - ``cadence_type`` 为 None → closure 退回中性 0.5，记
+          ``fallbacks=['closure:cadence_type']``（本 bar 没有终止式是常态，
+          不代表上下文缺失）。
+        - ``section_depth`` 未知（None）→ depth 退回中性 0.5，记
+          ``fallbacks=['depth:section_depth']``；此前硬编码 0.5。
 
         Args:
             note_intervals: 该 bar 内的 Note_ON interval 序列
@@ -144,29 +164,48 @@ class AffectCalculator:
             tonic_field:     12-dim 段落级 SSF TonicField
             tonic_name:      主音名 (用于 Brightness)
             cadence_type:    终止式类型 (用于 Closure)
+            section_depth:   段落级 depth, 由 compute_section_depth() 算出
 
         Returns:
-            AffectVector
+            AffectVector（``fallbacks`` 列出退回中性的维度）
         """
+        fallbacks: list[str] = []
+        if tonic_name is None:
+            fallbacks.append('brightness:tonic_name')
+            key_brightness = 0.5
+        else:
+            key_brightness = _calc_key_brightness(tonic_name)
+        if cadence_type is None:
+            fallbacks.append('closure:cadence_type')
+        if section_depth is None:
+            fallbacks.append('depth:section_depth')
+            depth = 0.5
+        else:
+            depth = max(0.0, min(1.0, float(section_depth)))
+
         n = len(note_intervals)
         if n == 0:
             return AffectVector(
-                brightness=_calc_key_brightness(tonic_name),
+                brightness=key_brightness,
                 stability=_calc_tonic_anchoring(tonic_field),
+                depth=depth,
+                closure=AffectCalculator._compute_closure(cadence_type),
+                fallbacks=fallbacks,
             )
 
         return AffectVector(
             brightness=AffectCalculator._compute_brightness(
-                note_intervals, tonic_name),
+                note_intervals, tonic_name, key_brightness),
             tension=AffectCalculator._compute_tension(
                 note_intervals, beat_positions, durations),
             stability=AffectCalculator._compute_stability(tonic_field),
             energy=AffectCalculator._compute_energy(
                 n, beat_positions, durations),
             warmth=AffectCalculator._compute_warmth(note_intervals),
-            depth=0.5,  # needs section-level context, default neutral
+            depth=depth,
             motion=AffectCalculator._compute_motion(note_intervals),
             closure=AffectCalculator._compute_closure(cadence_type),
+            fallbacks=fallbacks,
         )
 
     @staticmethod
@@ -184,9 +223,12 @@ class AffectCalculator:
 
     @staticmethod
     def _compute_brightness(
-        intervals: list[int], tonic_name: str,
+        intervals: list[int], tonic_name: str | None,
+        key_b: float | None = None,
     ) -> float:
-        key_b = _calc_key_brightness(tonic_name)
+        # tonic_name 未知时 key_b 由调用方给定为中性 0.5（见 compute 的 fallback）。
+        if key_b is None:
+            key_b = 0.5 if tonic_name is None else _calc_key_brightness(tonic_name)
         if len(intervals) < 3:
             return key_b
         # mode_ratio: 大三度 vs 小三度比例

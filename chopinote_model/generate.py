@@ -53,6 +53,9 @@ class GenerationParams:
     use_note_on_range: bool = False     # build_note_on_range 音域禁令
     use_dramatic_curve: bool = False    # build_dramatic_curve + apply_dramatic_params
     use_affect_bias: bool = False       # AffectCalculator + apply_affect_bias
+    # 显式的情感目标（AffectVector）。None = 没有目标：A1 规划层用曲式默认，
+    # 采样层仍按每小节实测值计算偏置。不做推断。
+    affect_target: object | None = None
     use_theory_bans: bool = True        # B1 乐理硬约束（平行五/八度、声部交叉、极端跳跃）
     use_range_bans: bool = True         # B1 音域硬约束（GM_INSTRUMENT_RANGES）
     use_motif_transform: bool = False   # MotifTransform 段首动机变形
@@ -1058,9 +1061,16 @@ def _stage3_iterative_generate_impl(
             checkpoint_loss=ckpt_loss,
         )
 
+    # v0.4.4-fix7: modulation_allowance / cadence_strength / harmonic_rhythm
+    # 作用在 A1 规划层（调性变化、终止式、和声节奏），不再是 Stage3 的表面
+    # 偏置。没有显式 affect 目标时全为 None → planner 用曲式默认。
+    _affect_plan = _affect_planning_params(gen_params)
+
     a1 = A1DB(sections=plan_structure(
         seed_tokens, tokenizer, seed_bar_count + max_bars,
-        form, seed_bar_count))
+        form, seed_bar_count,
+        modulation_allowance=_affect_plan['modulation_allowance'],
+        cadence_strength=_affect_plan['cadence_strength']))
     seed_programs: list[int] = []
     for tid in seed_tokens:
         ts = tokenizer.decode_token(tid)
@@ -1073,7 +1083,8 @@ def _stage3_iterative_generate_impl(
         bar_count=seed_bar_count,
         programs=seed_programs,
     )
-    a1.harmony = plan_harmony(a1, seed_tokens, tokenizer)
+    a1.harmony = plan_harmony(a1, seed_tokens, tokenizer,
+                              harmonic_rhythm=_affect_plan['harmonic_rhythm'])
 
     # ── v0.3.2: 乐句层规划 ──
     from chopinote_abc.planner import plan_phrases_for_section
@@ -1142,7 +1153,10 @@ def _stage3_iterative_generate_impl(
         a1.reset_overrides()
         # Structural changes alter section boundaries, so both harmony and
         # phrase plans must be rebuilt before serializing the new framework.
-        a1.harmony = plan_harmony(a1, seed_tokens, tokenizer)
+        # harmonic_rhythm 必须与首次规划一致，否则重试后的和声节奏会漂移。
+        a1.harmony = plan_harmony(
+            a1, seed_tokens, tokenizer,
+            harmonic_rhythm=_affect_plan['harmonic_rhythm'])
         for sec in a1.sections:
             sec.phrases = plan_phrases_for_section(
                 sec.type, sec.bars, sec.cadence)
@@ -1246,9 +1260,24 @@ def _stage3_generate_once(
 
         affect_target = None
         affect_bias_obj = None      # v0.4.2-fix13: 12 参数接线用
+        # harmonic_rhythm 属于 A1 规划层；B 触发 reharmonize 时必须沿用同一个值，
+        # 否则回退后的和声节奏会与已生成的小节脱节。
+        _affect_harmonic_rhythm = _affect_planning_params(
+            gen_params)['harmonic_rhythm']
         if gen_params.use_affect_bias:
             from chopinote_abc.affect import AffectVector
-            affect_target = AffectVector.neutral()
+            # 显式目标优先；没有目标时从中性起步，每小节被实测值替换。
+            affect_target = (getattr(gen_params, 'affect_target', None)
+                             or AffectVector.neutral())
+        # 段落级 depth 的真实素材：本段已完成小节的调性场 / 调性变化数。
+        # 段落切换时重置（见 bar 分支）。
+        _sec_tonic_fields: list = []
+        _sec_key_changes = 0
+        _sec_last_key: str | None = None
+        _sec_bars_done = 0
+        # in_cadence 此前只在「有段落且有终止式」时赋值，首个 bar 若走 affect
+        # 分支会 UnboundLocalError；这里显式初始化。
+        in_cadence = False
 
         motif_dna = None
         if gen_params.use_motif_transform or gen_params.use_motif_guidance:
@@ -1494,7 +1523,8 @@ def _stage3_generate_once(
                         break
                     if fatal == 'reharmonize':
                         new_chords = reharmonize_from_bar(
-                            a1, cumulative_bar_count - 1, seed_bar_count)
+                            a1, cumulative_bar_count - 1, seed_bar_count,
+                            harmonic_rhythm=_affect_harmonic_rhythm)
                         if new_chords:
                             a1.override_harmony(cumulative_bar_count - 1, new_chords)
 
@@ -1567,6 +1597,12 @@ def _stage3_generate_once(
                                 motif_target_tokens = _sec_tokens
                                 motif_position = 0
                         _motif_phase_now = 0
+                        # 段落级 depth 的素材按段累积：换段即重置，否则会把
+                        # 上一段的调性场算进本段的深度。
+                        _sec_tonic_fields = []
+                        _sec_key_changes = 0
+                        _sec_last_key = getattr(current_section, 'key', None)
+                        _sec_bars_done = 0
 
                     if aborted:
                         break
@@ -1648,9 +1684,33 @@ def _stage3_generate_once(
                             # 用本 bar 的音级直方图作为真实调性场。
                             tonic_field = _tonic_field_from_intervals(
                                 intervals, 12)
+                            # 上下文全部来自 A1 Planner / 当前生成状态，
+                            # 不可用时为 None（由 compute 记入 fallbacks）。
+                            # 修复前 tonic_name 默认 'C'、cadence_type 默认 None、
+                            # depth 硬编码 0.5 —— 不同调性被静默按 C 调计算。
+                            _tonic_name, _cad_type, _sec_depth = (
+                                _affect_context_for_bar(
+                                    a1, current_section,
+                                    cumulative_bar_count - 1, in_cadence,
+                                    _sec_tonic_fields, _sec_key_changes,
+                                    _sec_bars_done))
                             vec = AffectCalculator.compute(
-                                intervals, positions, durations, tonic_field)
+                                intervals, positions, durations, tonic_field,
+                                tonic_name=_tonic_name,
+                                cadence_type=_cad_type,
+                                section_depth=_sec_depth)
                             affect_target = vec
+                            # 累积本段真实素材供 compute_section_depth 使用。
+                            _sec_tonic_fields.append(list(tonic_field))
+                            _sec_bars_done += 1
+                            _sec_key = getattr(current_section, 'key', None)
+                            if _sec_last_key is not None and _sec_key != _sec_last_key:
+                                _sec_key_changes += 1
+                            _sec_last_key = _sec_key
+                            if vec.fallbacks and abc_logger:
+                                abc_logger.info(
+                                    'A1', f'affect 上下文缺失，中性回退: '
+                                          f'{vec.fallbacks}')
                         affect_bias_obj = apply_affect_bias(affect_target)
                         temperature *= max(0.5, min(2.0, affect_bias_obj.temperature))
                     except Exception as e:  # noqa: BLE001
@@ -2112,6 +2172,75 @@ def _tonic_field_from_intervals(intervals: list[int],
     if peak <= 0:
         return [0.5] * dim
     return [c / peak for c in counts]
+
+
+def _affect_planning_params(gen_params) -> dict:
+    """从显式 affect 目标取 A1 规划层参数。
+
+    ``modulation_allowance`` / ``cadence_strength`` / ``harmonic_rhythm`` 作用在
+    A1 Planner（调性变化、终止式、和声节奏），**不是** Stage3 采样偏置：
+    `<Tonic>` / `<Cad>` 由框架预插入、不在 `_content_ids_for_state()` 的允许
+    集合内，content_mask 之后加有限偏置仍是 -inf。
+
+    没有显式目标（``use_affect_bias`` 关或 ``affect_target`` 为 None）时全部
+    返回 None → planner 用曲式默认，不改变既有规划结果。
+    """
+    none = {'modulation_allowance': None, 'cadence_strength': None,
+            'harmonic_rhythm': None}
+    if gen_params is None or not getattr(gen_params, 'use_affect_bias', False):
+        return none
+    target = getattr(gen_params, 'affect_target', None)
+    if target is None:
+        return none
+    from chopinote_abc.decision import apply_affect_bias
+    bias = apply_affect_bias(target)
+    return {
+        'modulation_allowance': float(bias.modulation_allowance),
+        'cadence_strength': float(bias.cadence_strength),
+        'harmonic_rhythm': float(bias.harmonic_rhythm),
+    }
+
+
+def _affect_context_for_bar(a1, current_section, global_bar: int,
+                            in_cadence: bool,
+                            section_tonic_fields: list,
+                            section_key_changes: int,
+                            section_bars_done: int):
+    """AffectCalculator 的上下文，全部取自 A1 Planner 与当前生成状态。
+
+    返回 ``(tonic_name, cadence_type, section_depth)``，不可用时为 None ——
+    由 ``AffectCalculator.compute`` 记入 ``fallbacks``，这里不做任何推断：
+
+    - ``tonic_name``：当前段规划调性；没有段落 → None（此前默认 'C'，会把
+      所有调性静默按 C 调算）。
+    - ``cadence_type``：仅当本小节处于终止区时取该小节的生效终止式
+      （``a1.cadence_markers`` 优先，与 ``build_framework`` 同源）；非终止区
+      → None（closure 退回中性并标记）。
+    - ``section_depth``：由本段已完成小节的真实调性场经
+      ``compute_section_depth`` 算出；本段还没有已完成小节 → None（此前
+      硬编码 0.5）。
+    """
+    from chopinote_abc.affect import AffectCalculator
+
+    tonic_name = getattr(current_section, 'key', None) if current_section else None
+
+    cadence_type = None
+    if current_section is not None and in_cadence:
+        effective = current_section.cadence
+        markers = getattr(a1, 'cadence_markers', None) if a1 is not None else None
+        if markers:
+            effective = markers.get(global_bar, effective)
+        if effective and effective != 'none':
+            cadence_type = effective
+
+    section_depth = None
+    if section_tonic_fields:
+        section_depth = AffectCalculator.compute_section_depth(
+            list(section_tonic_fields),
+            n_tonic_changes=int(section_key_changes),
+            n_bars=max(1, int(section_bars_done)))
+
+    return tonic_name, cadence_type, section_depth
 
 
 def _content_ids_for_state(tokenizer, state: str) -> set[int]:
