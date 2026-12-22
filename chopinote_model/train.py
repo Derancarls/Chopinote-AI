@@ -1485,7 +1485,6 @@ class Trainer:
 
         # ── 音符密度过滤：同 Position > max 个 note → mask 整 bar ─
         if note_type_idx >= 0 and cfg.max_notes_per_position > 0:
-            note_ids_flat = input_ids.view(-1)
             # v0.4.2-fix34: 一次性搬到 CPU，避免 2×B×T 次 device→host 同步。
             #
             # 原实现每个 (b, t) 都调 `input_ids[b,t].item()` 与
@@ -1494,41 +1493,68 @@ class Trainer:
             # 这正是本项目在 v0.4.2-fix25 里消除过的反模式，这里漏掉了。
             _ids_cpu = input_ids.detach().cpu().tolist()
             _types_cpu = type_seq.detach().cpu().tolist()
+            _seq_cpu = (
+                seq_ids.detach().cpu().tolist()
+                if seq_ids is not None
+                else [[0] * T for _ in range(B)]
+            )
             for b in range(B):
-                bar_start = 0
-                pos_note_counts = {}  # position -> count of consecutive note tokens
-                current_pos = -1
-                bar_boundaries = []
                 _row_ids = _ids_cpu[b]
                 _row_types = _types_cpu[b]
+                _row_seq = _seq_cpu[b]
+                # v0.4.4-fix16: 逐序列独立统计，**状态不得跨 seq_ids 泄漏**。
+                #
+                # 旧实现在整个 batch 行上累积 `bar_boundaries` 与
+                # `pos_note_counts`。packed chunk 里后一条序列的 `<Position>`
+                # 会 `clear()` 掉前一条序列的计数 —— 于是前一条序列的密集
+                # 小节**应 mask 却没 mask**（同一份数据不 packing 时会被过滤，
+                # packing 后不会）。
+                #
+                # 跨序列污染 Header 的路径（mask 范围越界到下一条序列）在真实
+                # packing 下不可达：每条序列都以 BOS+`<Bar>` 开头，dense 判定
+                # 的 bar 区间总落在自己序列内。但计数被 clear 是真实缺陷，
+                # 因此这里按 seq_id 分组，各自重置。
+                by_seq: dict = {}
                 for t in range(T):
-                    tid = _row_ids[t]
-                    ltype = _row_types[t]
-                    if tid == self.model_config.bar_token_id:
-                        bar_boundaries.append(t)
-                    if ltype == pos_type_idx:
-                        pos_note_counts.clear()
-                        current_pos = t
-                    elif ltype == note_type_idx and current_pos >= 0:
-                        cnt = pos_note_counts.get(current_pos, 0) + 1
-                        pos_note_counts[current_pos] = cnt
-                # Mask bars where any position has > max_notes_per_position notes
-                bar_boundaries.append(T)  # end marker
-                for i in range(len(bar_boundaries) - 1):
-                    b_start = bar_boundaries[i]
-                    b_end = bar_boundaries[i + 1]
-                    too_dense = any(
-                        pos >= b_start and pos < b_end and cnt > cfg.max_notes_per_position
-                        for pos, cnt in pos_note_counts.items()
-                    )
-                    if too_dense:
-                        for t in range(b_start, b_end):
-                            idx = b * T + t
-                            weights[idx] = 0.0  # mask out entire bar
-                        if i == 0 and (b_end - b_start) > 0:
+                    sid = _row_seq[t]
+                    if sid < 0:
+                        continue        # padding
+                    by_seq.setdefault(sid, []).append(t)
+
+                for sid, positions in by_seq.items():
+                    pos_note_counts: dict = {}
+                    current_pos = -1
+                    bar_boundaries: list = []
+                    for t in positions:
+                        tid = _row_ids[t]
+                        ltype = _row_types[t]
+                        if tid == self.model_config.bar_token_id:
+                            bar_boundaries.append(t)
+                        if ltype == pos_type_idx:
+                            pos_note_counts.clear()
+                            current_pos = t
+                        elif ltype == note_type_idx and current_pos >= 0:
+                            cnt = pos_note_counts.get(current_pos, 0) + 1
+                            pos_note_counts[current_pos] = cnt
+                    if not bar_boundaries:
+                        continue
+                    # 结束标记：序列内最后一个 bar 到该序列末尾
+                    bar_boundaries.append(positions[-1] + 1)
+                    for i in range(len(bar_boundaries) - 1):
+                        b_start = bar_boundaries[i]
+                        b_end = bar_boundaries[i + 1]
+                        too_dense = any(
+                            b_start <= pos < b_end
+                            and cnt > cfg.max_notes_per_position
+                            for pos, cnt in pos_note_counts.items()
+                        )
+                        if too_dense:
+                            for t in range(b_start, b_end):
+                                weights[b * T + t] = 0.0
                             logger.debug(
-                                f'{prefix}B{b} bar {i}: masked '
-                                f'(>={cfg.max_notes_per_position} notes/pos)')
+                                '%sB%d seq=%d bar %d: masked '
+                                '(>%d notes/pos)', prefix, b, sid, i,
+                                cfg.max_notes_per_position)
 
         per_token = per_token * weights
         n_valid = (valid_mask & (weights > 0)).sum()
