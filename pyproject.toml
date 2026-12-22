@@ -48,4 +48,5 @@ markers = [
     "cuda: requires a CUDA device",
     "slow: long-running test",
     "music21: requires music21 (skipped on bare-Python contract runs)",
+    "cpu_smoke: CPU-only end-to-end pipeline smoke test (no GPU, no network, no real dataset)",
 ]

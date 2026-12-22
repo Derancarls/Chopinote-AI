@@ -116,7 +116,12 @@ def key_to_tonic(key_name: str | None) -> int | None:
 
 
 def check_parallel_fifths_score(score) -> list[Violation]:
-    """平行五度（相邻小节同两声部都是纯五度）。"""
+    """平行五度（相邻小节同两声部都是纯五度）。
+
+    v0.4.4-fix17: 旧实现每对声部找到**第一处**就 ``break``，计数上限等于
+    声部对数 —— 再除以 ``total_bars`` 归一化后，32 小节全平行五度与只有
+    1 处违规得到同样的 ``per_100_bars``。现在逐小节计数。
+    """
     voices = separate_voices(score)
     voice_ids = sorted(voices.keys())
     violations = []
@@ -136,7 +141,6 @@ def check_parallel_fifths_score(score) -> list[Violation]:
                         violations.append(Violation(
                             "parallel_fifth", m.number, voice_ids[i],
                             "warning", "平行五度"))
-                        break
                     prev_is_fifth = is_fifth
                 else:
                     prev_is_fifth = False
@@ -144,7 +148,11 @@ def check_parallel_fifths_score(score) -> list[Violation]:
 
 
 def check_parallel_octaves_score(score) -> list[Violation]:
-    """平行八度。"""
+    """平行八度。
+
+    v0.4.4-fix17: 同 ``check_parallel_fifths_score`` —— 去掉每对声部的
+    ``break``，逐小节计数。
+    """
     voices = separate_voices(score)
     voice_ids = sorted(voices.keys())
     violations = []
@@ -164,7 +172,6 @@ def check_parallel_octaves_score(score) -> list[Violation]:
                         violations.append(Violation(
                             "parallel_octave", m.number, voice_ids[i],
                             "warning", "平行八度"))
-                        break
                     prev_is_octave = is_octave
                 else:
                     prev_is_octave = False

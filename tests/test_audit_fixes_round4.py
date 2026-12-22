@@ -767,9 +767,20 @@ def test_minor_key_signature_resolves_to_relative_minor():
 
     tk = REMITokenizer()
     conv = MusicXMLToREMI()
-    path = '/home/dsh-app/1/.deps/music21/corpus/cpebach/h186.mxl'
-    if not Path(path).exists():
-        pytest.skip('music21 corpus 不可用')
+    # v0.4.4-fix17: 旧实现硬编码 `/home/dsh-app/1/.deps/music21/corpus/...`
+    # 绝对路径，CI runner 上必然不存在 → 这个 v0.4.2 调号解析 bug 的回归
+    # 防线在 CI 里**永远被 skip**，本地因 .deps 存在才跑，45 skip 的数字
+    # 掩盖了它。改为通过 music21 的 corpus API 定位，不依赖机器布局。
+    from music21 import corpus as m21_corpus
+
+    try:
+        candidates = list(m21_corpus.getComposer('cpebach'))
+    except Exception:  # noqa: BLE001
+        candidates = []
+    path = next((str(p) for p in candidates
+                 if Path(str(p)).name == 'h186.mxl'), None)
+    if path is None or not Path(path).exists():
+        pytest.skip('music21 corpus 未包含 cpebach/h186.mxl')
 
     toks = conv.convert(path)
     tonics = [tk.decode_token(t) for t in toks

@@ -14,7 +14,18 @@ from __future__ import annotations
 
 # ── 版本 ──────────────────────────────────────────────────────
 BENCHMARK_VERSION = "v1.1"
-METRICS_VERSION = "3"
+# v0.4.4-fix17: 从 "3" 递增到 "4"。
+#
+# 自 METRICS_VERSION 定为 "3"（62b3d39）以来，下列提交都改变了指标的可观测
+# 行为，而版本号没有跟着动 —— 结果是 meta 三元组完全相同的两份报告，L5 数字
+# 的含义可能不同：
+#   9301ce7 (fix5)  L5 参考续写从「顺序取模」改为「按 seed_id 严格配对」
+#   1f83cf0 (fix8)  平行五度负样本从「实测 0 违规」改为真正制造违规
+#   0af6185 (fix9)  judge validate 的 seed/continuation 不再重叠
+#   7bda35c (fix10) protocol 拒绝 outputs/ 内的符号链接目录
+# 按本文件自己的冻结规则（"METRICS_VERSION 变化，表示指标实现或定义有改动"），
+# 这些都必须递增。
+METRICS_VERSION = "4"
 REPORT_SCHEMA_VERSION = "3"
 
 # ── 续写任务协议常量（v1 固定，不随模型变化）────────────────────
