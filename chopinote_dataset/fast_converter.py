@@ -549,6 +549,11 @@ class FastMIDIToREMI:
 
         单 sub / 单手位置: pitch-rank fallback → V0>V1>V2>V3。
         单音 → V0。
+
+        v0.4.4-fix15: 分组 key 必须是 **(prog, sub)** 而非单独的 sub ——
+        `program_counts` 按 program 独立计数 sub，Piano track0 与 Violin
+        track0 都是 sub=0，只按 sub 分组会把不同乐器混成同一 part。
+        输出仍是全曲统一 SATB（Voice 语义不变）。
         """
         for pos, notes in pos_notes.items():
             if len(notes) <= 1:
@@ -560,10 +565,10 @@ class FastMIDIToREMI:
                 pos_notes[pos] = new_notes
                 continue
 
-            # 按 sub 分组
-            sub_groups: dict[int, list] = {}
+            # 按 (prog, sub) 分组 —— 乐器身份必须参与分组
+            sub_groups: dict = {}
             for n in notes:
-                sub_groups.setdefault(n[1], []).append(n)
+                sub_groups.setdefault((n[0], n[1]), []).append(n)
 
             if len(sub_groups) >= 2:
                 # ── 多手: hand-based split ─────────────────────

@@ -215,48 +215,55 @@ class _BaseREMI:
         """
         from collections import defaultdict
 
-        # ── 收集: (measure, pos) → [(idx, sub, pitch), ...]
+        # ── 收集: (measure, pos) → [(idx, part_key, pitch), ...]
+        #
+        # v0.4.4-fix15: 分组 key 必须是 **(prog, sub)** 而非单独的 sub。
+        #
+        # `part_program_map` 按 program **独立**计数 sub（`program_counts`），
+        # 因此 Piano part0 与 Violin part0 都是 sub=0。旧实现只用 sub 作 key，
+        # 不同乐器的同号 sub 被当成同一个 part 混在一起，再按音高排序分配
+        # SATB —— 乐器身份丢失，声部归属错乱。
         pos_groups: dict = defaultdict(list)
         for i, item in enumerate(merged):
             if item[5] not in ('n', 'g'):
                 continue
             _m, _pos, _prog, _sub, _pri, kind, data = item
             pitch = data[0] if kind == 'n' else data[1]
-            pos_groups[(_m, _pos)].append((i, _sub, pitch))
+            pos_groups[(_m, _pos)].append((i, (_prog, _sub), pitch))
 
-        # ── 每个 sub 的整体音区，用于判断它扮演高音手还是低音手 ──
+        # ── 每个 part 的整体音区，用于判断它扮演高音手还是低音手 ──
         #
         # v0.4.2-fix7: `sub` 是「同一 program 内第几个 part」（见
         # part_program_map 的构造），对标准钢琴双谱表恰好是 0=右手、
         # 1=左手，但对单谱表、多轨、单手片段并不成立。所以左右手不能
-        # 由 sub 的编号直接定，要看该 sub 在这场曲子里的整体音区：
-        # 音区更高的 sub 扮演右手，更低的扮演左手。
+        # 由 sub 的编号直接定，要看该 part 在这场曲子里的整体音区：
+        # 音区更高的 part 扮演右手，更低的扮演左手。
         #
         # 旧实现把「单音位置」一律塞进 V0，导致只有左手低音的位置被标成
         # 女高音，手信息完全丢失；单 sub 低音和弦也按音高 rank 占满
         # V0/V1/V2，同样是错的。
         sub_pitches: dict = defaultdict(list)
         for notes in pos_groups.values():
-            for _i, sub, pitch in notes:
-                sub_pitches[sub].append(pitch)
+            for _i, part_key, pitch in notes:
+                sub_pitches[part_key].append(pitch)
         sub_median = {s: sorted(ps)[len(ps) // 2] for s, ps in sub_pitches.items()}
-        # 只有 1 个 sub 时无所谓手别，按「音区相对中场」判断高低。
+        # 只有 1 个 part 时无所谓手别，按「音区相对中场」判断高低。
         if len(sub_median) >= 2:
             hi_sub = max(sub_median, key=lambda s: sub_median[s])
             lo_sub = min(sub_median, key=lambda s: sub_median[s])
         else:
-            hi_sub = lo_sub = next(iter(sub_median), 0)
+            hi_sub = lo_sub = next(iter(sub_median), (0, 0))
 
-        def _is_high_hand(sub: int, pitch: int) -> bool:
-            """该 (sub, pitch) 是否属于高音手。"""
+        def _is_high_hand(part_key, pitch: int) -> bool:
+            """该 (part_key, pitch) 是否属于高音手。"""
             if len(sub_median) >= 2:
-                if sub == hi_sub:
+                if part_key == hi_sub:
                     return True
-                if sub == lo_sub:
+                if part_key == lo_sub:
                     return False
-                # 中间 sub: 与高音手中位数比较
+                # 中间 part: 与高音手中位数比较
                 return pitch >= sub_median[hi_sub] - 12
-            # 单 sub: 用绝对音高判断（中央 C 及以上算高音区）
+            # 单 part: 用绝对音高判断（中央 C 及以上算高音区）
             return pitch >= 60
 
         # ── 逐位置分配声部 ──
@@ -265,24 +272,25 @@ class _BaseREMI:
 
             if n <= 1:
                 # 单音：按手别归位，高音手→V0，低音手→V3。
-                i, _sub, pitch = notes[0]
-                voice = 0 if _is_high_hand(_sub, pitch) else 3
+                i, part_key, pitch = notes[0]
+                voice = 0 if _is_high_hand(part_key, pitch) else 3
                 item = merged[i]
                 merged[i] = (item[0], item[1], item[2], voice, item[4], item[5], item[6])
                 continue
 
-            # 按 sub 分组
-            sub_groups: dict[int, list] = {}
-            for (i, _sub, pitch) in notes:
-                sub_groups.setdefault(_sub, []).append((i, pitch))
+            # 按 part_key = (prog, sub) 分组（v0.4.4-fix15：不能只按 sub，
+            # 否则不同乐物的同号 sub 会被合并）
+            sub_groups: dict = {}
+            for (i, part_key, pitch) in notes:
+                sub_groups.setdefault(part_key, []).append((i, pitch))
 
             if len(sub_groups) >= 2:
-                # ── 多 sub: hand-based split ──
+                # ── 多 part: hand-based split ──
                 sub_avg = {s: sum(p for _, p in g) / len(g)
                            for s, g in sub_groups.items()}
                 sorted_subs = sorted(sub_avg, key=lambda s: sub_avg[s], reverse=True)
-                right_sub = sorted_subs[0]   # 高音 sub → V0+V1
-                left_sub = sorted_subs[-1]   # 低音 sub → V2+V3
+                right_sub = sorted_subs[0]   # 高音 part → V0+V1
+                left_sub = sorted_subs[-1]   # 低音 part → V2+V3
 
                 right_indices = sorted(sub_groups[right_sub],
                                        key=lambda x: x[1], reverse=True)
@@ -299,7 +307,7 @@ class _BaseREMI:
                 for idx, _ in left_indices[1:]:
                     _set_voice(merged, idx, 2)
 
-                # 中间额外 sub: 按音高就近分配
+                # 中间额外 part: 按音高就近分配
                 for s in sorted_subs[1:-1]:
                     for idx, pitch in sub_groups[s]:
                         if pitch >= sub_avg[right_sub] - 12:
@@ -307,7 +315,7 @@ class _BaseREMI:
                         else:
                             _set_voice(merged, idx, 2)
             else:
-                # ── 单 sub: pitch-rank，但整体定位到该手的声部区 ──
+                # ── 单 part: pitch-rank，但整体定位到该手的声部区 ──
                 #
                 # v0.4.2-fix7: 旧实现无条件 v = rank，于是一个只出现在
                 # 低音区的左手和弦（C3-E3-G3）会占满 V0/V1/V2，把「女高音」
@@ -326,7 +334,7 @@ class _BaseREMI:
                 # 低音手内部：最低音应拿 V3，所以从低往高排
                 if not group_high:
                     sorted_notes = list(reversed(sorted_notes))
-                for rank, (i, _sub, pitch) in enumerate(sorted_notes):
+                for rank, (i, part_key, pitch) in enumerate(sorted_notes):
                     v = slots[0] if rank == 0 else slots[1]
                     _set_voice(merged, i, v)
 
