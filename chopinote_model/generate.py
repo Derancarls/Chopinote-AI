@@ -553,14 +553,95 @@ def _build_inference_conditioning(
 
     bar_count = max(bar_ids) + 1
 
+    # bar 号 → 该 bar 首个 token 的下标（`<Bar>` 自身）。seed 段落条件按
+    # token 位置取值，需要这个映射。
+    _bar_first_token: dict[int, int] = {}
+    for _i, _b in enumerate(bar_ids):
+        _bar_first_token.setdefault(_b, _i)
+
+    def _first_token_of_bar(b: int):
+        return _bar_first_token.get(b)
+
+    # ── Seed 段 Section 标注（v0.4.4-fix14）──────────────────────
+    #
+    # `_section_info` 旧实现对 seed 区恒返回 (0, 0, min(bar_idx, max))：
+    # 训练侧 dataset 用真实 sec 标注产出 section_ids / section_types /
+    # measure_in_section，推理侧 seed 区却全是 0 —— 模型训练时见过真实段落
+    # 条件，推理时整个 seed 被当成「无 Section」。而 `seed_annotation['sec']`
+    # 早已用与训练侧同源的 `structure_annotator._analyze_tokens` 算好标注，
+    # 只是此前只被 func 通道使用。
+    #
+    # 这里复用该标注，用 dataset 的同一套展开函数生成 per-bar 条件，不重复
+    # 实现 Section 分析算法。
+    #
+    # ## ID namespace
+    #
+    # 训练侧的 section_id 是「段落序号（1-based）」，生成区是「A1 段序号 + 1」，
+    # 两者都从 1 开始 —— 直接混用会让 `same_instance` 把 seed 第 1 段与生成区
+    # 第 1 段判成同一实例（sec_bias 的 α 项），破坏 same-instance bias。
+    # 因此生成区的 ID 从 seed 段数之后接着编，保持全局唯一。
+    # seed 段的 per-token 段落条件（v0.4.4-fix14）。
+    #
+    # 必须**逐 token** 映射，不能按 bar 查表：标注是 per-token 的
+    # （`structure_annotator` 产出），段首 token 可能落在某个 bar 的中间
+    # （`<Bar>` 之后、首个内容 token 之前），按 bar 取值会在段边界上差
+    # 一两个 token —— 训练侧 `dataset` 是逐 token 的，推理侧必须同样逐 token。
+    seed_sec_per_token: dict[int, tuple[int, int, int]] = {}
+    n_seed_sections = 0
+    if seed_annotation and seed_bar_count > 0:
+        _sec_ann = seed_annotation.get('sec') or {}
+        if _sec_ann:
+            try:
+                from chopinote_model.dataset import (
+                    _compute_measure_in_section,
+                    _expand_section_arrays,
+                )
+                # 标注只覆盖 seed 前缀（`annotate_seed_tokens` 对 seed tokens
+                # 算），长度是 `len(sec['section_ids'])`，不是含生成区的 `n`。
+                # `_expand_section_arrays` 会校验长度一致，因此必须按标注自身
+                # 的长度展开。
+                _ann_len = len(_sec_ann.get('section_ids') or [])
+                if _ann_len == 0:
+                    raise ValueError('seed sec 标注缺少 per-token section_ids')
+                _ids_t, _types_t = _expand_section_arrays(
+                    _sec_ann, _ann_len, 0, _ann_len)
+                _ms_full = _compute_measure_in_section(
+                    tokens[:_ann_len], _sec_ann)
+                _max_ms = model.config.max_measures_in_section
+                for i in range(_ann_len):
+                    seed_sec_per_token[i] = (
+                        int(_ids_t[i]),
+                        int(_types_t[i]),
+                        min(max(_ms_full[i], 0), _max_ms),
+                    )
+                # seed 段数 = 标注里的最大 section_id（1-based 段落序号）
+                n_seed_sections = max(
+                    (v[0] for v in seed_sec_per_token.values()), default=0)
+            except Exception as e:  # noqa: BLE001
+                # 不静默吞掉：失败会让 seed 段落条件退化成 0，与旧行为一致
+                # 但必须可见。
+                logger.warning(
+                    'seed 段落条件展开失败，seed 区退化为无 Section: %r', e)
+                seed_sec_per_token = {}
+                n_seed_sections = 0
+
     def _section_info(bar_idx: int) -> tuple[int, int, int]:
+        """按 **bar** 取段落条件（生成区用；seed 区走 per-token 映射）。"""
         if bar_idx < seed_bar_count or not getattr(a1, 'sections', None):
             return 0, 0, min(bar_idx, model.config.max_measures_in_section)
         relative_bar = bar_idx - seed_bar_count
         for sec_idx, sec in enumerate(a1.sections):
             if sec.start_bar <= relative_bar < sec.start_bar + sec.bars:
+                # ID 从 seed 段数之后接着编，避免与 seed 段撞 same_instance。
+                # 上界保护：section_embedding 只有 max_sections+1 行，
+                # 超界会索引越界 —— 超出的段落退化到 NO_SECTION_ID。
+                sid = n_seed_sections + sec_idx + 1
+                if sid > model.config.max_sections:
+                    return (0, 0,
+                            min(relative_bar - sec.start_bar,
+                                model.config.max_measures_in_section))
                 return (
-                    sec_idx + 1,
+                    sid,
                     _SECTION_TYPE_IDS.get(sec.type, 0),
                     min(
                         relative_bar - sec.start_bar,
@@ -570,6 +651,12 @@ def _build_inference_conditioning(
         return 0, 0, min(relative_bar, model.config.max_measures_in_section)
 
     section_info = [_section_info(b) for b in range(bar_count)]
+    _max_sid = max((s[0] for s in section_info), default=0)
+    if _max_sid > model.config.max_sections:
+        logger.warning(
+            'section_id 最大值 %d 超过 max_sections=%d，超界段落已退化为 '
+            'NO_SECTION_ID（same-instance bias 对这些段落不生效）',
+            _max_sid, model.config.max_sections)
     note_intervals = _bar_note_intervals(tokens, tokenizer)
 
     # ── Seed 标注（v0.4.1）：与训练侧同源 ─────────────────────────
@@ -870,14 +957,28 @@ def _build_inference_conditioning(
             dtype=torch.float32, device=device,
         )
 
+    # ── section 三通道（v0.4.4-fix14）────────────────────────────
+    #
+    # seed 区走 **per-token** 标注映射（与训练侧 `dataset` 逐 token 同源）；
+    # 生成区走 A1 段落规划（按 bar）。旧实现对 seed 区恒用 `_section_info`
+    # 的 (0, 0, min(bar_idx, max))，整个 seed 被当成「无 Section」。
+    def _sec_channel(i: int, col: int) -> int:
+        if bar_ids[i] < seed_bar_count:
+            hit = seed_sec_per_token.get(i)
+            return hit[col] if hit is not None else 0
+        return section_info[bar_ids[i]][col]
+
     return {
         'measure_ids': torch.tensor(bar_ids, dtype=torch.long, device=device),
         'section_ids': torch.tensor(
-            [section_info[b][0] for b in bar_ids], dtype=torch.long, device=device),
+            [_sec_channel(i, 0) for i in range(n)],
+            dtype=torch.long, device=device),
         'section_types': torch.tensor(
-            [section_info[b][1] for b in bar_ids], dtype=torch.long, device=device),
+            [_sec_channel(i, 1) for i in range(n)],
+            dtype=torch.long, device=device),
         'measure_in_section_ids': torch.tensor(
-            [section_info[b][2] for b in bar_ids], dtype=torch.long, device=device),
+            [_sec_channel(i, 2) for i in range(n)],
+            dtype=torch.long, device=device),
         'voice_count_ids': torch.tensor(voice_counts, dtype=torch.long, device=device),
         'voice_ids': voice_ids,
         'position_ids': torch.tensor(position_vals, dtype=torch.long, device=device),
