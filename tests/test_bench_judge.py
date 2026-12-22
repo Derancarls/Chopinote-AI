@@ -221,17 +221,19 @@ def _make_score(pitches=(60, 64, 67, 72)):
     return Score(measures=[m])
 
 
-def _make_two_voice_score(base=60):
-    """两声部 × 4 小节，各小节音程都不是纯五度（原谱无平行五度）。
+def _make_two_voice_score(base=60, n_bars=12):
+    """两声部 × n_bars 小节，各小节音程都不是纯五度（原谱无平行五度）。
 
-    ``corrupt_parallel_fifths`` 需要至少两个声部、连续两小节都有音。
+    ``corrupt_parallel_fifths`` 需要至少两个声部、连续两小节都有音；
+    ``_split_abc`` 需要多于 4 小节才有有效 continuation，故默认 12 小节。
     """
     from chopinote_bench.ir import Measure, Note, Score
 
     # (低音声部, 高音声部)：相邻小节的位移方向一致，但音程不是 7
     pairs = ((0, 4), (2, 5), (4, 7), (5, 9))
     measures = []
-    for i, (lo, hi) in enumerate(pairs, start=1):
+    for i in range(1, n_bars + 1):
+        lo, hi = pairs[(i - 1) % len(pairs)]
         m = Measure(number=i, time_signature=(4, 4),
                     key_signature="C_major", key_fifths=0, mode="major")
         for voice, pitch in ((1, base + lo), (2, base + hi)):
@@ -302,7 +304,7 @@ def test_validate_judge_with_fake_client():
                                        "model": "m",
                                        "api_key_env": "X"}]},
                        client_factory=lambda _p: fake)
-    # 两声部 Score：三种破坏器都能构造出有效负样本
+    # 两声部、>4 小节：三种破坏器都能构造，且切分有有效 continuation
     refs = [_make_two_voice_score(), _make_two_voice_score(base=62)]
     out = V.validate_judge(pool, refs, sample_size=2,
                            thresholds={"control_accuracy": 0.0,
@@ -310,8 +312,25 @@ def test_validate_judge_with_fake_client():
     assert out["available"] is True
     assert out["n_control_pairs"] == 6
     assert out["skipped_corruptions"] == []
+    assert out["skipped_splits"] == []
     assert out["control_accuracy"] is not None
     assert out["threshold_passed"] is True
+
+
+def _make_single_voice_long_score(n_bars=12):
+    """单声部 × n_bars 小节（>4 小节，切分有效；但无法构造平行五度）。"""
+    from chopinote_bench.ir import Measure, Note, Score
+
+    measures = []
+    for i in range(1, n_bars + 1):
+        m = Measure(number=i, time_signature=(4, 4),
+                    key_signature="C_major", key_fifths=0, mode="major")
+        m.notes.append(Note(pitch=60 + (i % 5), onset=0.0, duration=1.0,
+                            duration_ticks=480, velocity=64, voice=2,
+                            staff=1, is_rest=False, is_tie_start=False,
+                            is_tie_stop=False))
+        measures.append(m)
+    return Score(measures=measures)
 
 
 @pytest.mark.music21
@@ -322,10 +341,12 @@ def test_validate_judge_records_skipped_corruption():
                                        "model": "m",
                                        "api_key_env": "X"}]},
                        client_factory=lambda _p: fake)
-    out = V.validate_judge(pool, [_make_score(), _make_score()], sample_size=2,
+    refs = [_make_single_voice_long_score(), _make_single_voice_long_score()]
+    out = V.validate_judge(pool, refs, sample_size=2,
                            thresholds={"control_accuracy": 0.0,
                                        "swap_consistency": 0.0})
     assert out["available"] is True
+    assert out["skipped_splits"] == []
     # 每个 ref 只有 random_pitch / truncate 两种可构造 → 4 对
     assert out["n_control_pairs"] == 4
     skipped = out["skipped_corruptions"]

@@ -51,11 +51,15 @@ def _score(measures_spec):
     return Score(measures=measures)
 
 
-def _two_voice(base=60):
-    """两声部 × 4 小节：相邻小节同向上行，但音程都不是纯五度。"""
+def _two_voice(base=60, n_bars=12):
+    """两声部 × n_bars 小节：相邻小节同向上行，但音程都不是纯五度。
+
+    默认 12 小节：``_split_abc`` 需要多于 4 小节才有有效 continuation。
+    """
     pairs = ((0, 4), (2, 5), (4, 7), (5, 9))   # 音程 4/3/3/4，均非 7
-    return _score([(i, [(base + lo, 1), (base + hi, 2)])
-                   for i, (lo, hi) in enumerate(pairs, start=1)])
+    return _score([(i, [(base + pairs[(i - 1) % 4][0], 1),
+                        (base + pairs[(i - 1) % 4][1], 2)])
+                   for i in range(1, n_bars + 1)])
 
 
 def _all_pitches(score):
@@ -284,7 +288,8 @@ def test_validate_judge_skips_unconstructible_and_reports():
         {"providers": [{"name": "fake", "base_url": "x", "model": "m",
                         "api_key_env": "X"}]},
         client_factory=lambda _p: fake)
-    single = _score([(1, [(60, 2), (62, 2)]), (2, [(64, 2), (65, 2)])])
+    # 单声部、>4 小节：切分有效，但无法构造平行五度
+    single = _score([(i, [(60 + (i % 5), 2)]) for i in range(1, 13)])
     out = V.validate_judge(pool, [single, single], sample_size=2,
                            thresholds={"control_accuracy": 0.0,
                                        "swap_consistency": 0.0})
