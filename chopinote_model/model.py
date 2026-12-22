@@ -365,13 +365,24 @@ class TransformerBlock(nn.Module):
 
 
 class SectionPredictionHead(nn.Module):
-    """段落属性预测头（双任务训练的辅助任务）。不预测段落长度（causal 架构下无法看到未来）。"""
+    """段落属性预测头（双任务训练的辅助任务）。不预测段落长度（causal 架构下无法看到未来）。
+
+    ``key_head`` 预测**离散调性**（``config.n_key_classes`` 类：0=未知 + 12 主音），
+    监督目标是 dataset 的 ``sec_keys_target``，用 CE 分类。
+
+    历史上它输出 ``ssf_dim``（36）维并对 ``ssf_fields`` 做 MSE 回归 —— 那是
+    ``ssf_reconstruction_head`` 的职责：两个 Head 的 target 完全相同、在同一个
+    hidden state 上重复优化同一目标，而真正为 key 准备的 ``sec_keys_target``
+    从未被使用。改为分类后两者职责正交：
+      - ``key_head``               → 调性/调式环境（离散，TonicField Prediction）
+      - ``ssf_reconstruction_head`` → 局部/拍级和声状态（连续，Local/Beat Harmony）
+    """
 
     def __init__(self, config: ModelConfig):
         super().__init__()
         self.d_model = config.d_model
-        # 主音预测 (12-dim SSF TonicField regression)
-        self.key_head = nn.Linear(config.d_model, config.ssf_dim)
+        # 调性分类（0=未知 + 12 主音），CE 监督，target = sec_keys_target
+        self.key_head = nn.Linear(config.d_model, config.n_key_classes)
         # 段落类型预测
         self.type_head = nn.Linear(config.d_model, config.n_section_types + 1)
 

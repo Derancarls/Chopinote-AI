@@ -470,11 +470,14 @@ def test_circular_ssf_loss_rotates_per_granularity():
 
     GPT P2-2：36 维 = Tonic[0:12] + Local[12:24] + Beat[24:36]。
     整体 roll 会把 Tonic 尾部移进 Local 开头，数学语义不成立。
+
+    v0.4.4-fix11：实现抽到 `_ssf_reconstruction_loss`（config 形参），
+    分组 roll 的语义不变。
     """
     from pathlib import Path
     src = (Path(__file__).resolve().parent.parent
            / 'chopinote_model' / 'train.py').read_text(encoding='utf-8')
-    assert 'n_groups = model.config.ssf_dim // 12' in src, (
+    assert 'n_groups = config.ssf_dim // 12' in src, (
         '未按粒度分组')
     assert "torch.roll(tgt_g" in src, "未对分组后的 target roll"
     # 不应再对完整 36 维 roll

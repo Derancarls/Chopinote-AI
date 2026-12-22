@@ -196,7 +196,7 @@ class TestForwardSection:
         assert logits.shape == (B, T, model.config.vocab_size)
         assert 'key' in sec_head
         assert 'type' in sec_head
-        assert sec_head['key'].shape == (B, T, model.config.ssf_dim)
+        assert sec_head['key'].shape == (B, T, model.config.n_key_classes)
         assert sec_head['type'].shape == (B, T, 23)
 
     def test_forward_section_ids_longer_than_input(self, model):
@@ -378,10 +378,14 @@ class TestSectionConstants:
 
 class TestSectionPredictionHead:
     def test_output_shapes(self, model):
-        """三头输出 shape 与 config 一致。"""
+        """三头输出 shape 与 config 一致。
+
+        key_head 预测离散调性（n_key_classes 类），不是 ssf_dim 维回归 ——
+        后者是 ssf_reconstruction_head 的职责（v0.4.4-fix11 去除重复监督）。
+        """
         B, T = 2, 64
         x = torch.randn(B, T, model.config.d_model, device=device)
         out = model.section_head(x)
 
-        assert out['key'].shape == (B, T, model.config.ssf_dim)
+        assert out['key'].shape == (B, T, model.config.n_key_classes)
         assert out['type'].shape == (B, T, 23)

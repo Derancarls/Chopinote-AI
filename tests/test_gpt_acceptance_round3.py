@@ -306,9 +306,13 @@ def test_circular_not_trivially_zero():
 
 
 def test_circular_rolls_per_granularity_not_whole_36():
-    """实现必须按 12 维分组 roll，不能整体 roll 36 维。"""
+    """实现必须按 12 维分组 roll，不能整体 roll 36 维。
+
+    v0.4.4-fix11：实现抽到 `_ssf_reconstruction_loss`（config 形参），
+    分组 roll 的语义不变。
+    """
     src = (ROOT / 'chopinote_model' / 'train.py').read_text(encoding='utf-8')
-    assert 'n_groups = model.config.ssf_dim // 12' in src
+    assert 'n_groups = config.ssf_dim // 12' in src
     assert 'torch.roll(ssf_target.float(), shifts=shift' not in src, (
         '仍在对整个 36 维 roll —— 会把 Tonic 尾部移进 Local 开头')
 

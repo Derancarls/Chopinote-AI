@@ -33,6 +33,89 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _ssf_dim_weights(config, device=None) -> torch.Tensor:
+    """构造 SSF 重构 loss 的 per-dim 权重（每个粒度的 12 维整体加权）。
+
+    36 维布局：TonicField dim[0:12] / LocalField dim[12:24] / BeatField dim[24:36]。
+
+    ``ssf_tonic_weight`` / ``ssf_local_weight`` / ``ssf_beat_weight`` 各自作用于
+    对应粒度的**全部 12 维**。旧实现 `dim_weights[0] = ssf_tonic_weight` 只改
+    第 0 维（主音一个音级），与参数名的语义不符。
+
+    ``ssf_dim`` 不是 12 的整数倍时，多出的尾部维度按 local 权重处理（防御性，
+    当前默认 36 = 3×12）。
+    """
+    dim = int(config.ssf_dim)
+    w = torch.full((dim,), float(config.ssf_local_weight),
+                   dtype=torch.float, device=device)
+    if dim >= 12:
+        w[0:12] = float(config.ssf_tonic_weight)
+    if dim >= 24:
+        w[12:24] = float(config.ssf_local_weight)
+    if dim >= 36:
+        w[24:36] = float(config.ssf_beat_weight)
+    return w
+
+
+def _key_classification_loss(key_logits: torch.Tensor,
+                             keys_target: torch.Tensor):
+    """key_head 的调性分类 loss（CE on ``sec_keys_target``）。
+
+    ``key_logits``: (B, T, n_key_classes)；``keys_target``: (B, T)，-1 忽略。
+    target 全为 -1 时返回 None（该 batch 无段落调性标注）。
+
+    与 ``_ssf_reconstruction_loss`` 的 target 完全不同：这里监督离散调性
+    （0=未知 + 12 主音），那里监督连续 36 维 SSF 场。
+    """
+    if not bool((keys_target != -1).any()):
+        return None
+    return nn.functional.cross_entropy(
+        key_logits.permute(0, 2, 1).float(), keys_target,
+        ignore_index=-1, reduction='mean')
+
+
+def _ssf_reconstruction_loss(ssf_pred: torch.Tensor, ssf_target: torch.Tensor,
+                             valid_mask: torch.Tensor, config,
+                             device=None):
+    """SSF 重构 loss（36 维连续场），按粒度子空间加权。
+
+    ``valid_mask``: (B, T, 1) 的 0/1 掩码。``ssf_pred`` / ``ssf_target``:
+    (B, T, ssf_dim)。权重由 ``_ssf_dim_weights`` 给出，TonicField /
+    LocalField / BeatField 三个子空间各自独立可配。
+    """
+    dim_weights = _ssf_dim_weights(config, device=device)
+    if config.use_circular_ssf_loss:
+        # v0.4.2-fix29: 必须**按粒度分组**做循环移位。
+        #
+        # 36 维 = TonicField[0:12] + LocalField[12:24] + BeatField[24:36]，
+        # 每组 12 维对应 12 个音级。原实现对整个 36 维 torch.roll —— 会把
+        # TonicField 尾部的音级移进 LocalField 开头，数学语义不成立。
+        #
+        # 正确做法：三组各自在 12 维内 roll，取三者中误差最小的旋转（每组
+        # 统计的是相对当前主音的音级分布，转调等价于整体旋转 12 格）。
+        #
+        # 注意：本分支默认关闭（use_circular_ssf_loss=False），但启用前必须
+        # 修对，否则实验结论是错的。
+        n_groups = config.ssf_dim // 12
+        pred_g = ssf_pred.float().view(*ssf_pred.shape[:-1], n_groups, 12)
+        tgt_g = ssf_target.float().view(*ssf_target.shape[:-1], n_groups, 12)
+        w_g = dim_weights.view(n_groups, 12)
+        best_sq = None
+        for shift in range(12):
+            rot = torch.roll(tgt_g, shifts=shift, dims=-1)
+            sq = ((pred_g - rot).square() * w_g).mean(dim=-1)
+            best_sq = sq if best_sq is None else torch.minimum(best_sq, sq)
+        circular_sq = best_sq.mean(dim=-1)   # 三组平均
+        return (circular_sq * valid_mask.squeeze(-1)).sum() / max(
+            1, valid_mask.sum())
+    weighted_sq = (
+        (ssf_pred.float() - ssf_target.float()).square()
+        * dim_weights.view(1, 1, -1)
+    )
+    return (weighted_sq * valid_mask).sum() / max(
+        1, valid_mask.sum() * config.ssf_dim)
+
+
 def _clone_state_to_cpu(value):
     """Recursively snapshot nested optimizer/scheduler/EMA state for async saves."""
     if isinstance(value, torch.Tensor):
@@ -329,6 +412,7 @@ class Trainer:
 
         loaded = 0
         skipped = []
+        reinit_keys: list[str] = []
         missing = sorted(set(model_state) - set(state_dict))
         for k, v in state_dict.items():
             if k in model_state and v.shape == model_state[k].shape:
@@ -347,6 +431,21 @@ class Trainer:
                     new_emb[:copy_rows] = old_emb[:copy_rows]
                     logger.info(f'Embedding {key}: 复用 {copy_rows}/{new_emb.shape[0]} 行来自 checkpoint')
 
+        # ── key_head 语义迁移（v0.4.4-fix11）──────────────────
+        # 旧 checkpoint 的 section_head.key_head 是 ssf_dim(36) 维、对 ssf_fields
+        # 做 MSE；现在它是 n_key_classes(13) 维、对 sec_keys_target 做 CE。
+        # 两者语义不同，**不能**按行拷贝（36 维回归权重的前 13 行与 13 类
+        # 分类 logits 无对应关系）。这里显式丢弃并保留新初始化，同时给出
+        # 明确提示 —— 其余参数照常加载，训练可继续。
+        for key in ('section_head.key_head.weight', 'section_head.key_head.bias'):
+            old_v = state_dict.get(key)
+            new_v = model_state.get(key)
+            if old_v is not None and new_v is not None and old_v.shape != new_v.shape:
+                if key in skipped:
+                    skipped.remove(key)
+                reinit_keys.append(
+                    f'{key} {tuple(old_v.shape)} → {tuple(new_v.shape)}')
+
         # ─────────────────────────────────────────────────────
 
         self.model.load_state_dict(model_state)
@@ -358,6 +457,10 @@ class Trainer:
             logger.warning(
                 'Checkpoint 缺失 %d 个模型参数，将保留当前初始化；示例: %s',
                 len(missing), ', '.join(missing[:8]))
+        if reinit_keys:
+            logger.warning(
+                'key_head 语义变更（SSF 回归 → 调性分类），以下参数已丢弃并'
+                '重新初始化，其余权重照常加载：%s', ', '.join(reinit_keys))
 
         # 保存优化器/调度器状态，等 _run_training_loop 创建 optimizer 后恢复
         self._resume_opt_state = checkpoint.get('optimizer_state_dict')
@@ -695,77 +798,31 @@ class Trainer:
                             )
                             sec_loss_val = types_loss.item()
                             loss = loss + model.config.sec_loss_weight * types_loss
-                        # key_head → MSE regression on SSF TonicField
-                        if (model.config.use_ssf and ssf_pred is not None
-                                and 'ssf_fields' in batch):
-                            ssf_tgt = batch['ssf_fields'].to(self.device)
-                            key_pred = sec_head_logits['key'].float()
-                            valid_m = (labels != -100).unsqueeze(-1).float()
-                            # reduction='sum' accumulates over all ssf_dim
-                            # dimensions, so the denominator must count
-                            # tokens * ssf_dim. Dividing by tokens alone made
-                            # this term ssf_dim times too large, which turned
-                            # sec_loss_weight=0.03 into an effective 0.36.
-                            key_loss = nn.functional.mse_loss(
-                                key_pred * valid_m, ssf_tgt[:, -key_pred.size(1):].float() * valid_m,
-                                reduction='sum',
-                            ) / max(1, valid_m.sum() * model.config.ssf_dim)
-                            sec_loss_val += key_loss.item()
-                            loss = loss + model.config.sec_loss_weight * key_loss
-                        else:
-                            sec_loss_val = 0.0
+                        # key_head → 离散调性分类（CE on sec_keys_target）。
+                        #
+                        # 旧实现让 key_head 输出 36 维、对 ssf_fields 做 MSE ——
+                        # 与 ssf_reconstruction_head 的 target 完全相同，两个 Head
+                        # 在同一 hidden state 上重复优化同一目标，而为 key 准备的
+                        # sec_keys_target 从未被使用。改为分类后职责正交：
+                        #   key_head                → 调性/调式环境（离散）
+                        #   ssf_reconstruction_head → 局部/拍级和声状态（连续）
+                        if (model.config.sec_key_loss_weight > 0
+                                and 'sec_keys_target' in batch):
+                            keys_target = batch['sec_keys_target'].to(self.device)
+                            key_loss = _key_classification_loss(
+                                sec_head_logits['key'], keys_target)
+                            if key_loss is not None:
+                                sec_loss_val += key_loss.item()
+                                loss = loss + (model.config.sec_key_loss_weight
+                                               * key_loss)
 
                     # SSF reconstruction loss (v0.3.4: circular MSE mod 12)
                     if ssf_pred is not None and model.config.use_ssf_reconstruction:
                         ssf_target = batch['ssf_fields'].to(self.device)
                         valid_mask = (labels != -100).unsqueeze(-1).float()
-                        dim_weights = torch.full(
-                            (model.config.ssf_dim,),
-                            model.config.ssf_local_weight,
-                            dtype=torch.float,
-                            device=self.device,
-                        )
-                        dim_weights[0] = model.config.ssf_tonic_weight
-                        if model.config.use_circular_ssf_loss:
-                            # v0.4.2-fix29: 必须**按粒度分组**做循环移位。
-                            #
-                            # 36 维 = TonicField[0:12] + LocalField[12:24] +
-                            # BeatField[24:36]，每组 12 维对应 12 个音级。
-                            # 原实现对整个 36 维 torch.roll —— 会把
-                            # TonicField 尾部的音级移进 LocalField 开头，
-                            # 数学语义不成立。
-                            #
-                            # 正确做法：三组各自在 12 维内 roll，取三者中
-                            # 误差最小的旋转（每组统计的是相对当前主音的
-                            # 音级分布，转调等价于整体旋转 12 格）。
-                            #
-                            # 注意：本分支默认关闭（use_circular_ssf_loss=False），
-                            # 但启用前必须修对，否则实验结论是错的。
-                            n_groups = model.config.ssf_dim // 12
-                            pred_g = ssf_pred.float().view(
-                                *ssf_pred.shape[:-1], n_groups, 12)
-                            tgt_g = ssf_target.float().view(
-                                *ssf_target.shape[:-1], n_groups, 12)
-                            w_g = dim_weights.view(n_groups, 12)
-
-                            # 对每组 12 维分别枚举 shift 0..11
-                            best_sq = None
-                            for shift in range(12):
-                                rot = torch.roll(tgt_g, shifts=shift, dims=-1)
-                                sq = ((pred_g - rot).square() * w_g).mean(dim=-1)
-                                best_sq = sq if best_sq is None else torch.minimum(best_sq, sq)
-                            circular_sq = best_sq.mean(dim=-1)   # 三组平均
-                            ssf_loss = (
-                                circular_sq * valid_mask.squeeze(-1)
-                            ).sum() / max(1, valid_mask.sum())
-                        else:
-                            weighted_sq = (
-                                (ssf_pred.float() - ssf_target.float()).square()
-                                * dim_weights.view(1, 1, -1)
-                            )
-                            ssf_loss = (
-                                weighted_sq * valid_mask
-                            ).sum() / max(1, valid_mask.sum() * model.config.ssf_dim)
+                        ssf_loss = _ssf_reconstruction_loss(
+                            ssf_pred, ssf_target, valid_mask, model.config,
+                            device=self.device)
                         ssf_loss_val = ssf_loss.item()
                         loss = loss + model.config.ssf_loss_weight * ssf_loss
 

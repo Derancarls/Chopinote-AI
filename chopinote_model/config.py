@@ -51,9 +51,27 @@ class ModelConfig:
     ssf_dim: int = 36
     use_ssf_reconstruction: bool = True
     ssf_loss_weight: float = 0.1
-    ssf_tonic_weight: float = 1.0
-    ssf_local_weight: float = 0.5
+    # ── SSF 重构 loss 的**子空间**权重 ──────────────────────────
+    # 每个权重作用于对应粒度的**全部 12 维**，不是单个维度：
+    #   TonicField  = dim[0:12]   调性/调式环境（段级）
+    #   LocalField  = dim[12:24]  小节级和声状态
+    #   BeatField   = dim[24:36]  拍级和声状态
+    # 旧实现 `dim_weights[0] = ssf_tonic_weight` 只改第 0 维（主音一个音级），
+    # 与参数名的语义不符 —— 名字叫 tonic_weight 却只加权 1/12 的 TonicField。
+    # 旧默认值 1.0 / 0.5 / (Beat 缺失→沿用 local 0.5) 保持不变。
+    ssf_tonic_weight: float = 1.0     # 作用于 dim[0:12]  全部 TonicField
+    ssf_local_weight: float = 0.5     # 作用于 dim[12:24] 全部 LocalField
+    ssf_beat_weight: float = 0.5      # 作用于 dim[24:36] 全部 BeatField
     use_circular_ssf_loss: bool = False    # SSF dimensions are tonic-anchored; do not rotate targets by default
+
+    # ── 段落调性分类（key_head）────────────────────────────────
+    # key_head 预测**离散调性**（13 类：0=未知 + 12 个主音），用
+    # `sec_keys_target` 做 CE 分类；不再回归完整 36 维 SSF ——
+    # 那是 ssf_reconstruction_head 的职责，两个 Head 原本 target 完全相同、
+    # 在同一 hidden state 上重复优化同一目标。
+    # 设为 0.0 可在不改结构的前提下关掉这一项（等价于禁用 key loss）。
+    sec_key_loss_weight: float = 0.03
+    n_key_classes: int = 13            # 0=未知 + 12 主音（与 _TONIC_NAME_TO_ID 一致）
 
     # --- 和声色彩空间（Harmony Color Space）预留接口 ---
     #
