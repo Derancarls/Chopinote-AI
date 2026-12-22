@@ -130,6 +130,130 @@ def _compute_dur_sat_ids(tokens: list[int], bar_token_id: int = 4) -> list[int]:
 
 _CADENCE_NAME_TO_ID = {'PAC': 1, 'IAC': 2, 'HC': 3, 'DC': 4, 'PC': 5}
 
+# ── 数据质量统计（v0.4.4-fix13）────────────────────────────────
+# 训练启动时报告 fig / cadence 侧信道的真实分布。关键是把四种「0」区分开：
+#   missing  —— 该文件根本没有标注（数据源缺失 / 标注未跑）
+#   unknown  —— 标注存在但类型名不在映射表里（标注质量问题）
+#   none     —— 标注存在且明确写着 none（真实的音乐内容）
+#   default  —— 人为填充的默认值（当前实现里不存在，保留字段以便将来区分）
+# 这四者在侧信道数值上都是 0，不统计就永远分不清。
+_FIG_NAMES = ['none', 'block', 'alberti', 'arpeggio', 'stride',
+              'octave_tremolo', 'walking_bass', 'countermelody', 'pedal',
+              'waltz', 'broken_octave', 'tremolo']
+_CAD_NAMES = ['none'] + list(_CADENCE_NAME_TO_ID)
+
+
+def _class_histogram(counts: dict[int, int], names: list[str]) -> dict:
+    """把 id 计数转成 ``{名称: 次数}``，值域外的归入 ``out_of_range``。"""
+    out = {n: int(counts.get(i, 0)) for i, n in enumerate(names)}
+    extra = sum(v for k, v in counts.items() if k >= len(names) or k < 0)
+    if extra:
+        out['out_of_range'] = int(extra)
+    return out
+
+
+def condition_quality_report(dataset, n_samples: int = 64,
+                             seed: int = 0) -> dict:
+    """抽样统计 fig / cadence 侧信道的分布（训练启动时调用）。
+
+    Args:
+        dataset: ``TokenDataset`` 实例。
+        n_samples: 抽样条数（走真实 ``__getitem__``，含裁剪与展开）。
+        seed: 抽样随机种子，保证报告可复现。
+
+    Returns:
+        ``{'use_lmdb', 'n_sampled', 'fig': {...}, 'cadence': {...}}``。
+        每个子项含 ``nonzero_rate`` / ``class_counts`` / ``missing_files`` /
+        ``unknown_types`` / ``source``，可区分真实标注、未知类别、缺失标注。
+    """
+    import random as _random
+    rng = _random.Random(seed)
+    n = len(dataset)
+    if n == 0:
+        return {'use_lmdb': getattr(dataset, 'use_lmdb', None),
+                'n_sampled': 0, 'fig': {}, 'cadence': {}}
+
+    take = min(n_samples, n)
+    # 不放回抽样：重复抽同一文件对分布统计没有信息量，且会让
+    # missing_files 计数失真。
+    indices = rng.sample(range(n), take)
+
+    fig_counts: dict[int, int] = {}
+    cad_counts: dict[int, int] = {}
+    fig_tokens = 0
+    cad_tokens = 0
+    fig_missing = 0
+    cad_missing = 0
+    fig_unknown = 0
+    cad_unknown = 0
+
+    for i in indices:
+        file_idx = dataset.valid_indices[i % len(dataset.valid_indices)]
+        # 标注缺失与 unknown 计数（读原始标注，不经侧信道展开）
+        raw_fig = dataset._load_fig_data(file_idx)
+        raw_cad = dataset._load_cadence_data(file_idx)
+        if raw_fig is None:
+            fig_missing += 1
+        else:
+            for vf in (raw_fig.get('bar_figs') or {}).values():
+                for f in vf.values():
+                    try:
+                        fi = int(f)
+                    except (TypeError, ValueError):
+                        fig_unknown += 1
+                        continue
+                    if not 0 <= fi < len(_FIG_NAMES):
+                        fig_unknown += 1
+        if raw_cad is None:
+            cad_missing += 1
+        else:
+            for c in (raw_cad.get('cadences') or []):
+                name = c.get('type', '')
+                if _CADENCE_NAME_TO_ID.get(name, 0) == 0 and name not in ('', 'none'):
+                    cad_unknown += 1
+
+        try:
+            sample = dataset[i]
+        except Exception:  # noqa: BLE001
+            continue
+        f_ids = sample.get('fig_ids')
+        c_ids = sample.get('cadence_ids')
+        if f_ids is not None:
+            fig_tokens += int(f_ids.numel())
+            for v in f_ids.flatten().tolist():
+                fig_counts[int(v)] = fig_counts.get(int(v), 0) + 1
+        if c_ids is not None:
+            cad_tokens += int(c_ids.numel())
+            for v in c_ids.flatten().tolist():
+                cad_counts[int(v)] = cad_counts.get(int(v), 0) + 1
+
+    def _rate(counts: dict[int, int], total: int) -> float:
+        if total == 0:
+            return 0.0
+        return sum(v for k, v in counts.items() if k > 0) / total
+
+    return {
+        'use_lmdb': getattr(dataset, 'use_lmdb', None),
+        'n_sampled': take,
+        'fig': {
+            'source': 'lmdb' if getattr(dataset, 'use_lmdb', False) else 'none',
+            'nonzero_rate': round(_rate(fig_counts, fig_tokens), 4),
+            'class_counts': _class_histogram(fig_counts, _FIG_NAMES),
+            'missing_files': fig_missing,
+            'unknown_types': fig_unknown,
+            'tokens': fig_tokens,
+        },
+        'cadence': {
+            'source': 'lmdb' if getattr(dataset, 'use_lmdb', False) else 'none',
+            'nonzero_rate': round(_rate(cad_counts, cad_tokens), 4),
+            'class_counts': _class_histogram(cad_counts, _CAD_NAMES),
+            'missing_files': cad_missing,
+            'unknown_types': cad_unknown,
+            'tokens': cad_tokens,
+        },
+    }
+
+
 # Functional-harmony labels → embedding ids. The table now lives in
 # `func_conditions` (single source shared with the inference side); this alias
 # keeps the historical import path working for external callers.
@@ -142,6 +266,10 @@ def _compute_cadence_ids(tokens: list[int], cadence_data: Optional[dict],
 
     从 LMDB cadence 标注构建, cadence type 填充整个 bar (从 BAR token 到下一个 BAR)。
     类 fig_ids — 侧信道注入，不走 token stream。
+
+    v0.4.4-fix13: 未知类型（拼写错误 / 标注格式变更）不再静默落 0 ——
+    0 与「真实无终止式」在数值上不可区分，静默 fallback 会把标注质量问题
+    伪装成「这段没有终止式」。这里记 warning 并计数。
     """
     result = [0] * len(tokens)
     if cadence_data is None:
@@ -152,8 +280,17 @@ def _compute_cadence_ids(tokens: list[int], cadence_data: Optional[dict],
         return result
 
     bar_to_cadence: dict[int, int] = {}
+    unknown: list[str] = []
     for c in cadences:
-        bar_to_cadence[c['bar']] = _CADENCE_NAME_TO_ID.get(c.get('type', ''), 0)
+        name = c.get('type', '')
+        cid = _CADENCE_NAME_TO_ID.get(name, 0)
+        if cid == 0 and name not in ('', 'none'):
+            unknown.append(f'bar={c.get("bar")}:{name!r}')
+        bar_to_cadence[c['bar']] = cid
+    if unknown:
+        logger.warning(
+            'cadence 标注有 %d 个未知类型（合法值 %s），已按 0(none) 处理: %s',
+            len(unknown), sorted(_CADENCE_NAME_TO_ID), ', '.join(unknown[:5]))
 
     bar_idx = -1
     current_cadence = 0
@@ -182,6 +319,8 @@ def _compute_fig_ids(tokens: list[int], fig_data: Optional[dict],
     # agreed by coincidence, and loading an older checkpoint (17 buckets)
     # against grid-32 data would index past the embedding.
     max_bucket = ModelConfig().dur_sat_buckets - 1
+    # v0.4.4-fix13: fig id 上界与 fig_embedding 的行数同源（n_fig_types）。
+    max_fig_id = ModelConfig().n_fig_types
     result = [0] * len(tokens)
     if fig_data is None:
         return result
@@ -191,9 +330,27 @@ def _compute_fig_ids(tokens: list[int], fig_data: Optional[dict],
         return result
 
     # 预解析 bar→voice→fig_type
+    # v0.4.4-fix13: 校验 type 值域。fig_embedding 只有 n_fig_types 行，
+    # 标注里的越界值（如 99）原本直接写进侧信道，训练时索引越界。
     bar_voice_figs: dict[int, dict[int, int]] = {}
+    out_of_range = 0
     for bar_str, vf in bar_figs.items():
-        bar_voice_figs[int(bar_str)] = {int(v): f for v, f in vf.items()}
+        clean: dict[int, int] = {}
+        for v, f in vf.items():
+            try:
+                fi = int(f)
+            except (TypeError, ValueError):
+                out_of_range += 1
+                continue
+            if 0 <= fi < max_fig_id:
+                clean[int(v)] = fi
+            else:
+                out_of_range += 1
+        bar_voice_figs[int(bar_str)] = clean
+    if out_of_range:
+        logger.warning(
+            'fig 标注有 %d 个越界/非法 type（值域 0..%d），已按 0(none) 处理',
+            out_of_range, max_fig_id - 1)
 
     bar_idx = -1
     current_voice = 0
@@ -593,7 +750,13 @@ class TokenDataset(Dataset):
             return None
 
     def _load_fig_data(self, file_idx: int) -> Optional[dict]:
-        """加载织体标注 (v0.3.4)。per-voice per-bar fig type。"""
+        """加载织体标注 (v0.3.4)。per-voice per-bar fig type。
+
+        v0.4.4-fix13: 非 LMDB 模式**没有** fig 标注来源 —— 标注管线
+        (`generate_fig.py`) 只写 LMDB，不产生 sidecar 文件。这里显式返回
+        None 并由 `describe_condition_sources()` 在训练启动时报告，避免
+        「开启 use_figuration 却静默用全零训练」。
+        """
         if not self.use_lmdb:
             return None
         fid = self.file_ids[file_idx]
@@ -608,7 +771,10 @@ class TokenDataset(Dataset):
         return data
 
     def _load_cadence_data(self, file_idx: int) -> Optional[dict]:
-        """加载终止式标注 (v0.3.4)。per-bar cadence type。"""
+        """加载终止式标注 (v0.3.4)。per-bar cadence type。
+
+        v0.4.4-fix13: 同 `_load_fig_data` —— 非 LMDB 模式无 cadence 来源。
+        """
         if not self.use_lmdb:
             return None
         fid = self.file_ids[file_idx]
@@ -621,6 +787,47 @@ class TokenDataset(Dataset):
             if len(self._cache_cadence) > self._cache_max:
                 self._cache_cadence.popitem(last=False)
         return data
+
+    def describe_condition_sources(self, n_probe: int = 8) -> dict:
+        """探测 fig / cadence 标注的实际可用性（训练启动时调用）。
+
+        抽样 `n_probe` 个文件读取标注，报告数据源与命中率。用于区分
+        「标注缺失」与「标注存在但内容全为 none」—— 两者在侧信道数值上
+        都是 0，但前者是数据问题，后者是真实的音乐内容。
+
+        Returns:
+            ``{'use_lmdb': bool, 'fig': {...}, 'cadence': {...}}``，
+            每个子项含 ``source`` / ``probed`` / ``available`` / ``nonzero``。
+        """
+        probe = self.valid_indices[:max(1, n_probe)]
+        out: dict = {'use_lmdb': self.use_lmdb, 'n_files': len(self.valid_indices)}
+        for key, loader in (('fig', self._load_fig_data),
+                            ('cadence', self._load_cadence_data)):
+            available = 0
+            nonzero = 0
+            for idx in probe:
+                try:
+                    data = loader(idx)
+                except Exception:  # noqa: BLE001
+                    data = None
+                if data is None:
+                    continue
+                available += 1
+                if key == 'fig':
+                    figs = (data.get('bar_figs') or {})
+                    has = any(int(f) > 0
+                              for vf in figs.values() for f in vf.values())
+                else:
+                    has = any(_CADENCE_NAME_TO_ID.get(c.get('type', ''), 0) > 0
+                              for c in (data.get('cadences') or []))
+                nonzero += int(has)
+            out[key] = {
+                'source': 'lmdb' if self.use_lmdb else 'none',
+                'probed': len(probe),
+                'available': available,
+                'nonzero': nonzero,
+            }
+        return out
 
     def _load_ssf_section_starts(self, file_idx: int) -> Optional[list[int]]:
         """读取**产出 func 标注的那份 SSF** 的 `section_start_bars`。

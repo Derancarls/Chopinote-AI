@@ -328,6 +328,10 @@ class TrainingConfig:
         'CHOPINOTE_USE_LMDB', '0') == '1')
     lmdb_path: Optional[str] = field(default_factory=lambda: os.environ.get(
         'CHOPINOTE_LMDB_PATH') or None)
+    # v0.4.4-fix13: 训练启动时的条件数据源检查。
+    # True（默认）= ModelConfig.use_figuration / use_cadence 开启但数据源
+    # 不可用时**阻止训练**；False = 只 warning（消融实验用）。
+    strict_condition_sources: bool = True
     phases: Optional[List[PhaseConfig]] = None  # None = 单阶段模式，向后兼容
 
     @property

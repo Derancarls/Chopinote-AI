@@ -111,6 +111,76 @@ def sanitize_optimizer_state(model: nn.Module, optimizer,
     }
 
 
+def check_condition_data_sources(dataset, model_config,
+                                 *, strict: bool = True) -> dict:
+    """训练启动前的 fig / cadence 数据源检查（v0.4.4-fix13）。
+
+    模型开启 ``use_figuration`` / ``use_cadence`` 但数据源不可用时，
+    侧信道会静默全零 —— 训练全程喂 0，推理时 A1 却注入非零的
+    ``<FigV>`` / ``<Cad>`` 条件，形成分布偏移。这里在训练开始前明确报告，
+    ``strict=True`` 时直接阻止启动。
+
+    Args:
+        dataset: ``TokenDataset``（或带 ``describe_condition_sources`` 的对象）。
+        model_config: ``ModelConfig``。
+        strict: 缺失数据源时抛 ``RuntimeError``；False 时只 warning。
+
+    Returns:
+        ``describe_condition_sources()`` 的探测结果。
+
+    Raises:
+        RuntimeError: ``strict=True`` 且某个已启用的功能缺少数据源。
+    """
+    sources = dataset.describe_condition_sources()
+    problems: list[str] = []
+
+    for feature, enabled, key, flag in (
+            ('Figuration', model_config.use_figuration, 'fig', 'use_figuration'),
+            ('Cadence', model_config.use_cadence, 'cadence', 'use_cadence')):
+        info = sources.get(key, {})
+        if not enabled:
+            continue
+        if info.get('source') == 'none' or info.get('available', 0) == 0:
+            problems.append(
+                f'{feature} 已启用（ModelConfig.{flag}=True）但数据源不可用：'
+                f'当前 use_lmdb={sources.get("use_lmdb")}，'
+                f'抽样 {info.get("probed", 0)} 个文件命中 {info.get("available", 0)} 个。'
+                f'侧信道将全程为 0。'
+                f'解决方式：① 用 --use-lmdb --lmdb-path <路径> 训练'
+                f'（标注管线只写 LMDB）；'
+                f'② 或显式关闭 ModelConfig.{flag}=False。')
+
+    if problems:
+        msg = ('训练条件数据源检查失败：\n  - ' + '\n  - '.join(problems))
+        if strict:
+            raise RuntimeError(msg)
+        logger.warning(msg)
+    return sources
+
+
+def _report_condition_data_quality(dataset, model_config, *,
+                                   strict: bool = True,
+                                   n_samples: int = 64) -> dict:
+    """检查数据源并输出 fig / cadence 数据质量统计（v0.4.4-fix13）。"""
+    from .dataset import condition_quality_report
+
+    sources = check_condition_data_sources(dataset, model_config, strict=strict)
+    report = condition_quality_report(dataset, n_samples=n_samples)
+
+    for key, label in (('fig', 'Figuration'), ('cadence', 'Cadence')):
+        r = report.get(key, {})
+        if not r:
+            continue
+        logger.info(
+            '[%s] 数据源=%s 非零率=%.4f 缺失文件=%d/%d 未知类型=%d',
+            label, r.get('source'), r.get('nonzero_rate', 0.0),
+            r.get('missing_files', 0), report.get('n_sampled', 0),
+            r.get('unknown_types', 0))
+        logger.info('[%s] 类别频次: %s', label, r.get('class_counts'))
+    logger.info('[条件数据源探测] %s', sources)
+    return {'sources': sources, 'report': report}
+
+
 def _ssf_dim_weights(config, device=None) -> torch.Tensor:
     """构造 SSF 重构 loss 的 per-dim 权重（每个粒度的 12 维整体加权）。
 
@@ -626,6 +696,12 @@ class Trainer:
         logger.info(f'开始训练 | batch_size={config.batch_size} '
                     f'accum={config.grad_accum_steps} '
                     f'effective_batch={config.effective_batch_size}')
+        # v0.4.4-fix13: 启动前检查 fig/cadence 数据源并输出质量统计。
+        dataset = getattr(train_dataloader, 'dataset', None)
+        if dataset is not None and hasattr(dataset, 'describe_condition_sources'):
+            _report_condition_data_quality(
+                dataset, self.model_config,
+                strict=getattr(config, 'strict_condition_sources', True))
         self._run_training_loop(
             train_dataloader, config.total_steps, config.warmup_steps, config.lr,
             eval_steps=config.eval_steps, save_steps=config.save_steps,
@@ -656,6 +732,11 @@ class Trainer:
                 use_lmdb=getattr(config, 'use_lmdb', False),
                 lmdb_path=getattr(config, 'lmdb_path', None),
             )
+            # v0.4.4-fix13: 启动前检查 fig/cadence 数据源 —— 开启功能却无
+            # 数据源时阻止训练，而不是静默用全零侧信道。
+            _report_condition_data_quality(
+                dataset, self.model_config,
+                strict=getattr(config, 'strict_condition_sources', True))
             phase_loader = DataLoader(
                 dataset,
                 batch_size=config.batch_size,
