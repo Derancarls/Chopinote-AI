@@ -33,6 +33,84 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+# ── 参数语义变更登记（v0.4.4-fix12）──────────────────────────────
+# shape 相同**不代表**语义相同：这些参数即使 shape 恰好一致，旧 optimizer
+# moments 也不能复用（它们优化的是另一个目标）。key_head 在 fix11 从
+# 「36 维 SSF 回归」改成「13 类调性分类」——若某次迁移后 shape 巧合相同，
+# 复用旧 moments 等于用错误的二阶矩继续更新。
+SEMANTIC_CHANGED_PARAMS: frozenset[str] = frozenset({
+    'section_head.key_head.weight',
+    'section_head.key_head.bias',
+})
+
+
+def _param_name(model: nn.Module, param) -> str:
+    for n, p in model.named_parameters():
+        if p is param:
+            return n
+    return f'<unnamed:{id(param)}>'
+
+
+def sanitize_optimizer_state(model: nn.Module, optimizer,
+                             *, reinit_params: set[str] | None = None,
+                             ) -> dict:
+    """校验并清理 ``optimizer.state``，确保每个 moments 与参数 shape 匹配。
+
+    ``optimizer.load_state_dict()`` 按 ``param_groups`` 的**顺序**把旧 state
+    映射到当前参数对象，不做任何 shape 校验：模型结构变化后旧 moments 会被
+    挂到 shape 不同的新参数上，``load_state_dict`` 静默成功，直到第一次
+    ``optimizer.step()`` 才抛 ``RuntimeError: The size of tensor a (36) must
+    match the size of tensor b (13)``。
+
+    本函数在 load 之后逐参数校验，原地删除不安全的 state：
+
+      1. shape 不一致 → 删除（不能复用旧 moments）；
+      2. 语义已变更（``SEMANTIC_CHANGED_PARAMS`` / ``reinit_params``）→ 删除，
+         即使 shape 相同；
+      3. 其余保留。
+
+    Returns:
+        ``{'kept': n, 'dropped_shape': [...], 'dropped_semantic': [...]}``
+    """
+    reinit = set(reinit_params or ())
+    names = {id(p): n for n, p in model.named_parameters()}
+
+    kept = 0
+    dropped_shape: list[str] = []
+    dropped_semantic: list[str] = []
+
+    for param in list(optimizer.state.keys()):
+        state = optimizer.state.get(param)
+        if state is None:
+            continue
+        name = names.get(id(param), f'<unnamed:{id(param)}>')
+
+        if name in SEMANTIC_CHANGED_PARAMS or name in reinit:
+            dropped_semantic.append(name)
+            del optimizer.state[param]
+            continue
+
+        mismatch = None
+        for key in ('exp_avg', 'exp_avg_sq', 'max_exp_avg_sq'):
+            buf = state.get(key)
+            if (torch.is_tensor(buf)
+                    and tuple(buf.shape) != tuple(param.shape)):
+                mismatch = f'{name}.{key} {tuple(buf.shape)} → {tuple(param.shape)}'
+                break
+        if mismatch is not None:
+            dropped_shape.append(mismatch)
+            del optimizer.state[param]
+            continue
+
+        kept += 1
+
+    return {
+        'kept': kept,
+        'dropped_shape': sorted(dropped_shape),
+        'dropped_semantic': sorted(dropped_semantic),
+    }
+
+
 def _ssf_dim_weights(config, device=None) -> torch.Tensor:
     """构造 SSF 重构 loss 的 per-dim 权重（每个粒度的 12 维整体加权）。
 
@@ -413,6 +491,10 @@ class Trainer:
         loaded = 0
         skipped = []
         reinit_keys: list[str] = []
+        # v0.4.4-fix12: 记录「模型侧被丢弃/重初始化」的参数名，供
+        # optimizer 状态迁移时一并丢弃它们的 moments（模型参数换了新初始化，
+        # 旧 moments 描述的是另一个参数，不能复用）。
+        reinit_params: set[str] = set()
         missing = sorted(set(model_state) - set(state_dict))
         for k, v in state_dict.items():
             if k in model_state and v.shape == model_state[k].shape:
@@ -420,6 +502,8 @@ class Trainer:
                 loaded += 1
             else:
                 skipped.append(k)
+                if k in model_state:
+                    reinit_params.add(k)
 
         # ── Embedding 行拷贝（处理 vocab 扩展，复用旧行） ──────
         for key in ('token_embedding.weight', 'lm_head.weight'):
@@ -430,6 +514,9 @@ class Trainer:
                     copy_rows = min(old_emb.shape[0], new_emb.shape[0])
                     new_emb[:copy_rows] = old_emb[:copy_rows]
                     logger.info(f'Embedding {key}: 复用 {copy_rows}/{new_emb.shape[0]} 行来自 checkpoint')
+                    # 行被部分复用：moments 形状与新参数不符，交给
+                    # sanitize_optimizer_state 按 shape 丢弃（见 fix12）。
+                    reinit_params.discard(key)
 
         # ── key_head 语义迁移（v0.4.4-fix11）──────────────────
         # 旧 checkpoint 的 section_head.key_head 是 ssf_dim(36) 维、对 ssf_fields
@@ -445,10 +532,12 @@ class Trainer:
                     skipped.remove(key)
                 reinit_keys.append(
                     f'{key} {tuple(old_v.shape)} → {tuple(new_v.shape)}')
+                reinit_params.add(key)
 
         # ─────────────────────────────────────────────────────
 
         self.model.load_state_dict(model_state)
+        self._reinit_params = reinit_params
 
         if skipped:
             logger.warning(f'Checkpoint 加载: {loaded} 个参数加载成功, '
@@ -488,12 +577,31 @@ class Trainer:
                 'Checkpoint 无 rng_state（旧格式）；resume 后数据裁剪/洗牌序列'
                 '与中断前不同，loss 曲线不可直接比较')
         # ── 恢复 EMA 权重 ──
+        #
+        # v0.4.4-fix12: 旧实现 `if k in ema` 不校验 shape —— 结构变化后旧
+        # EMA 张量会被整块拷进新形状的槽位，随后 `ema.mul_(beta).add_(p)`
+        # 在形状不匹配时抛 RuntimeError（与 optimizer moments 同类问题）。
         ema = checkpoint.get('ema_state_dict')
         if ema is not None and self._ema_model is not None:
+            restored = 0
+            mismatched: list[str] = []
             for k in self._ema_model:
-                if k in ema:
-                    self._ema_model[k] = ema[k].cpu().clone()
-            logger.info(f'EMA weights restored from checkpoint')
+                if k not in ema:
+                    continue
+                old_v = ema[k]
+                new_v = self._ema_model[k]
+                if (torch.is_tensor(old_v)
+                        and tuple(old_v.shape) != tuple(new_v.shape)):
+                    mismatched.append(
+                        f'{k} {tuple(old_v.shape)} → {tuple(new_v.shape)}')
+                    continue
+                self._ema_model[k] = old_v.cpu().clone()
+                restored += 1
+            logger.info(f'EMA weights restored from checkpoint: {restored} 个')
+            if mismatched:
+                logger.warning(
+                    'EMA 状态迁移: %d 个张量 shape 不兼容已丢弃（保留当前初始化）: %s',
+                    len(mismatched), ', '.join(mismatched[:8]))
         logger.info(f'Resumed from checkpoint: {checkpoint_path} (step {self.global_step})')
 
     def train(self, train_dataloader: DataLoader = None,
@@ -605,6 +713,30 @@ class Trainer:
         if getattr(self, '_resume_opt_state', None) is not None:
             try:
                 self.optimizer.load_state_dict(self._resume_opt_state)
+                # ── v0.4.4-fix12: 逐参数校验 moments shape / 语义 ──
+                #
+                # load_state_dict 按 param_groups 顺序把旧 state 映射到当前
+                # 参数对象，**不做任何 shape 校验**。模型结构变化后（如 key_head
+                # 36→13 维、vocab 扩展）旧 moments 会被挂到 shape 不同的新参数
+                # 上，load 静默成功，直到第一次 optimizer.step() 才抛
+                # RuntimeError。这里在替换 param_groups 之前先清理。
+                report = sanitize_optimizer_state(
+                    model, self.optimizer,
+                    reinit_params=getattr(self, '_reinit_params', None))
+                if report['dropped_shape'] or report['dropped_semantic']:
+                    logger.warning(
+                        '%soptimizer 状态迁移: 保留 %d 个参数的 moments；'
+                        'shape 不兼容已丢弃 %d 个: %s；'
+                        '语义变更已丢弃 %d 个: %s',
+                        prefix, report['kept'],
+                        len(report['dropped_shape']),
+                        ', '.join(report['dropped_shape'][:8]),
+                        len(report['dropped_semantic']),
+                        ', '.join(report['dropped_semantic'][:8]))
+                else:
+                    logger.info(
+                        '%soptimizer 状态迁移: 全部 %d 个参数的 moments 保留',
+                        prefix, report['kept'])
                 # 重建正确的参数组结构（旧 checkpoint 可能只有 1 个 flat group）
                 fixed = self._build_param_groups(model, lr, config)
                 # 保留已恢复的超参（betas/eps/weight_decay），避免 KeyError
