@@ -336,8 +336,14 @@ def _validate_outputs(sub_dir: Path, declared, k_samples: int,
     # ── 目录里实际文件（防漏报）──
     # 用 scandir 递归遍历：子目录里的 .musicxml 也算未声明（audit 直接 glob
     # outputs/，不声明就等于对审计隐身）。符号链接环靠不跟随链接 + 深度上限防住。
+    #
+    # 符号链接**目录**必须明确拒绝：旧实现用 `entry.is_dir(follow_symlinks=False)`，
+    # 它对 symlink 目录返回 False，于是既不进入也不报错 —— 里面的 .musicxml
+    # 对未声明检查完全隐身（scan 不会跟随，但 audit 的 glob 可能跟随）。
+    # 这里一律不跟随链接递归，改为直接记为违规。
     declared_names = {PurePosixPath(f).name for f in seen_files}
     undeclared: list[str] = []
+    symlinked_dirs: list[str] = []
     stack = [(out_root, 0)]
     while stack and len(undeclared) < 11:
         directory, depth = stack.pop()
@@ -345,6 +351,27 @@ def _validate_outputs(sub_dir: Path, declared, k_samples: int,
             with os.scandir(directory) as it:
                 for entry in it:
                     try:
+                        if entry.is_symlink():
+                            rel = os.path.relpath(entry.path, out_root)
+                            # 符号链接**目录**一律拒绝，绝不跟随递归。
+                            # 目标不可解析（悬空 / 自指环）时 is_dir 也返回
+                            # False，因此不能只看 is_dir：只要它不是指向
+                            # 普通文件的链接，就按目录违规处理，否则会落进
+                            # 下面的 elif 被静默忽略（正是要堵的漏洞）。
+                            try:
+                                points_to_file = entry.is_file(
+                                    follow_symlinks=True)
+                            except OSError:
+                                points_to_file = False
+                            if not points_to_file:
+                                if rel not in symlinked_dirs:
+                                    symlinked_dirs.append(rel)
+                            elif entry.name.lower().endswith(".musicxml"):
+                                # 符号链接文件仍按未声明处理（声明路径另有
+                                # canonical 校验，这里只是防漏报）。
+                                if entry.name not in declared_names:
+                                    undeclared.append(rel)
+                            continue
                         if entry.is_dir(follow_symlinks=False):
                             if depth < _MAX_SCAN_DEPTH:
                                 stack.append((Path(entry.path), depth + 1))
@@ -361,6 +388,12 @@ def _validate_outputs(sub_dir: Path, declared, k_samples: int,
         errors.append(f"{OUTPUTS_DIRNAME}/: 目录中有未在 submission.json "
                       f"声明的文件: {undeclared[:10]}"
                       + (" …" if len(undeclared) > 10 else ""))
+    if symlinked_dirs:
+        symlinked_dirs.sort()
+        errors.append(
+            f"{OUTPUTS_DIRNAME}/: 不允许符号链接目录（不跟随递归，"
+            f"其中的文件无法被未声明检查覆盖）: {symlinked_dirs[:10]}"
+            + (" …" if len(symlinked_dirs) > 10 else ""))
 
     return records
 
