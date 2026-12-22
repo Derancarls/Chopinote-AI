@@ -221,6 +221,28 @@ def _make_score(pitches=(60, 64, 67, 72)):
     return Score(measures=[m])
 
 
+def _make_two_voice_score(base=60):
+    """两声部 × 4 小节，各小节音程都不是纯五度（原谱无平行五度）。
+
+    ``corrupt_parallel_fifths`` 需要至少两个声部、连续两小节都有音。
+    """
+    from chopinote_bench.ir import Measure, Note, Score
+
+    # (低音声部, 高音声部)：相邻小节的位移方向一致，但音程不是 7
+    pairs = ((0, 4), (2, 5), (4, 7), (5, 9))
+    measures = []
+    for i, (lo, hi) in enumerate(pairs, start=1):
+        m = Measure(number=i, time_signature=(4, 4),
+                    key_signature="C_major", key_fifths=0, mode="major")
+        for voice, pitch in ((1, base + lo), (2, base + hi)):
+            m.notes.append(Note(pitch=pitch, onset=0.0, duration=1.0,
+                                duration_ticks=480, velocity=64, voice=voice,
+                                staff=1, is_rest=False, is_tie_start=False,
+                                is_tie_stop=False))
+        measures.append(m)
+    return Score(measures=measures)
+
+
 def test_swap_of():
     assert V._swap_of("A") == "B"
     assert V._swap_of("B") == "A"
@@ -240,8 +262,20 @@ def test_corruptions_change_score():
         n.pitch for n in s.measures[0].notes]
     t = V.corrupt_truncate(s, bars=0)
     assert len(t.measures) == 0
-    pf = V.corrupt_parallel_fifths(s)
-    assert [n.pitch for n in pf.measures[0].notes][0] == 67
+    # 单声部无法构造平行五度 → 必须明确失败，而不是返回无效样本
+    with pytest.raises(V.CorruptionError):
+        V.corrupt_parallel_fifths(s)
+
+
+def test_corrupt_parallel_fifths_on_two_voice_score():
+    """两声部 Score：构造结果必须真的被 bench 的平行五度规则判为违规。"""
+    from chopinote_bench.theory_rules import check_parallel_fifths_score
+
+    s = _make_two_voice_score()
+    assert check_parallel_fifths_score(s) == []
+    bad = V.corrupt_parallel_fifths(s)
+    assert check_parallel_fifths_score(bad), (
+        '构造出的负样本必须真的违反平行五度约束')
 
 
 @pytest.mark.music21
@@ -268,14 +302,36 @@ def test_validate_judge_with_fake_client():
                                        "model": "m",
                                        "api_key_env": "X"}]},
                        client_factory=lambda _p: fake)
-    refs = [_make_score(), _make_score(pitches=(62, 65, 69, 74))]
+    # 两声部 Score：三种破坏器都能构造出有效负样本
+    refs = [_make_two_voice_score(), _make_two_voice_score(base=62)]
     out = V.validate_judge(pool, refs, sample_size=2,
                            thresholds={"control_accuracy": 0.0,
                                        "swap_consistency": 0.0})
     assert out["available"] is True
     assert out["n_control_pairs"] == 6
+    assert out["skipped_corruptions"] == []
     assert out["control_accuracy"] is not None
     assert out["threshold_passed"] is True
+
+
+@pytest.mark.music21
+def test_validate_judge_records_skipped_corruption():
+    """单声部参考无法构造平行五度 → 记入 skipped，不计入 control_accuracy。"""
+    fake = _FakeClient(answers=['{"winner":"A","confidence":0.9}'] * 64)
+    pool = C.JudgePool({"providers": [{"name": "fake", "base_url": "x",
+                                       "model": "m",
+                                       "api_key_env": "X"}]},
+                       client_factory=lambda _p: fake)
+    out = V.validate_judge(pool, [_make_score(), _make_score()], sample_size=2,
+                           thresholds={"control_accuracy": 0.0,
+                                       "swap_consistency": 0.0})
+    assert out["available"] is True
+    # 每个 ref 只有 random_pitch / truncate 两种可构造 → 4 对
+    assert out["n_control_pairs"] == 4
+    skipped = out["skipped_corruptions"]
+    assert len(skipped) == 2
+    assert all(s["corruption"] == "parallel_fifths" for s in skipped)
+    assert {s["seed_index"] for s in skipped} == {0, 1}
 
 
 @pytest.mark.music21

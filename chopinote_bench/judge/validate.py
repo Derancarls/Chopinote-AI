@@ -56,18 +56,147 @@ def corrupt_truncate(score, bars: int = 8):
     return out
 
 
+class CorruptionError(Exception):
+    """负样本构造失败：无法在给定的 Score 上可靠制造目标违规。"""
+
+
 def corrupt_parallel_fifths(score):
-    """把第二声部整体移高/移低，制造连续纯五度。"""
+    """构造一个**确实**含平行纯五度的负样本。
+
+    旧实现对全部非休止音符统一 +7 半音：所有声部一起移动，音程关系被完整
+    保留，因此**不会**制造平行五度（实测违规数为 0），负样本是无效的。
+
+    新策略（只改一个声部的两个音符）：
+      1. 按 bench 检测器 ``check_parallel_fifths_score`` 的口径选两个声部
+         ``(low, high)``——注意它用的是 ``separate_voices`` 的分组结果，
+         未必等于 ``Note.voice``，所以这里**按同样的分组**定位音符对象，
+         只改 ``high``，``low`` 完全不动；
+      2. 找连续两小节 ``(m1, m2)``，两小节里两个声部都有非休止音符；
+      3. 把 ``high`` 在 m1 / m2 的最低音分别改成与 ``low`` 构成纯五度的音
+         （``low ± 7``），于是连续两小节都构成纯五度；
+      4. 两次移动方向一致且都非零 —— 同向平行；
+      5. 用 bench 的 ``check_parallel_fifths_score`` 验证，构造后必须真的有
+         违规，否则抛 ``CorruptionError``（绝不返回看似成功实则无效的 Score）。
+
+    只修改被选中的那两个音符，其余声部与小节原样保留（深拷贝，不改输入）。
+    候选音高必须落在 [21, 108]；不满足则跳过该候选。
+
+    Raises:
+        CorruptionError: 单声部、找不到连续两小节可用音符、候选全部无法
+            构成同向纯五度、或构造后检测不到违规时。
+    """
     import copy
 
+    from ..theory_rules import check_parallel_fifths_score
+
+    LOW, HIGH = 21, 108
     out = copy.deepcopy(score)
     measures = list(getattr(out, "measures", []) or [])
-    # 找到一个非主声部并整体偏移 7 个半音
-    for m in measures:
+    if not measures:
+        raise CorruptionError("Score 没有小节，无法构造平行五度")
+
+    # ── 按检测器口径定位音符对象 ──────────────────────────────
+    # 检测器逐小节取「该声部的 min(pitch)」，因此只需改动每小节该声部的最低音。
+    # 分组规则与 separate_voices 一致：有 voice>1 的音符 → 直接按 Note.voice；
+    # 否则按 staff 分组、再按中位数拆低/高两条。两种情况都归一到
+    # 「小节号 → 最低音音符对象」的映射。
+    pitched = [n for m in measures for n in m.notes
+               if not n.is_rest and n.pitch is not None]
+    if not pitched:
+        raise CorruptionError("Score 没有带音高的非休止音符")
+
+    # 检测器按「非休止音符」判断是否有 voice 标记（不看 pitch 是否为 None），
+    # 这里必须同口径，否则分组会与检测器不一致。
+    has_voice_info = any(n.voice > 1 for m in measures for n in m.notes
+                         if not n.is_rest)
+
+    def _group_key(n):
+        if has_voice_info:
+            return ("voice", n.voice)
+        return ("staff", n.staff)
+
+    # 按「小节在 measures 列表中的下标」建索引：检测器逐小节按列表顺序推进，
+    # 任一声部缺音就重置 prev_is_fifth，因此配对必须用**列表相邻**的小节，
+    # 用小节号相邻会误配（跳号小节在检测器眼里不连续）。
+    groups: dict = {}
+    for idx, m in enumerate(measures):
         for n in m.notes:
-            if not n.is_rest and n.pitch is not None:
-                n.pitch = max(21, min(108, int(n.pitch) + 7))
-    return out
+            if n.is_rest or n.pitch is None:
+                continue
+            groups.setdefault(_group_key(n), {}).setdefault(idx, [])
+            groups[_group_key(n)][idx].append(n)
+
+    # 无 voice 信息时，一个 staff 可能同时含低/高两条旋律：按中位数拆开，
+    # 保持与 separate_voices 相同的边界。
+    if not has_voice_info:
+        split: dict = {}
+        for key, per_measure in groups.items():
+            all_pitches = [n.pitch for ns in per_measure.values() for n in ns]
+            if len(all_pitches) < 4:
+                split[key] = per_measure
+                continue
+            median = sorted(all_pitches)[len(all_pitches) // 2]
+            low_part = {i: [n for n in ns if n.pitch <= median]
+                        for i, ns in per_measure.items()}
+            high_part = {i: [n for n in ns if n.pitch > median]
+                         for i, ns in per_measure.items()}
+            low_part = {i: ns for i, ns in low_part.items() if ns}
+            high_part = {i: ns for i, ns in high_part.items() if ns}
+            if low_part and high_part:
+                split[(key[0], key[1], "low")] = low_part
+                split[(key[0], key[1], "high")] = high_part
+            else:
+                split[key] = per_measure
+        groups = split
+
+    # 每组 → {小节下标: 该小节最低音的音符对象}
+    def _min_note_map(per_measure):
+        out_map = {}
+        for i, ns in per_measure.items():
+            out_map[i] = min(ns, key=lambda n: n.pitch)
+        return out_map
+
+    candidates = {k: _min_note_map(v) for k, v in groups.items()}
+    candidates = {k: v for k, v in candidates.items() if v}
+    if len(candidates) < 2:
+        raise CorruptionError(
+            f"需要至少两个声部才能构造平行五度，实际 {len(candidates)} 个")
+
+    keys = sorted(candidates,
+                  key=lambda k: min(n.pitch for n in candidates[k].values()))
+    low_key, high_key = keys[-2], keys[-1]
+    low_map, high_map = candidates[low_key], candidates[high_key]
+
+    tried = 0
+    for a in range(len(measures) - 1):
+        b = a + 1
+        if a not in low_map or a not in high_map:
+            continue
+        if b not in low_map or b not in high_map:
+            continue
+        na, nb = high_map[a], high_map[b]
+        orig_a, orig_b = int(na.pitch), int(nb.pitch)
+        low_a, low_b = int(low_map[a].pitch), int(low_map[b].pitch)
+        tried += 1
+        for target_a in (low_a + 7, low_a - 7):
+            target_b = low_b + 7 if target_a > low_a else low_b - 7
+            if not (LOW <= target_a <= HIGH and LOW <= target_b <= HIGH):
+                continue
+            # 同向平行：两声部的位移方向一致，且都不为零
+            d_low = low_b - low_a
+            d_high = target_b - target_a
+            if d_low == 0 or d_high == 0:
+                continue
+            if (d_low > 0) != (d_high > 0):
+                continue
+            na.pitch, nb.pitch = target_a, target_b
+            if check_parallel_fifths_score(out):
+                return out
+            na.pitch, nb.pitch = orig_a, orig_b
+
+    raise CorruptionError(
+        f"无法构造平行五度（检查 {tried} 组相邻小节）：找不到能同时满足纯五度、"
+        f"同向移动且音高在 [{LOW}, {HIGH}] 内的位置")
 
 
 CORRUPTIONS = {
@@ -139,11 +268,18 @@ def validate_judge(pool, reference_scores: list, generated_scores: list | None =
 
     # 1) 正负对照
     control_pairs = []
+    skipped_corruptions = []
     refs = reference_scores[:sample_size]
     for i, ref in enumerate(refs):
         seed_abc, ref_abc = _split_abc(ref, seed_abc_of)
         for cname, cfn in CORRUPTIONS.items():
-            bad = cfn(ref, seed=i) if cname == "random_pitch" else cfn(ref)
+            try:
+                bad = cfn(ref, seed=i) if cname == "random_pitch" else cfn(ref)
+            except CorruptionError as e:
+                # 构造不出有效负样本：明确记为 skipped，不拿无效样本去问裁判
+                skipped_corruptions.append({
+                    "seed_index": i, "corruption": cname, "reason": str(e)})
+                continue
             bad_seed_abc, bad_abc = _split_abc(bad, seed_abc_of)
             w1 = _ask_pairwise(pool, seed_abc, ref_abc, bad_abc, cache)
             w2 = _ask_pairwise(pool, seed_abc, bad_abc, ref_abc, cache)
@@ -206,6 +342,8 @@ def validate_judge(pool, reference_scores: list, generated_scores: list | None =
         "threshold_passed": passed,
         "n_control_pairs": n_control,
         "control_pairs": control_pairs[:6],
+        # 构造不出有效负样本的对：不计入 control_accuracy，但必须可见
+        "skipped_corruptions": skipped_corruptions,
         "note": "阈值为临时值，需在真实 seed 上重新校准",
     })
     return results
