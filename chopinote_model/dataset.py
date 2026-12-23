@@ -39,7 +39,7 @@ def _init_voice_ids():
 # ── 时值饱和度（DurSat）：预计算 Position/Voice/Duration token ID ──
 _DURSAT_POSITION_IDS: set[int] = set()
 _DURSAT_POS_TO_VAL: dict[int, int] = {}    # Position token ID → position value (0-15)
-_DURSAT_VOICE_TIDS: list[int] = [-1, -1, -1, -1]
+_DURSAT_VOICE_TIDS: list[int] = []   # 由 _init_dursat_ids 按 MAX_VOICE_SLOTS 填充
 _DURSAT_DUR_TID_TO_VAL: dict[int, int] = {}
 _DURSAT_INITIALIZED = False
 
@@ -54,8 +54,9 @@ def _init_dursat_ids():
         tid = tk.encode_token(f'<Position {i}>')
         _DURSAT_POSITION_IDS.add(tid)
         _DURSAT_POS_TO_VAL[tid] = i
-    for v in range(4):
-        _DURSAT_VOICE_TIDS[v] = tk.encode_token(f'<Voice {v}>')
+    _DURSAT_VOICE_TIDS.clear()
+    _DURSAT_VOICE_TIDS.extend(
+        tk.encode_token(f'<Voice {v}>') for v in range(len(tk.VOICE_NAMES)))
     for d in range(1, tk.grid_size + 1):
         _DURSAT_DUR_TID_TO_VAL[tk.encode_token(f'<Duration {d}>')] = d
     _DURSAT_INITIALIZED = True
@@ -91,14 +92,15 @@ def _compute_dur_sat_ids(tokens: list[int], bar_token_id: int = 4) -> list[int]:
     # against grid-32 data would index past the embedding.
     max_bucket = ModelConfig().dur_sat_buckets - 1
     result = [0] * len(tokens)
-    cum_dur = [0, 0, 0, 0]
+    n_slots = len(_DURSAT_VOICE_TIDS) or 1
+    cum_dur = [0] * n_slots
     current_voice = 0
     for i, tid in enumerate(tokens):
         if tid in (0, 1):
-            cum_dur = [0, 0, 0, 0]
+            cum_dur = [0] * n_slots
             current_voice = 0
         elif tid == bar_token_id:
-            cum_dur = [0, 0, 0, 0]
+            cum_dur = [0] * n_slots
             current_voice = 0
         elif tid in _DURSAT_POSITION_IDS:
             position_voice = current_voice
@@ -362,8 +364,8 @@ def _compute_fig_ids(tokens: list[int], fig_data: Optional[dict],
             current_fig = 0
             continue
         # Voice token: 更新 current_voice + 填入该声部 fig type
-        for v in range(4):
-            if tid == _DURSAT_VOICE_TIDS[v]:
+        for v, voice_tid in enumerate(_DURSAT_VOICE_TIDS):
+            if tid == voice_tid:
                 current_voice = v
                 if bar_idx >= 0:
                     vf = bar_voice_figs.get(bar_idx, {})
@@ -837,7 +839,7 @@ class TokenDataset(Dataset):
         `compute_ssf_from_tokens` 按它自己的 `section_start_bars` 切段产出。
         也就是说：**段落序号是 SSF 记录的属性，不是 sec 记录的属性**。
 
-        而 `annotate_sections_v2` 在 func 标注**之后**还会覆写 `v5:<id>:sec`
+        而 `annotate_sections_v2` 在 func 标注**之后**还会覆写 `v6:<id>:sec`
         （它的输入是 cadence + 旧 ssf），所以用当前 sec 的 token offset 反推
         段落序号，可能与 func 标注产出时的切段不一致 → `section_funcs[i]`
         读到别的段落的标签。
@@ -896,7 +898,7 @@ class TokenDataset(Dataset):
 
         1. **`section_data`（LMDB 侧信道）—— 真实数据走这条**
            `annotate_sections_v2.py` 输出 `section_token_positions`（token
-           offset）与 `section_bar_boundaries`，写进 LMDB 的 `v5:<id>:sec`。
+           offset）与 `section_bar_boundaries`，写进 LMDB 的 `v6:<id>:sec`。
            **它不修改 token 序列**，所以真实语料里根本没有 `<Section>` token。
 
         2. **扫 token 流里的 `<Section xxx>` —— 仅兜底**
@@ -1386,7 +1388,8 @@ def build_voice_position_ids(input_ids: torch.Tensor,
     # ── voice_ids ─────────────────────────────────────────────
     # 0 = structural，1..4 = Voice 0..3
     voice_tids = torch.tensor(
-        [tk.encode_token(f'<Voice {v}>') for v in range(4)], dtype=torch.long)
+        [tk.encode_token(f'<Voice {v}>') for v in range(len(tk.VOICE_NAMES))],
+        dtype=torch.long)
     reset_tids = torch.tensor(
         [tk.bos_token_id, tk.pad_token_id, tk.bar_token_id], dtype=torch.long)
 

@@ -51,18 +51,16 @@ flowchart TB
 
 **Key insight**: The tonic is ALWAYS at position 0 of each 12-semitone block. A C-major chord and a G-major chord in the key of C are different points in the same continuous space — the model naturally learns their relationship through MSE regression on the 36-dim field, rather than treating them as unrelated discrete symbols.
 
-### 2. Four-Voice SATB Time Slicing
+### 2. Eight-Voice Line Assembly
 
-Four simultaneous voices (Soprano/Alto/Tenor/Bass) modeled with per-voice identity, replacing discrete Program tokens with 43 Program × 4 subtracks + 4 Voice tokens.
+Eight voice slots (`<Voice 0>` ~ `<Voice 7>`) modeled with per-voice identity, replacing discrete Program tokens with 43 Program × 4 subtracks + 8 Voice tokens. A slot is **one original voice line** (MusicXML `(part, voice)`; MIDI/PDMX heuristic) — not a pitch rank — so chords stay whole and melodies are not fragmented.
 
 ```mermaid
 flowchart LR
-    V0["&lt;Voice 0&gt; Soprano"] --> N0["Notes..."]
-    N0 --> V1["&lt;Voice 1&gt; Alto"]
+    V0["&lt;Voice 0&gt; line 0 (highest)"] --> N0["Notes..."]
+    N0 --> V1["..."]
     V1 --> N1["Notes..."]
-    N1 --> V2["&lt;Voice 2&gt; Tenor"]
-    V2 --> N2["Notes..."]
-    N2 --> V3["&lt;Voice 3&gt; Bass"]
+    N1 --> V7["&lt;Voice 7&gt; line 7 (lowest)"]
 ```
 
 | Mechanism | Role |
@@ -133,7 +131,7 @@ The Transformer sits at the **center** of the ABC Engine — it is the generatio
 | **A1** | Framework Memory | Section planning (sonata, binary, theme-variations, free), harmonic progression templates, SSF field pre-computation via `harmony_to_ssf()` |
 | **A2** | Motif Extraction | Seed motif DNA (contour, rhythm, register), landmark detection, motif transformation ops (invert, fragment, diminish) |
 | **A3** | Statistical Profiling | Baseline per-bar density/rest_ratio, section snapshots, trend detection, duration tracking (DurSat) |
-| **B1** | Hard Constraints | Voice range (SATB pitch limits), parallel fifths/octaves, voice crossing, duration overflow guard, note density caps |
+| **B1** | Hard Constraints | Voice range (instrument pitch limits), parallel fifths/octaves, voice crossing, duration overflow guard, note density caps |
 | **B2** | Parameter Tuning | Temperature zone annealing (cold→hot→cold per section), innovation budget tracking, fatal signal detection |
 | **C** | Evolution | MusicXML legality check, comprehensive theory evaluation, token↔XML cross-modal comparison; DPO preference pairs → LoRA (opt-in: `dpo_enabled=False` by default, enable with `--dpo-enabled`) |
 
@@ -213,7 +211,7 @@ Instead of treating all tokens equally, Chopinote-AI injects domain-specific fea
 | Feature | Injection Point | Encoding |
 |---------|----------------|----------|
 | **SSF Field** | All positions (hidden state) | 36-dim (3 granularities × 12) causal chroma vector projected into hidden state |
-| **Voice Identity** | Voice token positions | Per-voice embedding (4 SATB + none) |
+| **Voice Identity** | Voice token positions | Per-voice embedding (8 slots + none) |
 | **Figuration** | Figuration token positions | Per-texture embedding (11 piano textures + none) |
 | **Cadence** | Cadence token positions | Per-cadence embedding (5 types + none) |
 | **DurSat** | Position token positions | Per-saturation-bucket embedding (33 buckets, 0..32) |
@@ -278,14 +276,14 @@ flowchart LR
 
 ---
 
-## Token Vocabulary (v0.3.0 vocabulary, 606 tokens; v0.4.2 fixed position to a sixteenth note and raised grid 16→32)
+## Token Vocabulary (v0.4.5 vocabulary, 654 tokens; v0.4.2 fixed position to a sixteenth note and raised grid 16→32; v0.4.5 raised voice slots 4→8)
 
 | Category | Count | Details |
 |----------|-------|---------|
 | Special | 4 | PAD, BOS, EOS, MASK |
 | Structure | 23 | Bar, SecSum, 21 section types (exposition, development, theme1, …) |
 | Tonic | 12 | `<Tonic C>` ~ `<Tonic B>` |
-| Voice | 4 | SATB (`<Voice 0>` ~ `<Voice 3>`) |
+| Voice | 8 | `<Voice 0>` ~ `<Voice 7>` voice slots |
 | Position | 32 | Fixed sixteenth-note positions (bar capacity follows the meter) |
 | Note_ON | 121 | Tonic-relative intervals −60 ~ +60 |
 | Velocity | 8 | Velocity levels |
@@ -293,7 +291,7 @@ flowchart LR
 | Program | 172 | 43 programs × 4 subtracks |
 | TimeSig | 14 | Time signatures |
 | Tempo | 22 | Tempo markings |
-| Figuration | 44 | Per-voice `<FigV0 …>` ~ `<FigV3 …>` (11 types each) |
+| Figuration | 88 | Per-voice `<FigV0 …>` ~ `<FigV7 …>` (11 types each) |
 | Cadence | 6 | 5 types + none |
 | Markings | 44 | Clef, dynamic, hairpin, articulation, ornament, pedal, slur |
 | Other | 68 | Rest, Beat, Tuplet, Octave, Arpeggio, Bass, Repeat, Jump, GraceNote |
@@ -311,7 +309,7 @@ flowchart LR
 | Attention heads | 32 |
 | d_model | 2048 |
 | d_ff | 8192 |
-| Vocab size | **606** |
+| Vocab size | **654** |
 | Context length | 4096 tokens |
 | Position encoding | RoPE |
 | Precision | BF16 training, FP8/BF16 inference |
@@ -403,18 +401,16 @@ flowchart TB
 
 **核心洞察**：主音永远在每个 12 半音块的位置 0。C 大调中的 C 大三和弦和 G 大三和弦是同一连续空间中的不同点——模型通过对 36 维场的 MSE 回归自然学习它们的关系，而不是把它们当作无关的离散符号。
 
-### 2. 四声部 SATB 时间切片
+### 2. 八声部线装配
 
-四个独立声部（女高/女低/男高/男低）通过声部身份显式建模，离散 Program token 被 43 Program × 4 子轨 + 4 个 Voice token 替代。
+八个声部槽（`<Voice 0>` ~ `<Voice 7>`）通过声部身份显式建模，离散 Program token 被 43 Program × 4 子轨 + 8 个 Voice token 替代。槽位 = **一条原谱声部线**（MusicXML `(part, voice)`；MIDI/PDMX 走启发式），不是音高排名 —— 和弦不会被拆开，旋律线不会被切碎。
 
 ```mermaid
 flowchart LR
-    V0["&lt;Voice 0&gt; 女高"] --> N0["音符序列..."]
-    N0 --> V1["&lt;Voice 1&gt; 女低"]
+    V0["&lt;Voice 0&gt; 线 0（最高）"] --> N0["音符序列..."]
+    N0 --> V1["..."]
     V1 --> N1["音符序列..."]
-    N1 --> V2["&lt;Voice 2&gt; 男高"]
-    V2 --> N2["音符序列..."]
-    N2 --> V3["&lt;Voice 3&gt; 男低"]
+    N1 --> V7["&lt;Voice 7&gt; 线 7（最低）"]
 ```
 
 | 机制 | 作用 |
@@ -563,7 +559,7 @@ flowchart LR
 | 特征 | 注入位置 | 编码 |
 |------|---------|------|
 | **SSF 场** | 所有位置（隐藏状态） | 36 维（三粒度 × 12）因果半音向量投影到隐藏状态 |
-| **声部身份** | Voice token 位置 | 每声部嵌入（4 SATB + 无） |
+| **声部身份** | Voice token 位置 | 每声部嵌入（8 槽 + 无） |
 | **织体** | Figuration token 位置 | 每织体嵌入（11 类钢琴织体 + 无） |
 | **终止式** | Cadence token 位置 | 每终止式嵌入（5 类 + 无） |
 | **DurSat** | Position token 位置 | 每饱和度桶嵌入（33 桶，0..32） |
@@ -631,7 +627,7 @@ flowchart LR
 | 设计 | 创新点 |
 |------|--------|
 | **SSF 三粒度连续调性场** | 替代所有离散调性/和弦 token，连续空间自然表示转调与半音化 |
-| **四声部时间切片** | SATB 声部身份嵌入 + 同声部/同位置双偏置 |
+| **声部线装配** | 八声部槽身份嵌入 + 同声部/同位置双偏置 |
 | **ABC 认知引擎** | 感知→生成→决策→进化三组（A/B/C）闭环，Transformer 在中心 |
 | **段落注意力四偏置** | α/β/γ/δ 学习曲式结构，检查点内重建省显存 |
 | **织体显式编码** | 11 类钢琴织体专用 embedding |
@@ -651,7 +647,7 @@ flowchart LR
 | 注意力头 | 32 |
 | d_model | 2048 |
 | d_ff | 8192 |
-| 词表 | **606** |
+| 词表 | **654** |
 | 上下文长度 | 4096 token |
 | 位置编码 | RoPE |
 | 精度 | BF16 训练，FP8/BF16 推理 |

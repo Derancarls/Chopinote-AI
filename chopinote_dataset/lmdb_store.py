@@ -46,7 +46,9 @@ import numpy as np
 import torch
 
 # ── Constants ──────────────────────────────────────────────────
-VERSION = 5  # Current data version (matches tokens_v0.3.4)
+# v0.4.5: 声部槽 4→8 让词表 606→654 —— 旧 token 的 ID 在新词表里会
+# 静默错位（不是报错），所以 LMDB 数据版本同步递增，让旧库读不出来。
+VERSION = 6  # Current data version (tokens_v0.3.4, vocab 654)
 
 # Named database names
 DB_MAIN = b'__main__'
@@ -150,7 +152,7 @@ class LMDBStore:
 
     @staticmethod
     def version_prefix(version: int = VERSION) -> bytes:
-        """Key prefix for a data version, e.g. b'v5:'.
+        """Key prefix for a data version, e.g. b'v6:'.
 
         Cursor scans must use this instead of a hardcoded b'v4:' — a literal
         prefix that no longer matches VERSION makes the scan land on the first

@@ -396,9 +396,10 @@ class VoicePitchTracker:
     while it is still inside a bar, before that bar is complete.
     """
 
-    def __init__(self, tokenizer, max_voices: int = 4):
+    def __init__(self, tokenizer, max_voices: int | None = None):
         self._tk = tokenizer
-        self._max_voices = max_voices
+        self._max_voices = (max_voices if max_voices is not None
+                            else len(tokenizer.VOICE_NAMES))
         self._note_prefix = tokenizer.NOTE_ON
         self._dur_prefix = tokenizer.DURATION
         self._pos_prefix = tokenizer.POSITION
@@ -1530,7 +1531,7 @@ def _stage3_generate_once(
         bar_in_section = 0
         current_bar_tokens: list[int] = []
         section_token_buffer: list[int] = []
-        bar_cum_dur = [0, 0, 0, 0]
+        bar_cum_dur = [0] * len(tokenizer.VOICE_NAMES)
         current_position_value = 0
         # Bar capacity follows the meter (v0.4.2): 4/4 → 16, 6/4 → 24, 4/2 → 32.
         # Updated when a TimeSig framework token passes; seed bars use the
@@ -1714,7 +1715,7 @@ def _stage3_generate_once(
                 section_token_buffer.append(ftok)
                 cumulative_bar_count += 1
                 bar_in_section += 1
-                bar_cum_dur = [0, 0, 0, 0]
+                bar_cum_dur = [0] * len(tokenizer.VOICE_NAMES)
                 current_position_value = 0
 
                 # v0.4.2-fix14: 段内阶段切换（呈示 → 发展/重申 → 收束）时替换
@@ -1984,7 +1985,7 @@ def _stage3_generate_once(
                                     current_voice,
                                     pitch_tracker.prev_notes(),
                                     pitch_tracker.prev_prev_notes(),
-                                    list(voice_plan) if voice_plan else [0, 1, 2, 3],
+                                    list(voice_plan) if voice_plan else list(range(len(tokenizer.VOICE_NAMES))),
                                 )
                                 for tid_b, val in bias.items():
                                     if 0 <= tid_b < logits.size(-1):

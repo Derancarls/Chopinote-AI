@@ -65,12 +65,27 @@ def test_legality_detects_pitch_range():
 
 
 def test_legality_detects_too_many_voices():
-    notes = [_note(60, voice=1, staff=1), _note(62, voice=2, staff=1),
-             _note(64, voice=1, staff=2), _note(65, voice=2, staff=2),
-             _note(67, voice=3, staff=1)]
+    """v0.4.5: 声部上限 4→8，需要 9 条 (staff, voice) 线才越界。
+
+    旧门槛 4：从 `converter` 的固定四声部 SATB 来。现在声部槽按源谱
+    声部线分配（最多 8 条），bench 的 L1 判据同步放宽。
+    """
+    notes = [_note(60, voice=v, staff=s)
+             for s in (1, 2, 3)
+             for v in (1, 2, 3)]
+    assert len(notes) == 9
     r = L.evaluate_legality(_score(_measure(1, notes)), expected_bars=1)
     assert r["passed"] is False
     assert any("voice_count" in e for e in r["errors"])
+
+
+def test_legality_allows_eight_voices():
+    """8 条声部线恰好在上限内（不越界）。"""
+    notes = [_note(60, voice=v, staff=s)
+             for s in (1, 2)
+             for v in (1, 2, 3, 4)]
+    r = L.evaluate_legality(_score(_measure(1, notes)), expected_bars=1)
+    assert not any("voice_count" in e for e in r["errors"])
 
 
 def test_legality_detects_time_overflow():

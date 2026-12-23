@@ -278,6 +278,20 @@ def main():
     with open(output_dir / 'token_source.json', 'w', encoding='utf-8') as f:
         json.dump(token_source, f, ensure_ascii=False, indent=2)
 
+    # ── 6. 词表指纹（v0.4.5）─────────────────────────
+    # 声部槽 4→8 让 vocab 606→654，旧 token 文件与旧 checkpoint 都不再兼容。
+    # 把指纹写进输出目录，下游加载前可比对，避免拿旧词表的 token 训练新模型
+    # （那会静默错位，而不是报错）。
+    try:
+        from chopinote_dataset.tokenizer import REMITokenizer as _RT
+        _tk = _RT()
+        with open(output_dir / 'vocab_fingerprint.json', 'w', encoding='utf-8') as f:
+            json.dump(_tk.vocab_fingerprint(), f, ensure_ascii=False, indent=2)
+        print(f"词表指纹: {output_dir / 'vocab_fingerprint.json'} "
+              f"(vocab={_tk.vocab_size}, voice_slots={_tk.MAX_VOICE_SLOTS})")
+    except Exception as _e:  # noqa: BLE001
+        print(f"警告: 未能写出 vocab_fingerprint.json: {_e}")
+
     print(f"\n成功: {converted} | 跳过: {skipped}")
     print(f"token: {token_dir}")
     print(f"源路径映射: {output_dir / 'token_source.json'} ({len(token_source)} 条)")

@@ -6,7 +6,7 @@ Tier 2 (核心): 终止式 — PAC(强) > IAC/HC(中) > DC/PC(弱)
 Tier 3 (补漏): 调性变化 / 密度突变 / 速度变化 / 休止间隔
 
 输入: 主 LMDB (tokens + cadence + SSF beat_fields)
-输出: 主 LMDB key v5:<file_id>:sec (覆盖旧版)
+输出: 主 LMDB key v6:<file_id>:sec (覆盖旧版)
 
 用法:
     python scripts/annotate_sections_v2.py annotate \

@@ -10,7 +10,9 @@ from ..score import measure_length_quarters
 
 PIANO_MIN_PITCH = 21
 PIANO_MAX_PITCH = 108
-MAX_VOICES = 4
+# v0.4.5: 声部槽从 4 扩到 8（与 REMITokenizer.MAX_VOICE_SLOTS 对齐）。
+# 这里是 bench 自包含副本，不能 import 仓库其他包 —— 所以单独声明。
+MAX_VOICES = 8
 _EPS = 1e-6
 
 

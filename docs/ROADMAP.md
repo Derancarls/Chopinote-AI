@@ -2,8 +2,10 @@
 
 > 已实现功能按版本号记录。Y 增量为大版本（架构/能力升级），Z 增量为小版本（优化/修复）。
 >
-> **当前状态 (2026-12-21)**：`v0.3.4` 是稳定代码基线，`v0.4.4` 为当前版本。
+> **当前状态 (2026-12-21)**：`v0.3.4` 是稳定代码基线，`v0.4.5` 为当前版本。
 > v0.3.4 正式训练仍未启动，实际大模型/GPU 推理尚未验收。
+>
+> **v0.4.5**：八声部线装配（声部槽 = 原谱声部线，不再按音高排名；vocab 606→654）。
 >
 > **v0.4.4**：全局一致性审查 + 体量精简（跨包前后一致、静默失效参数接线、死代码/死脚本清理）。
 >
@@ -52,6 +54,7 @@
     - [fix36~fix43 数据标注质量与普适性](#v042-fix36fix43--数据标注质量与普适性已实施)
   - [v0.4.3 系列](#v043-系列--chopinote-bench-公开评测)
   - [v0.4.4 系列](#v044-系列--全局一致性审查与体量精简)
+  - [v0.4.5 系列](#v045-系列--八声部线装配)
 - [待实施](#待实施)
   - [Chopinote Bench 指标增强](#chopinote-bench-指标增强已实施v11)
     - [乐理层评测设计](#乐理层评测设计和声稳定性--调性稳定性--动机多样性)
@@ -864,6 +867,48 @@ JSON 整数且在 `0..K-1` 内，`file` 必须恰好是 `outputs/{seed_id}__k{k}
 
 ---
 
+## v0.4.5 系列 — 八声部线装配
+
+### v0.4.5 — 声部槽从音高排名改为原谱声部线（已实施）
+
+v0.4.4 及之前的转换器 `_split_to_four_voices` 把每个时间点的音**按音高排名**分配到固定
+四声部 SATB（V0 最高、V3 最低）。这与真实 MusicXML 记谱不符：
+
+- MusicXML 的 `<voice>` 是**严格单声部**的线性序列（抽样实测按 (staff, voice) 检查
+  时间重叠，0 例外），**和弦成员共享同一个 `<voice>`**。按音高重排会把和弦拆开、把
+  一条旋律线切碎。
+- 4 个槽位不够：抽样 320 首真实曲目，有效声部线 p50=4~5 / p90=6~7 / **max=8**；
+  单小节同时活跃线数上限也是 8。
+
+**改动**：
+
+- **槽位 = 一条声部线**。MusicXML 用 `(part_idx, voice.id)`：`_measure_voice_map`
+  在 flatten 前建 `id(elem) → voice.id` 映射（`measure.flatten()` 会压平 Voice 层，
+  之后 `getContextByClass(stream.Voice)` 只会拿到**最后一个** Voice —— 实测同一小节里
+  voice 1 的音符被误报成 voice 2），再由 `_voice_line_id` 查表；无 voice 语境时退回
+  `'1'`，不丢音符。
+- **MIDI / PDMX** 无原谱 voice，走 `_auto_voice_lines` 启发式：同一 `(prog, sub)` 内，
+  同一 onset 上**时值相同**的一组音算一个和弦（一条线）；线按「最近空闲」复用
+  （音高最近者），没有空闲才开新线。`fast_converter._voice_split_piano_notes` 同语义。
+- **槽号排序**按线平均音高降序（槽 0 最高）。线数 > `MAX_VOICE_SLOTS`(8) 时按音符数
+  保留前 8 条，其余并入平均音高最近的已保留槽。
+- **词表 606→654**：`<Voice>` 4→8、per-voice `<FigV>` 44→88（`MAX_VOICE_SLOTS`
+  单一真值）；`vocab_fingerprint()` 供加载前校验；`n_voice_ids` 5→9；
+  `voice_embedding Embedding(9)`；参数量 1,210,872,421 → 1,210,931,790。
+- **下游同步**：`renderer._merge_piano_parts` 与 `scoring.compare_tokens_to_xml`
+  改为按**实际活跃槽位分半**（不再固定 V0/V1→右手、V2/V3→左手）；ABC 的
+  `voice_count_to_plan` / 谱号规则 / `ban_inactive_voices`、`generate` 的
+  `VoiceHistory`、`decision`/`database` 的 `cum_dur` 全部按 8 槽；`train.py` 的
+  voice_weighted_loss 外声部 = 实际出现过的最高/最低槽；bench L1 `MAX_VOICES` 4→8
+  并升 `METRICS_VERSION` → "5"；LMDB `VERSION` 5→6（旧 token 在新词表里会静默错位）。
+- **验证**：新增 `tests/test_voice_line_assignment.py` 18 项；重写
+  `test_midi_voice_split.py` / `test_voice_split_semantics.py` 为新语义；新增
+  `scripts/audit_voice_lines.py`，23 首真实曲目实测线纯度 0.994（19 首 1:1 全程同槽，
+  4 首线数 >8 触发合并）。全量 `pytest tests/ -q` → **1217 passed / 45 skipped**。
+- **不兼容**：旧 `.tokens` 与旧 checkpoint 全部失效，需重转。
+
+---
+
 ## 待实施
 
 ### Voice 槽由模型自主生成（方向 A，未排期）
@@ -918,7 +963,7 @@ Voice 从"框架 token 直接 append"改为"模型采样结果"；④ B1 声部�
 
 **当前状态 (2026-12-18)**：
 
-- **稳定代码基线**：`v0.3.4` / `6cfa7c2a`；**当前版本**：`v0.4.4`（全局一致性审查 + 体量精简，
+- **稳定代码基线**：`v0.3.4` / `6cfa7c2a`；**当前版本**：`v0.4.5`（八声部线装配，
   基线 `0f8044d`）
 - **数据**：沿用 v0.3.4 的 1,605,578 token 文件记录；本地不重新认定历史数据处理结果
 - **训练**：v0.3.4 正式课程训练尚未启动；当前验证只覆盖 CPU 微型模型和单元/集成测试

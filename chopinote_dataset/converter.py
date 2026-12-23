@@ -160,9 +160,99 @@ def _key_changes_by_measure(score, block_size: int = 4) -> List[Tuple[int, str]]
 
 
 def _set_voice(merged: list, idx: int, voice: int):
-    """更新 merged[idx] 的 sub 字段为 voice (V0-V3)。"""
+    """更新 merged[idx] 的 sub 字段为声部槽号。"""
     item = merged[idx]
     merged[idx] = (item[0], item[1], item[2], voice, item[4], item[5], item[6])
+
+
+def _measure_voice_map(measure) -> Dict[int, str]:
+    """返回 {id(元素): 原谱 `<voice>` 标签}，覆盖该小节内所有 Voice。
+
+    `measure.flatten()` 会把 Voice 层压平，之后
+    `elem.getContextByClass(stream.Voice)` 只会拿到**最后一个** Voice
+    （实测同一小节里 voice 1 的音符被误报成 voice 2），所以必须先在
+    仍能访问 Voice 容器时建立 `id(elem) → voice.id` 映射，
+    按对象身份查表（flatten 后的元素与 Voice 内是同一批对象）。
+
+    voice 标签缺席（导入器把音符直接挂在 Measure 下）时回退到
+    `getContextByClass`，再不行退回 '1'（单声部）—— 不能因为拿不到
+    voice 就丢音符。
+    """
+    mapping: Dict[int, str] = {}
+    for vc in measure.recurse().getElementsByClass(stream.Voice):
+        vid = getattr(vc, 'id', None)
+        vid = '1' if vid is None else str(vid)
+        for e in vc.flatten():
+            if isinstance(e, (note.Note, chord.Chord)):
+                mapping[id(e)] = vid
+    return mapping
+
+
+def _voice_line_id(elem, voice_map: Dict[int, str] | None = None) -> str:
+    """取音符所属的原谱 `<voice>` 标签（music21 `Voice.id`）。
+
+    MusicXML 的 `<voice>` 是**严格单声部**的线性序列（实测按
+    (staff, voice) 检查时间重叠：0 重叠），而且和弦成员共享同一个 voice
+    标签 —— 所以它是「声部线」的权威标识，不能按音高重排。
+    """
+    if voice_map is not None:
+        vid = voice_map.get(id(elem))
+        if vid is not None:
+            return vid
+    try:
+        vc = elem.getContextByClass(stream.Voice)
+        if vc is not None and getattr(vc, 'id', None) is not None:
+            return str(vc.id)
+    except Exception:  # noqa: BLE001
+        pass
+    return '1'
+
+
+def _auto_voice_lines(notes):
+    """没有原谱 voice 时的启发式声部线（MIDI / PDMX）。
+
+    notes: [(merged_idx, prog, sub, pitch, measure, pos, dur), ...]
+
+    规则（v0.4.5）：
+      - 按 (prog, sub) 分 part（乐器身份 + 手别）；
+      - 同一 (measure, pos) 上**时值相同**的一组音视为一个和弦 → 同一条线
+        （不再把一个和弦按音高拆到多个声部）；
+      - 和弦依次落入「最近空闲」的线：优先复用已经结束的线（音高最近者），
+        没有空闲线才开新线。
+
+    返回 {merged_index: line_key}。
+    """
+    from collections import defaultdict
+
+    out: dict = {}
+    by_part: dict = defaultdict(list)
+    for n in notes:
+        by_part[(n[1], n[2])].append(n)
+
+    for (prog, sub), items in by_part.items():
+        onsets: dict = defaultdict(list)
+        for n in items:
+            onsets[(n[4], n[5])].append(n)
+        # lines: [next_free_onset, last_avg_pitch]
+        lines: list = []
+        for onset in sorted(onsets):
+            by_dur: dict = defaultdict(list)
+            for n in onsets[onset]:
+                by_dur[n[6]].append(n)
+            for dur, chord in sorted(by_dur.items(), key=lambda kv: kv[0]):
+                pitches = [c[3] for c in chord]
+                avg = sum(pitches) / max(1, len(pitches))
+                free = [i for i, L in enumerate(lines) if L[0] <= onset]
+                if free:
+                    li = min(free, key=lambda i: abs(lines[i][1] - avg))
+                else:
+                    li = len(lines)
+                    lines.append([None, avg])
+                lines[li][0] = (onset[0], onset[1] + max(1, dur))
+                lines[li][1] = avg
+                for c in chord:
+                    out[c[0]] = ('auto', prog, sub, li)
+    return out
 
 
 class _BaseREMI:
@@ -197,157 +287,90 @@ class _BaseREMI:
             return token_ids, metadata
         return token_ids
 
-    def _split_to_four_voices(self, merged: list) -> list:
-        """v0.3.4: 统一四声部拆分 — 所有 raw 格式共享同一算法。
+    def _split_to_four_voices(self, merged: list, lines: list | None = None) -> list:
+        """v0.4.5: 声部槽分配 —— 按**源谱声部线**装配，不再按音高重排。
 
-        多 sub 位置（双手/多轨同时存在）:
-          - 高音 sub → V0(最高音) + V1(其余)
-          - 低音 sub → V3(最低音) + V2(其余)
-          - 中间额外 sub (>2) → 按音高就近分配
+        槽位 = 一条声部线（MusicXML 的 `(part, voice)` 三元组；MIDI/PDMX 用
+        启发式：同一 (prog, sub) 内、同一 onset 同时值的和弦为一条线）。
+        同一条线全程不变，和弦成员永远不会被拆到多个槽。
 
-        单 sub / 单手位置: pitch-rank fallback → V0>V1>V2>V3。
-        单音 → V0。
-        >4 音: 第 5 音及之后合并到 V3。
+        排序：按线的平均音高降序 → 槽 0 = 最高线，末槽 = 最低线
+        （与 voice_weighted_loss 的「外声部」语义一致）。线数 > MAX_VOICE_SLOTS
+        时，按音符数保留前 N 条，其余线合并到平均音高最近的已保留槽。
 
-        三种输入格式 (MusicXML/PDMX/MIDI) 经过前置处理后,
-        merged 中 sub 均表示轨道/手信息, 本函数利用 sub 做
-        手感知拆分而非纯音高排序。
+        lines: 与 merged 等长的并行列表，音符条目给线的 key（None=非音符/
+        无原谱信息）。为 None 时用 `_auto_voice_lines` 从 (prog, sub) 推导。
         """
         from collections import defaultdict
 
-        # ── 收集: (measure, pos) → [(idx, part_key, pitch), ...]
-        #
-        # v0.4.4-fix15: 分组 key 必须是 **(prog, sub)** 而非单独的 sub。
-        #
-        # `part_program_map` 按 program **独立**计数 sub（`program_counts`），
-        # 因此 Piano part0 与 Violin part0 都是 sub=0。旧实现只用 sub 作 key，
-        # 不同乐器的同号 sub 被当成同一个 part 混在一起，再按音高排序分配
-        # SATB —— 乐器身份丢失，声部归属错乱。
-        pos_groups: dict = defaultdict(list)
-        for i, item in enumerate(merged):
-            if item[5] not in ('n', 'g'):
-                continue
-            _m, _pos, _prog, _sub, _pri, kind, data = item
-            pitch = data[0] if kind == 'n' else data[1]
-            pos_groups[(_m, _pos)].append((i, (_prog, _sub), pitch))
+        n_slots = getattr(self.tokenizer, 'MAX_VOICE_SLOTS', 8)
+        if not merged:
+            return merged
 
-        # ── 每个 part 的整体音区，用于判断它扮演高音手还是低音手 ──
-        #
-        # v0.4.2-fix7: `sub` 是「同一 program 内第几个 part」（见
-        # part_program_map 的构造），对标准钢琴双谱表恰好是 0=右手、
-        # 1=左手，但对单谱表、多轨、单手片段并不成立。所以左右手不能
-        # 由 sub 的编号直接定，要看该 part 在这场曲子里的整体音区：
-        # 音区更高的 part 扮演右手，更低的扮演左手。
-        #
-        # 旧实现把「单音位置」一律塞进 V0，导致只有左手低音的位置被标成
-        # 女高音，手信息完全丢失；单 sub 低音和弦也按音高 rank 占满
-        # V0/V1/V2，同样是错的。
-        sub_pitches: dict = defaultdict(list)
-        for notes in pos_groups.values():
-            for _i, part_key, pitch in notes:
-                sub_pitches[part_key].append(pitch)
-        sub_median = {s: sorted(ps)[len(ps) // 2] for s, ps in sub_pitches.items()}
-        # 只有 1 个 part 时无所谓手别，按「音区相对中场」判断高低。
-        if len(sub_median) >= 2:
-            hi_sub = max(sub_median, key=lambda s: sub_median[s])
-            lo_sub = min(sub_median, key=lambda s: sub_median[s])
+        if lines is not None:
+            pairs = sorted(
+                zip(merged, lines),
+                key=lambda pl: (pl[0][0], pl[0][1], pl[0][2], pl[0][3], pl[0][4]))
+            merged = [p[0] for p in pairs]
+            lines = [p[1] for p in pairs]
         else:
-            hi_sub = lo_sub = next(iter(sub_median), (0, 0))
+            # 从 merged 建 (idx, prog, sub, pitch, measure, pos, dur) 供启发式
+            recs = []
+            for i, item in enumerate(merged):
+                m, pos, prog, sub, pri, kind, data = item
+                if kind == 'n':
+                    recs.append((i, prog, sub, data[0], m, pos, data[2]))
+                elif kind == 'g':
+                    recs.append((i, prog, sub, data[1], m, pos, data[3]))
+            auto = _auto_voice_lines(recs)
+            lines = [auto.get(i) for i in range(len(merged))]
 
-        def _is_high_hand(part_key, pitch: int) -> bool:
-            """该 (part_key, pitch) 是否属于高音手。"""
-            if len(sub_median) >= 2:
-                if part_key == hi_sub:
-                    return True
-                if part_key == lo_sub:
-                    return False
-                # 中间 part: 与高音手中位数比较
-                return pitch >= sub_median[hi_sub] - 12
-            # 单 part: 用绝对音高判断（中央 C 及以上算高音区）
-            return pitch >= 60
+        # 线 → 条目索引
+        line_to_idx: dict = defaultdict(list)
+        for i, key in enumerate(lines):
+            if key is not None:
+                line_to_idx[key].append(i)
+        if not line_to_idx:
+            return merged
 
-        # ── 逐位置分配声部 ──
-        for (_m, _pos), notes in pos_groups.items():
-            n = len(notes)
-
-            if n <= 1:
-                # 单音：按手别归位，高音手→V0，低音手→V3。
-                i, part_key, pitch = notes[0]
-                voice = 0 if _is_high_hand(part_key, pitch) else 3
+        # 每条线的音符数 + 平均音高
+        stat = {}
+        for key, idxs in line_to_idx.items():
+            pitches = []
+            for i in idxs:
                 item = merged[i]
-                merged[i] = (item[0], item[1], item[2], voice, item[4], item[5], item[6])
-                continue
+                kind, data = item[5], item[6]
+                pitches.append(data[0] if kind == 'n' else data[1])
+            stat[key] = (len(idxs), sum(pitches) / max(1, len(pitches)))
 
-            # 按 part_key = (prog, sub) 分组（v0.4.4-fix15：不能只按 sub，
-            # 否则不同乐物的同号 sub 会被合并）
-            sub_groups: dict = {}
-            for (i, part_key, pitch) in notes:
-                sub_groups.setdefault(part_key, []).append((i, pitch))
+        ordered = sorted(stat, key=lambda k: (-stat[k][1], -stat[k][0]))
+        if len(ordered) > n_slots:
+            # 保留音符数最多的 n_slots 条，其余按平均音高就近并入
+            keep = sorted(ordered, key=lambda k: -stat[k][0])[:n_slots]
+            keep_set = set(keep)
+            keep_by_pitch = sorted(keep, key=lambda k: -stat[k][1])
+            slot_of = {k: i for i, k in enumerate(keep_by_pitch)}
+            for k in ordered:
+                if k in keep_set:
+                    continue
+                target = min(keep_by_pitch,
+                             key=lambda kk: abs(stat[kk][1] - stat[k][1]))
+                slot_of[k] = slot_of[target]
+        else:
+            slot_of = {k: i for i, k in enumerate(ordered)}
 
-            if len(sub_groups) >= 2:
-                # ── 多 part: hand-based split ──
-                sub_avg = {s: sum(p for _, p in g) / len(g)
-                           for s, g in sub_groups.items()}
-                sorted_subs = sorted(sub_avg, key=lambda s: sub_avg[s], reverse=True)
-                right_sub = sorted_subs[0]   # 高音 part → V0+V1
-                left_sub = sorted_subs[-1]   # 低音 part → V2+V3
-
-                right_indices = sorted(sub_groups[right_sub],
-                                       key=lambda x: x[1], reverse=True)
-                left_indices = sorted(sub_groups[left_sub],
-                                      key=lambda x: x[1])  # 升序, 最低在前
-
-                # 右手: 最高音→V0, 其余→V1
-                _set_voice(merged, right_indices[0][0], 0)
-                for idx, _ in right_indices[1:]:
-                    _set_voice(merged, idx, 1)
-
-                # 左手: 最低音→V3, 其余→V2
-                _set_voice(merged, left_indices[0][0], 3)
-                for idx, _ in left_indices[1:]:
-                    _set_voice(merged, idx, 2)
-
-                # 中间额外 part: 按音高就近分配
-                for s in sorted_subs[1:-1]:
-                    for idx, pitch in sub_groups[s]:
-                        if pitch >= sub_avg[right_sub] - 12:
-                            _set_voice(merged, idx, 1)
-                        else:
-                            _set_voice(merged, idx, 2)
-            else:
-                # ── 单 part: pitch-rank，但整体定位到该手的声部区 ──
-                #
-                # v0.4.2-fix7: 旧实现无条件 v = rank，于是一个只出现在
-                # 低音区的左手和弦（C3-E3-G3）会占满 V0/V1/V2，把「女高音」
-                # 「女低音」用在低音上，voice bias 与按声部累计的 DurSat
-                # 都建立在错误归属上。
-                #
-                # 现在按这组音的整体音区决定落在哪一对声部：
-                #   高音手 / 高音区 → V0, V1, 溢出并入 V1
-                #   低音手 / 低音区 → V3, V2, 溢出并入 V2
-                sorted_notes = sorted(notes, key=lambda x: x[2], reverse=True)
-                group_high = _is_high_hand(sorted_notes[0][1], sorted_notes[0][2])
-                if group_high:
-                    slots = (0, 1)     # 顶点给 V0，其余给 V1
-                else:
-                    slots = (3, 2)     # 最低给 V3，其余给 V2
-                # 低音手内部：最低音应拿 V3，所以从低往高排
-                if not group_high:
-                    sorted_notes = list(reversed(sorted_notes))
-                for rank, (i, part_key, pitch) in enumerate(sorted_notes):
-                    v = slots[0] if rank == 0 else slots[1]
-                    _set_voice(merged, i, v)
+        for i, key in enumerate(lines):
+            if key is not None:
+                _set_voice(merged, i, slot_of[key])
 
         # v0.3.4: 不填 Rest——声部按需出现，空缺声部不出现在 token 序列
-        # 模型通过 voice_count_ids 感知活跃声部数
-
         # 重排序: (measure, pos, prog, sub, priority)
         merged.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
         return merged
 
     # Backward-compat alias
-    def _voice_split_piano(self, merged: list) -> list:
-        return self._split_to_four_voices(merged)
+    def _voice_split_piano(self, merged: list, lines: list | None = None) -> list:
+        return self._split_to_four_voices(merged, lines=lines)
 
     def _assemble_events(self, merged: list, tonic_midi: int,
                          key_changes: list, key_name: str | None
@@ -593,6 +616,9 @@ class MusicXMLToREMI(_BaseREMI):
         all_notes: List[Tuple[int, int, int, int, int, int]] = []
         all_rests: List[Tuple[int, int, int, int]] = []       # (m, pos, part, dur)
         all_grace_notes: List[Tuple[int, int, int, str, int, int, int]] = []  # (m, pos, part, gtype, pitch, vel, dur)
+        # v0.4.5: 原谱声部线 key，与 all_notes / all_grace_notes 一一对应
+        _note_line_of: Dict[int, Any] = {}
+        _grace_line_of: Dict[int, Any] = {}
         last_timesig: Optional[str] = None
 
         # ── 收集 Spanner 类标记（不在 measure.flatten 中）───
@@ -651,6 +677,7 @@ class MusicXMLToREMI(_BaseREMI):
                     continue
 
                 positions_in_measure = max(1, int(measure_dur / self.quarter_per_position))
+                _voice_map = _measure_voice_map(measure)
                 flat = measure.flatten()
 
                 # ── 非音符标记提取 ──────────────────────────
@@ -783,13 +810,17 @@ class MusicXMLToREMI(_BaseREMI):
                     is_grace = getattr(elem.duration, 'isGrace', False)
                     if is_grace:
                         gn_type = 'acciaccatura' if getattr(elem.duration, 'slash', False) else 'appoggiatura'
+                        _gline = _voice_line_id(elem, _voice_map)
                         for p in pitches:
                             all_grace_notes.append((measure_idx, pos, part_idx, gn_type,
                                                     p, vel_level, 1))
+                            _grace_line_of[len(all_grace_notes) - 1] = (part_idx, _gline)
                         continue  # 倚音不进入 all_notes
 
+                    _vline = _voice_line_id(elem, _voice_map)
                     for p in pitches:
                         all_notes.append((measure_idx, pos, part_idx, p, vel_level, dur_positions))
+                        _note_line_of[len(all_notes) - 1] = (part_idx, _vline)
 
                     # Tuplet 检测
                     tuplet_key = None
@@ -837,6 +868,8 @@ class MusicXMLToREMI(_BaseREMI):
             return []
 
         merged: List[Tuple[int, int, int, int, float, str, tuple]] = []
+        # v0.4.5: 与 merged 等长的原谱声部线 key（非音符为 None）
+        _merged_lines: List[Any] = []
 
         for m_idx, pos, p_idx, ttype, val in extra:
             if ttype == REMITokenizer.TUPLET_END:
@@ -847,18 +880,20 @@ class MusicXMLToREMI(_BaseREMI):
                 priority = 1
             prog, sub = part_program_map[p_idx]
             merged.append((m_idx, pos, prog, sub, priority, 'x', (ttype, val)))
-        for m_idx, pos, p_idx, p, vl, dr in all_notes:
+            _merged_lines.append(None)
+        for _i, (m_idx, pos, p_idx, p, vl, dr) in enumerate(all_notes):
             prog, sub = part_program_map[p_idx]
             merged.append((m_idx, pos, prog, sub, 2, 'n', (p, vl, dr)))
+            _merged_lines.append(_note_line_of.get(_i))
         for m_idx, pos, p_idx, dr in all_rests:
             prog, sub = part_program_map[p_idx]
             merged.append((m_idx, pos, prog, sub, 2.5, 'r', (dr,)))
-        for m_idx, pos, p_idx, gn_type, gn_pitch, gn_vel, gn_dur in all_grace_notes:
+            _merged_lines.append(None)
+        for _i, (m_idx, pos, p_idx, gn_type, gn_pitch, gn_vel, gn_dur) in enumerate(all_grace_notes):
             prog, sub = part_program_map[p_idx]
             merged.append((m_idx, pos, prog, sub, 1.5, 'g', (gn_type, gn_pitch, gn_vel, gn_dur)))
-
-        merged.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
-        merged = self._voice_split_piano(merged)
+            _merged_lines.append(_grace_line_of.get(_i))
+        merged = self._voice_split_piano(merged, lines=_merged_lines)
         return self._assemble_events(merged, tonic_midi, key_changes, key_name)
 
 

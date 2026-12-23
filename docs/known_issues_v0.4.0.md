@@ -1,8 +1,8 @@
-# Chopinote-AI Known Issues（v0.4.4）
+# Chopinote-AI Known Issues（v0.4.5）
 
-> 基线: `v0.3.4` (`6cfa7c2a`)；当前版本: `v0.4.4`
+> 基线: `v0.3.4` (`6cfa7c2a`)；当前版本: `v0.4.5`
 > 活动分支: `chopinote/connection-test`
-> 更新至: v0.4.4。架构细节见 [`ARCHITECTURE.md`](ARCHITECTURE.md)，
+> 更新至: v0.4.5。架构细节见 [`ARCHITECTURE.md`](ARCHITECTURE.md)，
 > 全局一致性审查修复清单见 [`ROADMAP.md`](ROADMAP.md#v042-fix6--全局一致性审查修复已实施)。
 
 ## Open

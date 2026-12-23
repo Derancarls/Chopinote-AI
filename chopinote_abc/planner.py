@@ -94,17 +94,17 @@ def detect_active_voices(seed_tokens: list[int], tokenizer) -> list[int]:
 def voice_count_to_plan(count: int) -> list[int]:
     """用户指定的声部数 → 活跃声部列表。
 
-    2 → [0, 3]  (主高音 + 主低音 = 旋律+贝斯骨架)
-    3 → [0, 1, 3] (主高+次高+主低)
-    4 → [0, 1, 2, 3] (SATB 全开)
+    v0.4.5: 声部槽从 4 扩到 8（MAX_VOICE_SLOTS），这里不再写死
+    [0,1,2,3]。按数量取前 N 个槽：2 → [0, 1]，4 → [0, 1, 2, 3]，
+    8 → [0..7]；0/1 归为单声部 [0]。
     """
-    if count >= 4:
-        return [0, 1, 2, 3]
-    if count == 3:
-        return [0, 1, 3]
-    if count == 2:
-        return [0, 3]
-    return [0, 1, 2, 3]
+    from chopinote_dataset.tokenizer import REMITokenizer
+
+    max_slots = len(REMITokenizer.VOICE_NAMES)
+    n = max(1, min(int(count), max_slots))
+    if n == 1:
+        return [0]
+    return list(range(n))
 
 
 def plan_structure(seed_tokens: list[int], tokenizer,

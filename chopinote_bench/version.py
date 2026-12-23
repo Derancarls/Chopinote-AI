@@ -25,7 +25,8 @@ BENCHMARK_VERSION = "v1.1"
 #   7bda35c (fix10) protocol 拒绝 outputs/ 内的符号链接目录
 # 按本文件自己的冻结规则（"METRICS_VERSION 变化，表示指标实现或定义有改动"），
 # 这些都必须递增。
-METRICS_VERSION = "4"
+# v0.4.5: L1 声部数门槛 4→8（voice_count 判据的分母变了，指标含义随之改变）。
+METRICS_VERSION = "5"
 REPORT_SCHEMA_VERSION = "3"
 
 # ── 续写任务协议常量（v1 固定，不随模型变化）────────────────────

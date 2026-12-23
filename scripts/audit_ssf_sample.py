@@ -152,7 +152,7 @@ def _resolve_progress_file(lmdb_path: str, filename: str) -> str:
 
 
 def _scan_lmdb_ids(store, dtype: str) -> list[str]:
-    """从 LMDB 扫描已写 `v5:<file_id>:<dtype>` 的 file_id（升序去重）。
+    """从 LMDB 扫描已写 `v6:<file_id>:<dtype>` 的 file_id（升序去重）。
 
     进度文件缺失时的兜底，避免硬编码 `/root/autodl-tmp/*_done.txt` 导致
     非 AutoDL 环境直接崩或误报「没有样本」。
@@ -525,7 +525,7 @@ def main():
     else:
         print(f"  进度文件不存在: {DONE_FILE}")
 
-    # done 文件缺失或不足时，从 LMDB 扫描已写 `v5:<id>:ssf` 的 file_id
+    # done 文件缺失或不足时，从 LMDB 扫描已写 `v6:<id>:ssf` 的 file_id
     if len(done_ids) < args.num_samples:
         try:
             scanned = _scan_lmdb_ids(store, 'ssf')

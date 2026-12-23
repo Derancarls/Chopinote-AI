@@ -697,6 +697,30 @@ def review_musicxml(
     return inspections
 
 
+def _collect_piano_voices(tokens: list[int], tokenizer) -> set[int]:
+    """扫描 token 流，返回 prog=0（钢琴）出现过的声部槽号集合。
+
+    与 renderer `_merge_piano_parts` 的分半规则同源：必须看到全部活跃槽
+    才能决定哪一半是右手，所以要在统计音符之前先扫一遍。
+    """
+    voices: set[int] = set()
+    prog = 0
+    for t in tokens:
+        ts = tokenizer.decode_token(t)
+        if ts.startswith('<Program '):
+            try:
+                prog = int(ts[len('<Program '):-1].split('_', 1)[0])
+            except ValueError:
+                pass
+        elif ts.startswith('<Voice '):
+            if prog == 0:
+                try:
+                    voices.add(int(ts[len('<Voice '):-1]))
+                except ValueError:
+                    pass
+    return voices
+
+
 def compare_tokens_to_xml(
     tokens: list[int],
     tokenizer,
@@ -735,6 +759,17 @@ def compare_tokens_to_xml(
         'part_mismatches': [],
         'ok': True,
     }
+
+    # ── v0.4.5: 钢琴声部信道的「右手/左手」分组 ──
+    # renderer._merge_piano_parts 现在按**实际活跃槽位分半**（不再固定
+    # V0/V1→右手、V2/V3→左手），roundtrip 对比必须用同一规则，否则
+    # staff 音符数永远对不上。
+    _piano_voice_subs = _collect_piano_voices(tokens, tokenizer)
+    _pv_sorted = sorted(_piano_voice_subs)
+    _pv_split = max(1, (len(_pv_sorted) + 1) // 2)
+    # 没有任何 <Voice> token 时（例如只给骨架的测试/旧序列）全部归到槽 0，
+    # 槽 0 按右手处理 —— 与旧实现 `voice in (0, 1) → group 0` 的默认一致。
+    _piano_right = set(_pv_sorted[:_pv_split]) if _pv_sorted else {0}
 
     # ── 从 token 统计音符数 ──
     token_part_notes: dict[int, int] = {}
@@ -793,7 +828,7 @@ def compare_tokens_to_xml(
             current_tonic_midi = tonic_name_to_midi(name.removesuffix('m'))
         elif ts.startswith(note_on_prefix):
             if current_program == 0:
-                group = 0 if current_voice in (0, 1) else 1
+                group = 0 if current_voice in _piano_right else 1
                 token_part_notes[group] = token_part_notes.get(group, 0) + 1
             else:
                 group = 2 + current_program
@@ -882,7 +917,7 @@ def compare_tokens_to_xml(
             f'总音符: token={total_token_notes} XML={total_xml_notes} '
             '(渲染器多出音符)')
 
-    # 钢琴四声部渲染为两行谱表：V0/V1→staff 0，V2/V3→staff 1。
+    # 钢琴声部槽渲染为两行谱表：活跃槽前一半→staff 0，后一半→staff 1。
     # 只有单钢琴场景才做分部严格对比；多 Program 在 fast renderer 中
     # 的 program→part 身份不稳定，先以总音符数和丢/多音检测为准。
     if programs_seen <= {0} and total_token_notes == total_xml_notes:

@@ -22,7 +22,7 @@ def _get_constants():
     t = REMITokenizer(32, 8)
 
     tonic_ids = {t.encode_token(f'<Tonic {n}>'): n for n in t.TONIC_NAMES}
-    voice_ids = {t.encode_token(f'<Voice {v}>'): v for v in range(4)}
+    voice_ids = {t.encode_token(f'<Voice {v}>'): v for v in range(len(t.VOICE_NAMES))}
     note_ids = [t.encode_token(f'<Note_ON {i}>') for i in range(-60, 61)]
     # grid 32（v0.4.2）：Position 词表上界是 t.grid_size，不是 16。
     pos_ids = [t.encode_token(f'<Position {i}>') for i in range(t.grid_size)]
@@ -264,7 +264,7 @@ def _resolve_progress_file(lmdb_path: str, filename: str) -> str:
 
 
 def _scan_lmdb_ids(store, dtype: str) -> list[str]:
-    """从 LMDB 扫描已写 `v5:<file_id>:<dtype>` 的 file_id（升序去重）。"""
+    """从 LMDB 扫描已写 `v6:<file_id>:<dtype>` 的 file_id（升序去重）。"""
     from chopinote_dataset.lmdb_store import LMDBStore
 
     ids: list[str] = []
@@ -319,7 +319,7 @@ def main():
     else:
         print(f"  进度文件不存在: {DONE_FILE}")
 
-    # done 文件缺失或不足时，从 LMDB 扫描已写 `v5:<id>:func` 的 file_id
+    # done 文件缺失或不足时，从 LMDB 扫描已写 `v6:<id>:func` 的 file_id
     if len(done_ids) < args.num_samples:
         try:
             scanned = _scan_lmdb_ids(store, 'func')

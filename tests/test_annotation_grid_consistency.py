@@ -147,8 +147,12 @@ def test_sections_token_ids_resolve_correctly():
     # 这些必须是真实记号，不能是 MASK
     assert mask not in expected_repeat
     assert mask not in expected_jump
-    assert expected_repeat == {418, 419, 420, 421}
-    assert expected_jump == {422, 423, 424, 425, 426}
+    assert len(expected_repeat) == 4
+    assert len(expected_jump) == 5
+    # v0.4.5: 声部槽 4→8 让词表 606→654，FigV/Sec 之后的 ID 整体位移，
+    # 结构记号不再固定在 418..426。这里不再断言绝对 ID（每次词表变化都会
+    # 失效），改为断言它们落在词表的 Repeat/Jump 区段内且互不重叠。
+    assert not (expected_repeat & expected_jump)
 
     # 逐个确认解码回来是记号名而不是 Dynamic
     for tid in expected_repeat | expected_jump:
@@ -156,17 +160,28 @@ def test_sections_token_ids_resolve_correctly():
         assert 'Repeat' in s or 'Jump' in s, f'{tid} → {s} 不是结构记号'
 
 
-def test_old_wrong_ids_were_dynamic_tokens():
-    """固化历史事实：386..394 是力度记号，不是结构记号。
+def test_structure_marker_ids_are_not_dynamics():
+    """结构记号 ID 不得落在力度记号区段里。
 
-    这条防止有人「好心」把旧 ID 改回去。
+    v0.4.2-fix20 的历史 bug：写死的 {386..389} / {390..394} 在 grid=32
+    词表里是 <Dynamic p> ~ <Dynamic sfp>，段落标注把力度当成了反复。
+    这里从 tokenizer 反查两个区段，断言二者互斥 —— 比写死绝对 ID 更稳。
     """
     from chopinote_dataset.tokenizer import REMITokenizer
 
     tk = REMITokenizer()
-    for tid in range(386, 395):
-        s = tk.decode_token(tid)
-        assert 'Dynamic' in s, f'{tid} → {s}，预期是 <Dynamic ...>'
+    structure = {tk.encode_token(n) for n in (
+        '<Repeat start>', '<Repeat end>', '<Repeat volta_1>', '<Repeat volta_2>',
+        '<Jump da_capo>', '<Jump dal_segno>', '<Jump segno>',
+        '<Jump coda>', '<Jump fine>')}
+    dynamics = {tk.encode_token(f'<Dynamic {d}>') for d in (
+        'pppp', 'ppp', 'pp', 'p', 'mp', 'mf', 'f', 'ff', 'fff', 'ffff',
+        'sfz', 'sfp', 'sf', 'fz', 'fp', 'rf', 'rfz', 'sffz', 'sfpp')}
+    assert structure and dynamics
+    assert not (structure & dynamics), (
+        f'结构记号与力度记号 ID 重叠: {structure & dynamics}')
+    for tid in structure:
+        assert 'Repeat' in tk.decode_token(tid) or 'Jump' in tk.decode_token(tid)
 
 
 def test_positions_cover_full_grid():

@@ -206,6 +206,11 @@ class REMITokenizer:
 
     MAX_SUBTRACKS = 4
     MAX_BEATS = 16
+    # 声部槽位数（v0.4.5）。槽 = 源谱的一条声部线 (part, staff, voice)，
+    # 不是音高排名。抽样 320 首真实曲目：有效线数 p50=4~5 / p90=6~7 / max=8，
+    # 单小节同时活跃线数 max=8 —— 8 个槽位覆盖全部曲目（仅 1 首需合并零星线）。
+    # 旧值 4（SATB）不够：>50% 的钢琴/艺术歌曲有 4 条以上有效声部线。
+    MAX_VOICE_SLOTS = 8
 
     def bar_capacity(self, time_signature: str,
                      grid_size: int | None = None) -> int:
@@ -260,8 +265,10 @@ class REMITokenizer:
         80, 81, 87, 89,
     ]
 
-    # 4 个声部 (SATB)
-    VOICE_NAMES = ['0', '1', '2', '3']
+    # 声部槽位名（v0.4.5：从 4 个扩到 MAX_VOICE_SLOTS=8 个）。
+    # 槽号越大音区越低：0=最高声部，7=最低声部（与 voice_weighted_loss 的
+    # 「外声部」概念一致）。由 MAX_VOICE_SLOTS 派生，避免两处数字不一致。
+    VOICE_NAMES = [str(i) for i in range(MAX_VOICE_SLOTS)]
 
     # 12 个织体类型
     FIGURATION_NAMES = [
@@ -494,8 +501,9 @@ class REMITokenizer:
         self._id_to_token[idx] = self.SEC_SUM
         idx += 1
 
-        # ── v0.3.2 gen5: Per-voice Figuration (4 voices × 11 non-none types = 44) ──
-        # "none" is implicit (no token emitted), only non-none types get tokens
+        # ── v0.3.2 gen5: Per-voice Figuration (MAX_VOICE_SLOTS × 11 non-none types) ──
+        # "none" is implicit (no token emitted), only non-none types get tokens.
+        # v0.4.5: 声部槽 4→8，FigV 由 44 个扩到 88 个。
         for v in self.VOICE_NAMES:
             for fname in self.FIGURATION_NAMES:
                 if fname == 'none':
@@ -517,6 +525,18 @@ class REMITokenizer:
     @property
     def vocab_size(self) -> int:
         return len(self._token_to_id)
+
+    def vocab_fingerprint(self) -> dict:
+        """词表指纹：词表变体变化后（如声部槽 4→8、grid/速度档位）旧 token
+        文件与 embedding 不再兼容，用它做加载前校验。"""
+        return {
+            'vocab_size': self.vocab_size,
+            'max_voice_slots': self.MAX_VOICE_SLOTS,
+            'grid_size': self.grid_size,
+            'velocity_levels': self.velocity_levels,
+            'n_voice_tokens': len(self.VOICE_NAMES),
+            'n_figv_tokens': len(self.VOICE_NAMES) * (len(self.FIGURATION_NAMES) - 1),
+        }
 
     @property
     def pad_token_id(self) -> int:

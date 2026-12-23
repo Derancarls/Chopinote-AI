@@ -73,7 +73,7 @@ class BHardBans:
         <Voice N>。此方法作为 B1 硬兜底。
         """
         self.inactive_voice_tokens.clear()
-        for v in range(4):
+        for v in range(len(tokenizer.VOICE_NAMES)):
             if v not in active_voices:
                 tid = tokenizer.encode_token(f'{tokenizer.VOICE} {v}>')
                 self.inactive_voice_tokens.add(tid)

@@ -14,7 +14,7 @@
   - bar_funcs:     小节级 (TonicField + LocalField + Markov)
   - beat_funcs:    节拍级 (BeatField + 局部 Markov) ← 主粒度
 
-输出格式 (LMDB key: v5:<file_id>:func):
+输出格式 (LMDB key: v6:<file_id>:func):
   {
     "version": 3,
     "section_funcs": [{"section": i, "func": "T"|"SD"|"D"|"SDom"|"non-func", "ratio": 0.X}, ...],

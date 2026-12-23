@@ -1,6 +1,6 @@
 # Chopinote-AI 系统架构说明书
 
-> **版本**：v0.4.4（基线 `0f8044d`，分支 `chopinote/connection-test`）
+> **版本**：v0.4.5（基线 `0f8044d`，分支 `chopinote/connection-test`）
 > **日期**：2026-12-18
 > **性质**：技术架构论文式说明书。所有公式与常量均从当前代码提取，附函数/模块名溯源（行号易漂移，一律以函数名为准）。
 > **语言**：主体中文，术语保留英文。
@@ -16,11 +16,11 @@ Chopinote-AI 是一个面向古典钢琴音乐续写的符号音乐生成系统�
 种子，系统生成曲式完整、和声合理、声部清晰的续写，输出标准 MusicXML。其核心是
 一个 1.21B 参数的 decoder-only Transformer，但区别于纯序列预测路线，系统将音乐
 理论作为**一等架构先验**显式嵌入：以三粒度 × 12 = 36 维主音锚定半音场（SSF，因果累积）
-替代离散调性/和弦 token，以四声部时间切片建模 SATB 织体，以段落感知注意力偏置编码
+替代离散调性/和弦 token，以 8 声部线装配建模多声部织体，以段落感知注意力偏置编码
 曲式结构，并以一个六层 ABC 认知引擎（感知 A → 生成 → 决策 B → 评价进化 C）在推理时
 施加硬约束、动态调参与质量反馈。训练采用多任务损失（next-token + 段落/主音预测 +
 SSF 重建 + Z-loss）、两阶段课程；DPO 偏好优化为 opt-in（默认关闭）。本文档以论文式
-结构逐模块给出数学原理、参与运算的张量与精确常量，全部公式从当前代码（v0.4.4，
+结构逐模块给出数学原理、参与运算的张量与精确常量，全部公式从当前代码（v0.4.5，
 基线 `0f8044d`）提取并附函数/模块名溯源。
 
 **关键词**：符号音乐生成；Decoder-only Transformer；REMI 表示；滑动音阶场（SSF）；认知约束引擎；课程训练；直接偏好优化
@@ -64,7 +64,7 @@ ABC 引擎定义的可行域（B1 硬约束）。与无约束语言模型不同�
 | 先验 | 架构载体 | 替代的隐式学习负担 |
 |------|---------|------------------|
 | 调性/和声连续性 | SSF 三粒度 × 12 = 36 维因果主音锚定场（§2.4, §3.1） | 离散 Key/Chord token 的组合爆炸 |
-| 多声部织体 | 四声部时间切片 + voice bias（§2.3, §3.5） | 从单轨序列隐式分离声部 |
+| 多声部织体 | 声部线装配（8 槽）+ voice bias（§2.3, §3.5） | 从单轨序列隐式分离声部 |
 | 曲式结构 | 段落感知注意力 α/β/γ/δ（§3.4） | 长程结构依赖 |
 | 理论合法性 | ABC 引擎 B1 硬约束 + C 反馈（§6） | 靠 loss 惩罚隐式规避非法输出 |
 
@@ -77,9 +77,9 @@ ABC 引擎定义的可行域（B1 硬约束）。与无约束语言模型不同�
 
 ```
 MusicXML/MIDI/PDMX
-   │  converter（量化 + 主音锚定 + 四声部拆分）
+   │  converter（量化 + 主音锚定 + 声部线装配）
    ▼
-REMI token 序列（606 词表）
+REMI token 序列（654 词表）
    │  标注管线（SSF → Func → Cadence → Section；Fig 独立）
    ▼
 LMDB（v5:<file_id>:<dtype>，8 种数据）
@@ -102,14 +102,14 @@ ABC 引擎在推理时环绕 Transformer：A 层（A1 框架记忆 / A2 动机 /
 
 **贡献**：
 1. 三粒度 SSF 连续调性表示，统一替代离散调性/和弦 token；
-2. 手感知四声部拆分与 attention 级声部偏置；
+2. 声部线装配与 attention 级声部偏置；
 3. 段落感知注意力的四标量偏置及其梯度检查点内重建（显存优化）；
 4. 六层 ABC 认知闭环，将乐理约束从 loss 层提升到解码层；
 5. 框架-内容分离的推理范式，确定性结构 token 不占用模型概率质量。
 
 **局限**（详见 §8）：
 - 正式 1.21B 训练与 GPU 推理尚未验收，当前验证基于 CPU 微型模型与单元测试；
-- v0.4.2 词表变更（574→606）使旧语料与 checkpoint 失效，需重标注；
+- v0.4.2 词表变更（574→606）与 v0.4.5 的 606→654（声部槽 4→8）使旧语料与 checkpoint 失效，需重标注；
 - 空 Voice 槽标记与训练分布仍不一致（方向 A 待实施）；
 - beat 级功能场为 bar 级降级实现。
 
@@ -161,7 +161,7 @@ C 大调，右手高音声部，第 0 个十六分格，弹比主音高 4 个半
 
 ### 2.1 REMI 词表
 
-**一句话**：定义模型"认识哪些词"，一共 606 个。
+**一句话**：定义模型"认识哪些词"，一共 654 个。
 
 **打个比方**：像是给模型编一本小词典。词分几大类——
 
@@ -175,8 +175,9 @@ C 大调，右手高音声部，第 0 个十六分格，弹比主音高 4 个半
 **关键理解**：模型**只负责写内容词**。结构词由 ABC 引擎的 A1 提前排好版直接插进去
 （见 §5.1），模型不需要浪费脑力去猜"这里该不该有小节线"。
 
-词表由 `REMITokenizer(grid_size=32, velocity_levels=8)` 顺序构建，实测 $V=606$
-（`chopinote_dataset/tokenizer.py`）。完整分类与 ID 区间：
+词表由 `REMITokenizer(grid_size=32, velocity_levels=8)` 顺序构建，实测 $V=654$
+（`chopinote_dataset/tokenizer.py`；v0.4.5 把声部槽 4→8，voice 与 FigV 各扩
+一倍，旧的 606 词表 token 不再兼容）。完整分类与 ID 区间：
 
 | 类别 | 数量 | ID 区间 | 形式 / 语义 |
 |------|------|---------|-----------|
@@ -184,33 +185,33 @@ C 大调，右手高音声部，第 0 个十六分格，弹比主音高 4 个半
 | Bar | 1 | 4 | `<Bar>` 小节边界 |
 | Position | 32 | 5–36 | `<Position 0..31>` 固定十六分格位 |
 | Program | 172 | 37–208 | 43 乐器 × 4 subtrack |
-| Voice | 4 | 209–212 | `<Voice 0..3>` SATB |
-| Note_ON | 121 | 213–333 | `<Note_ON i>`，$i\in[-60,+60]$ 主音相对半音 |
-| Velocity | 8 | 334–341 | `<Velocity 0..7>` |
-| Duration | 32 | 342–373 | `<Duration 1..32>` 十六分格数 |
-| Clef | 9 | 374–382 | treble/bass/alto/… |
-| Dynamic | 19 | 383–401 | pppp…ffff + sfz 等 |
-| Hairpin | 2 | 402–403 | cresc/dim |
-| Artic | 6 | 404–409 | staccato/accent/… |
-| Ornament | 4 | 410–413 | trill/mordent/turn/tremolo |
-| Pedal | 2 | 414–415 | start/end |
-| Slur | 2 | 416–417 | start/end |
-| Repeat | 4 | 418–421 | start/end/volta_1/volta_2 |
-| Jump | 5 | 422–426 | da_capo/dal_segno/… |
-| Tempo | 22 | 427–448 | `<Tempo b>`，$b\in\{30,40,\dots,240\}$ |
-| Tuplet | 21 | 449–469 | 20 比率 + `<TupletEnd>` |
-| TimeSig | 14 | 470–483 | 2/4…7/8 |
-| Rest | 1 | 484 | `<Rest>` |
-| GraceNote | 3 | 485–487 | acciaccatura/appoggiatura/grace |
-| Tonic | 12 | 488–499 | `<Tonic X>` 12 主音 |
-| Beat | 16 | 500–515 | `<Beat 1..16>` |
-| Octave | 5 | 516–520 | 8va/8vb/15ma/15mb/end |
-| Arpeggio | 1 | 521 | `<Arpeggio>` |
-| Bass | 12 | 522–533 | `<Bass pc>` 低音 pitch class |
-| Section | 21 | 534–554 | 13 命名 + '0'..'7' |
-| SecSum | 1 | 555 | `<SecSum>` |
-| FigV | 44 | 556–599 | `<FigV{v} {type}>` 4 声部 × 11 类 |
-| Cadence | 6 | 600–605 | `<Cad X>`，X∈{none,PAC,IAC,HC,DC,PC} |
+| Voice | 8 | 209–216 | `<Voice 0..7>` 声部槽（见 §2.3） |
+| Note_ON | 121 | 217–337 | `<Note_ON i>`，$i\in[-60,+60]$ 主音相对半音 |
+| Velocity | 8 | 338–345 | `<Velocity 0..7>` |
+| Duration | 32 | 346–377 | `<Duration 1..32>` 十六分格数 |
+| Clef | 9 | 378–386 | treble/bass/alto/… |
+| Dynamic | 19 | 387–405 | pppp…ffff + sfz 等 |
+| Hairpin | 2 | 406–407 | cresc/dim |
+| Artic | 6 | 408–413 | staccato/accent/… |
+| Ornament | 4 | 414–417 | trill/mordent/turn/tremolo |
+| Pedal | 2 | 418–419 | start/end |
+| Slur | 2 | 420–421 | start/end |
+| Repeat | 4 | 422–425 | start/end/volta_1/volta_2 |
+| Jump | 5 | 426–430 | da_capo/dal_segno/… |
+| Tempo | 22 | 431–452 | `<Tempo b>`，$b\in\{30,40,\dots,240\}$ |
+| Tuplet | 21 | 453–473 | 20 比率 + `<TupletEnd>` |
+| TimeSig | 14 | 474–487 | 2/4…7/8 |
+| Rest | 1 | 488 | `<Rest>` |
+| GraceNote | 3 | 489–491 | acciaccatura/appoggiatura/grace |
+| Tonic | 12 | 492–503 | `<Tonic X>` 12 主音 |
+| Beat | 16 | 504–519 | `<Beat 1..16>` |
+| Octave | 5 | 520–524 | 8va/8vb/15ma/15mb/end |
+| Arpeggio | 1 | 525 | `<Arpeggio>` |
+| Bass | 12 | 526–537 | `<Bass pc>` 低音 pitch class |
+| Section | 21 | 538–558 | 13 命名 + '0'..'7' |
+| SecSum | 1 | 559 | `<SecSum>` |
+| FigV | 88 | 560–647 | `<FigV{v} {type}>` 8 声部 × 11 类 |
+| Cadence | 6 | 648–653 | `<Cad X>`，X∈{none,PAC,IAC,HC,DC,PC} |
 
 **grid_size 语义（v0.4.2 关键变更）**：一个 position 恒为 $q=0.25$ quarter（十六分
 音符），`grid_size` 只界定 Position/Duration 词表上界，**不再是小节容量**。小节容量
@@ -266,35 +267,46 @@ KeyAnalyzer 每 4 小节分段检测，在换调小节发新 `<Tonic>`。
 Position 变化时发 `Position → Bass(该位置最低 MIDI%12)`；Program/Voice 为 delta 编码，
 Bar 处重置强制声明。Tempo 量化 $bpm=10\lfloor\mathrm{clamp}(\mathrm{round}(b),30,240)/10\rfloor$。
 
-### 2.3 四声部时间切片
+### 2.3 声部线装配（v0.4.5）
 
-**一句话**：把钢琴谱上"一堆同时响的音"，自动分派到四个声部（女高/女低/男高/男低），
-让模型关心"每个声部各自怎么走"而不是"这一坨音是什么"。
+**一句话**：为每条**声部线**（MusicXML 里一段独立单声部的线性序列）分配一个声部槽，
+一共 8 个槽（`<Voice 0..7>`）。槽位 = 一条线，**不再按音高排名重排**。
 
-**打个比方**：这就像把一锅乱炖**分装到四个碗里**。钢琴谱只有两行（右手/左手），但左手
-阿尔贝蒂低音其实是"低音 + 中音"两条线在跑；直接按两行喂给模型，它很难学会声部进行规则
-（平行五八度之类）。
+**为什么改**（v0.4.5 前的做法）：旧实现把每个时间点的音按音高从高到低分给
+V0→V3（固定四声部 SATB）。这与真实 MusicXML 记谱不符：
 
-拆分规则：**每个时间点按音高从高到低分给 V0→V1→V2→V3**——右手最高音→女高音 V0、
-其余→女低音 V1；左手最低音→男低音 V3、其余→男高音 V2。
+- MusicXML 的 `<voice>` 是**严格单声部**的线性序列（实测按 (staff, voice) 时间重叠
+  检查 0 例外），而且和弦成员**共享同一个 `<voice>`**。按音高重排会把和弦拆开、把
+  一条旋律线切碎成多个声部。
+- 4 个槽位不够：抽样 320 首真实曲目，有效声部线 p50=4~5、p90=6~7、max=8；单小节
+  同时活跃线数上限也是 8。
+
+**现在的规则**：
+
+- **MusicXML**：线 key = `(part_idx, voice.id)`（`converter.py::_measure_voice_map`
+  建立 `id(elem) → voice.id` 映射，再用 `_voice_line_id` 取）。`measure.flatten()`
+  会把 Voice 层压平，`getContextByClass(stream.Voice)` 只会拿到**最后一个** Voice
+  （实测同一小节里 voice 1 的音符被误报成 voice 2），所以必须在 flatten 前建映射、
+  按对象身份查表。取不到 voice 语境时退回 `'1'`（单声部），不丢音符。
+- **MIDI / PDMX**：没有原谱 voice，走启发式 `_auto_voice_lines`——同一
+  `(prog, sub)` 内，同一 onset 上**时值相同**的一组音算一个和弦（一条线）；线按
+  「最近空闲」复用（音高最近者），没有空闲才开新线。
+- **槽号排序**：按线的平均音高降序 → 槽 0 最高、末槽最低（与
+  `voice_weighted_loss` 的「外声部」语义一致）。
+- **超限压缩**：线数 > `MAX_VOICE_SLOTS`(8) 时，按音符数保留前 8 条，其余线并入
+  平均音高最近的已保留槽（`_split_to_four_voices`；抽样 23 首里 4 首触发）。
 
 **"不填 Rest"**：某声部在某位置没弹音就**什么都不写**，不补休止符——补休止符会让一个
 声部四个休止符就占满整小节时值预算，后面本该有音符的位置没法写（v0.4.2 修掉的 bug，
 §5.2）。空缺就是空缺，模型通过 `voice_count_ids` 感知有几个声部在响。
 
-`_split_to_four_voices`（`converter.py`）按 (measure,pos) 分组 kind∈{n,g}：
-
-- **单音**→V0。
-- **多 sub（双手/多轨）**：每 sub 平均音高 $\bar p_s$，降序定 right/left sub。
-  右手最高音→V0、其余→V1；左手最低音→V3、其余→V2；中间 sub 按
-  $p\ge\bar p_{right}-12$→V1 否则→V2。
-- **单 sub fallback**：音高降序 rank→$v=\min(rank,3)$，第 5 音及以后并入 V3。
-- **不填 Rest**：空缺声部不产生任何 token，模型经 `voice_count_ids` 侧信道感知活跃
-  声部数（`dataset.py::_compute_voice_counts`）。这是 v0.4.2-fix1 修复生成侧凭空补 Rest 的
-  训练侧依据（§5.2）。
-
 **priority 排序**：最终键 $(measure,pos,prog,sub,priority)$。MusicXML：TimeSig=0、
 标记=1、grace=1.5、note=2、rest=2.5、TupletEnd=3。
+
+**渲染回两行谱表**：`renderer._merge_piano_parts` 按**实际活跃槽位分半**——较高的
+前一半槽 → 右手（sub=0, 高音谱号），较低的后一半 → 左手（sub=1, 低音谱号）。旧实现
+写死 V0+V1=右手 / V2+V3=左手。`scoring.compare_tokens_to_xml` 用同一规则
+（`_collect_piano_voices` 先扫出全部活跃槽再分半）。
 
 > **实现差异**：PDMX 路径 position 仅钳 $G-1$，**无拍号容量钳位**（`converter.py::PDMXToREMI`），
 > 与 MusicXML/MIDI 不同（见 §8.2）。`fast_converter.process_midi_file_fast` 的
@@ -559,14 +571,14 @@ sec_bias/voice_bias 不加在 $x$ 上，而是作为加性 attention bias 传入
 
 | 侧信道 | 模块/形状 | vocab | 初始化 |
 |--------|----------|-------|--------|
-| token | `Embedding(606,2048)` | 606 | $\mathcal N(0,0.02^2)$，与 lm_head 绑定 |
+| token | `Embedding(654,2048)` | 654 | $\mathcal N(0,0.02^2)$，与 lm_head 绑定 |
 | measure | `Embedding(257,2048)` | 257 | $\mathcal N(0,0.02^2)$ |
 | measure_in_section | `Embedding(33,2048)` | 33 | **全零** |
 | section（实例 id） | `Embedding(65,2048)` | 65 | $\mathcal N(0,0.02^2)$，第 0 行置零 |
 | section_type | `Embedding(22,2048)` | 22 | $\mathcal N(0,0.02^2)$，第 0 行**不**置零 |
 | voice_count | `Embedding(17,2048)` | 17 | **全零** |
 | ssf_proj | `Linear(36,2048,bias=False)` | 连续 $\phi_t\in\mathbb R^{36}$ | $\mathcal N(0,0.02^2)$ |
-| voice | `Embedding(5,2048)` | 5 | **全零** |
+| voice | `Embedding(9,2048)` | 9 | **全零** |
 | fig | `Embedding(12,2048)` | 12 | **全零** |
 | cadence | `Embedding(6,2048)` | 6 | **全零** |
 | dur_sat | `Embedding(33,2048)` | 33 | **全零** |
@@ -731,7 +743,7 @@ dropout**，SDPA 路径训练 dropout=0.15（`model.py` 的 attention 实现）�
 $x\leftarrow x+\mathrm{Attn}(\mathrm{LN}_1(x))$，$x\leftarrow x+\mathrm{FFN}(\mathrm{LN}_2(x))$。
 
 **输出头**：
-- LM head `Linear(2048,606)`，**weight tying**（`token_embedding.weight=lm_head.weight`）；
+- LM head `Linear(2048,654)`，**weight tying**（`token_embedding.weight=lm_head.weight`）；
 - SectionPredictionHead：两个**单层线性**——key `Linear(2048,36)`（SSF 回归 MSE）、
   type `Linear(2048,23)`（22+1 类 CE）；
 - SSFReconstructionHead：单个 `Linear(2048,36)`（MSE）；
@@ -742,7 +754,7 @@ $x\leftarrow x+\mathrm{Attn}(\mathrm{LN}_1(x))$，$x\leftarrow x+\mathrm{FFN}(\m
 **一句话**：这个模型多大、参数都花在哪了。
 
 **打个比方**：**账本**。总账 1.21B，大头是 24 层 Transformer（每层 5035 万，共 12.08 亿，
-占 99.8%）；词嵌入表只有 124 万（词表才 606 个词）；所有侧信道 embedding 加起来不到 45 万，
+占 99.8%）；词嵌入表只有 134 万（词表才 654 个词）；所有侧信道 embedding 加起来不到 45 万，
 **几乎不占参数**（所以 §7 说侧信道消融的参数变化只有 0.034%）。每层里 attention 占 1677 万、
 FFN 占 3356 万——**FFN 是 attention 的两倍**。
 
@@ -751,14 +763,14 @@ FFN 占 3356 万——**FFN 是 attention 的两倍**。
 （含 2 个预留/opt-in：`use_harmony_color=False`、`use_cadence_contrastive=False`、
 `use_circular_ssf_loss=False`），TrainingConfig 另有 use_fp8 / use_sequence_packing / use_lmdb。
 
-**参数量实测合计 1,210,872,421（≈1.2109B）**：
+**参数量实测合计 1,210,931,790（≈1.2109B）**：
 
 | 组件 | 参数量 |
 |------|--------|
-| token_embedding（=lm_head，tied 计一次）606×2048 | 1,241,088 |
+| token_embedding（=lm_head，tied 计一次）654×2048 | 1,339,392 |
 | measure 257×2048 | 526,336 |
 | section+type (65+22)×2048 | 178,176 |
-| voice+count+fig+cad (5+17+12+6)×2048 | 81,920 |
+| voice+count+fig+cad (9+17+12+6)×2048 | 90,112 |
 | measure_in_section+dur_sat (33+33)×2048 | 135,168 |
 | func×3 3×5×2048 | 30,720 |
 | 每层 50,350,272 ×24 | 1,208,406,528 |
@@ -767,7 +779,7 @@ FFN 占 3356 万——**FFN 是 attention 的两倍**。
 | ssf_reconstruction_head (36×2048+36) | 73,764 |
 | type_head (23×2048+23) | 47,127 |
 | ln_f (2048×2) + 6 个偏置标量 | 4,102 |
-| **合计** | **1,210,872,421** |
+| **合计** | **1,210,931,790** |
 
 ### 3.9 FP8 线性层
 
@@ -1631,16 +1643,18 @@ voice_count_to_plan 等。
 > 这里说的是**代码逻辑测过了**，不是**生成质量好**。
 
 - **单元测试**：基线 `0f8044d` 上全量 `pytest tests/ -q` → **769 passed / 45 skipped**；
-  v0.4.4 全局审查后 → **782 passed / 45 skipped**（收集 827；跳过项为 fp8 39 + smoke 3 + rope 2 + section_attention 1，靠
+  v0.4.4 全局审查后 → **782 passed / 45 skipped**；v0.4.5 八声部线装配后 →
+  **1217 passed / 45 skipped**（跳过项为 fp8 39 + smoke 3 + rope 2 + section_attention 1，靠
   skipif/pytest.skip）。bench 测试 13 个文件共 219 项；contracts 子集（contracts+defaults+
-  bench 10 文件）合计 200 passed / 13 skipped；新增 `test_v044_consistency.py` 12 项
-  （裸环境 9 通过 / 3 因 torch 跳过），收集 **827** 项；以最新全量结果为准。
+  bench 10 文件）合计 200 passed / 13 skipped；`test_v044_consistency.py` 12 项
+  （裸环境 9 通过 / 3 因 torch 跳过）；`test_voice_line_assignment.py` 18 项；
+  以最新全量结果为准。
 - **变异检验**：拍号修复（qpp 改回旧公式 → 6 测试失败）、空槽修复（恢复凭空 Rest →
   2 测试失败）、form 作用域修复（form 移出签名 → AST 测试失败）、因果 SSF（移除
   token 序位判据 → 因果性测试失败）、B1 禁令顺序（移回 clear() 之前 → 源码断言失败）
   均经变异验证非空转。
 - **CPU 微型模型**跑通 Stage3、KV cache、侧信道、MusicXML 导出。
-- 词表 606、bar_capacity 14 拍号、参数量 1,210,872,421（1.2109B）、SSF 36 维、
+- 词表 654、bar_capacity 14 拍号、参数量 1,210,931,790（1.2109B）、SSF 36 维、
   DurSat 33 桶经实际实例化/解析核算确认。
 - `run_e2e_pipeline.py` 在 6 首真实钢琴曲上往返一致（319 小节 / 40323 token / 往返 100%）。
 - 本文档由 5 个并行只读提取代理逐文件核对公式/常量后撰写；提取中发现的两处
@@ -1657,8 +1671,9 @@ voice_count_to_plan 等。
 1. **1.21B 大模型从来没真正跑过完整训练和 GPU 推理**。
    所有验证都是在小模型和单元测试上做的。这意味着所有关于"生成质量"的说法
    都是设计意图，不是实测结果。
-2. **v0.4.2 改了词表（574→606），旧数据全部作废**。LMDB 里 160 万个文件的标注
-   得重新跑，旧 checkpoint 也加载不了。
+2. **词表改过两次（574→606、606→654），旧数据全部作废**。LMDB 里 160 万个文件的
+   标注得重新跑，旧 checkpoint 也加载不了。v0.4.5 那次的 606→654 来自声部槽
+   4→8（`<Voice>` 与 per-voice `<FigV>` 各扩一倍）。
 3. **织体标注需要至少 4 小节才有效**。如果 seed 只有 1-2 小节，织体提示卡全是 0。
 
 **当前仍成立的设计限制 / 未接线项**（其余问题与修复状态以 `known_issues_v0.4.0.md`
@@ -1726,7 +1741,7 @@ voice_count_to_plan 等。
 
 | 符号 | 含义 | 典型值/形状 |
 |------|------|-----------|
-| $V$ | 词表大小 | 606 |
+| $V$ | 词表大小 | 654 |
 | $d$ | 隐藏维度 `d_model` | 2048 |
 | $L$ | Transformer 层数 | 24 |
 | $H$ | 注意力头数 | 32 |
@@ -1757,7 +1772,7 @@ voice_count_to_plan 等。
 
 | 参数 | 值 | 意味着什么 |
 |------|-----|-----------|
-| `vocab_size` | 606 | 模型认得 606 个"词" |
+| `vocab_size` | 654 | 模型认得 654 个"词" |
 | `d_model` | 2048 | 每层内部向量的宽度 |
 | `n_layers` | 24 | 叠了 24 层 |
 | `max_seq_len` | 4096 | 一次最多处理 4096 个词（约 11 小节） |
@@ -1767,14 +1782,14 @@ voice_count_to_plan 等。
 
 | 参数 | 默认 | 参数 | 默认 |
 |------|------|------|------|
-| vocab_size | 606 | d_model | 2048 |
+| vocab_size | 654 | d_model | 2048 |
 | n_layers | 24 | n_heads | 32（$d_h$=64） |
 | d_ff | 8192 | max_seq_len | 4096 |
 | dropout | 0.15 | rope_theta | 10000 |
 | gradient_checkpointing | True | behavior_version | 1 |
 | max_measures | 256 | max_sections | 64 |
 | n_section_types | 22 | max_measures_in_section | 32 |
-| ssf_dim | 36 | n_voice_ids | 5 |
+| ssf_dim | 36 | n_voice_ids | 9 |
 | n_fig_types | 12 | n_cadence_types | 6 |
 | n_func_types | 5 | dur_sat_buckets | 33 |
 | sec_bias α/β/γ/δ | 0.5/0.15/0.05/0.2 | sec_bias_param_max | 2.0 |

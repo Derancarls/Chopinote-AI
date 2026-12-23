@@ -55,7 +55,7 @@ def _seed_section_data(tokens: list[int]) -> dict | None:
     """对 seed 现场算段落标注（`section_token_positions` 等）。
 
     训练侧 SSF 标注（`scripts/generate_ssf.py::_process_one`）读的是 LMDB 的
-    `v5:<id>:sec`，而那条记录由 `structure_annotator._analyze_tokens` 产出。
+    `v6:<id>:sec`，而那条记录由 `structure_annotator._analyze_tokens` 产出。
     seed 不在 LMDB 里，因此调用**同一个**纯函数现算，保证
     `compute_ssf_from_tokens` 拿到的 sec 结构与训练侧同构。
 
@@ -155,7 +155,8 @@ def side_channels_from_annotation(
         from chopinote_dataset.tokenizer import REMITokenizer
 
         tk = REMITokenizer()
-        voice_tids = [tk.encode_token(f'<Voice {v}>') for v in range(4)]
+        voice_tids = [tk.encode_token(f'<Voice {v}>')
+                      for v in range(len(tk.VOICE_NAMES))]
         parsed = {
             int(b): {int(v): int(f) for v, f in vf.items()}
             for b, vf in bar_figs.items()
@@ -170,8 +171,8 @@ def side_channels_from_annotation(
                 cur_fig = 0
                 continue
             matched = False
-            for v in range(4):
-                if tid == voice_tids[v]:
+            for v, vtid in enumerate(voice_tids):
+                if tid == vtid:
                     cur_voice = v
                     cur_fig = parsed.get(bar_idx, {}).get(cur_voice, 0) \
                         if bar_idx >= 0 else 0

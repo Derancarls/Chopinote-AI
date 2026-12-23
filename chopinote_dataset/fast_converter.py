@@ -466,9 +466,9 @@ class FastMIDIToREMI:
             for pos in pos_notes:
                 pos_notes[pos].sort(key=lambda x: (x[0], x[1]))
 
-            # ── v0.3.4: 全量四声部拆分 — 全部音高降序 V0→V3 ────
-            # 在每个 Position 内，所有音符按音高降序分配声部，
-            # 不限制纯钢琴，空声部不产生 token。
+            # ── v0.4.5: 按声部线装配（启发式，MIDI 无原谱 <voice>）──
+            # 同一 (prog, sub) 内同一 onset 同时值的音算一个和弦 = 一条线，
+            # 线按最近空闲复用；空槽不产生 token。
             pos_notes = self._voice_split_piano_notes(pos_notes)
             # ───────────────────────────────────────────────────────
 
@@ -538,96 +538,89 @@ class FastMIDIToREMI:
 
     @staticmethod
     def _voice_split_piano_notes(pos_notes: dict) -> dict:
-        """v0.3.4: Hand-aware 四声部拆分 — 与 converter.py _split_to_four_voices() 算法一致。
+        """v0.4.5: 声部线装配 —— 与 converter.py `_split_to_four_voices` 语义一致。
 
-        保持一致性的双重实现 (fast_converter 的 pos_notes dict 与
-        converter.py 的 merged list 结构不同, 但拆分算法完全相同)。
+        fast_converter 只看得到 MIDI（没有原谱 `<voice>` 标签），所以走与
+        converter 相同的启发式：同一 (prog, sub) 内，同一 onset 上**时值相同**
+        的一组音算一个和弦 → 同一条线；线按「最近空闲」复用，没有空闲才开新线。
+        声部槽号按线平均音高降序：最高线 → 槽 0，最低线 → 末槽。
 
-        多 sub 位置（双手同时存在）:
-          - 高音 sub (通常右手) → V0(最高音) + V1(其余)
-          - 低音 sub (通常左手) → V3(最低音) + V2(其余)
-
-        单 sub / 单手位置: pitch-rank fallback → V0>V1>V2>V3。
-        单音 → V0。
-
-        v0.4.4-fix15: 分组 key 必须是 **(prog, sub)** 而非单独的 sub ——
-        `program_counts` 按 program 独立计数 sub，Piano track0 与 Violin
-        track0 都是 sub=0，只按 sub 分组会把不同乐器混成同一 part。
-        输出仍是全曲统一 SATB（Voice 语义不变）。
+        本函数按**小节**调用（pos_notes 只有本小节的音符），所以线条数是
+        每小节的局部上限；槽号在每小节内重新排序，跨小节由「小节首音高
+        排序 + 槽号稳定」近似保持。线数 > MAX_VOICE_SLOTS 时按音符数保留
+        前 N 条，其余并入平均音高最近的槽。
         """
-        for pos, notes in pos_notes.items():
-            if len(notes) <= 1:
-                # 单音 → V0
-                new_notes = []
-                for prog, sub, pitch, vl, dur, gr in notes:
-                    new_notes.append((prog, 0, pitch, vl, dur, gr))
-                new_notes.sort(key=lambda x: (x[0], x[1]))
-                pos_notes[pos] = new_notes
-                continue
+        max_slots = len(REMITokenizer.VOICE_NAMES)
 
-            # 按 (prog, sub) 分组 —— 乐器身份必须参与分组
-            sub_groups: dict = {}
-            for n in notes:
-                sub_groups.setdefault((n[0], n[1]), []).append(n)
+        # 1. 结构化：每个音符一个记录 (gid, prog, sub, pitch, pos, dur)
+        recs: list = []
+        for pos in sorted(pos_notes):
+            for (prog, sub, pitch, vl, dur, gr) in pos_notes[pos]:
+                recs.append((len(recs), prog, sub, pitch, pos, dur))
 
-            if len(sub_groups) >= 2:
-                # ── 多手: hand-based split ─────────────────────
-                # 按平均音高确定左右手: 高音→右手(V0/V1), 低音→左手(V2/V3)
-                sub_avg = {}
-                for s, g in sub_groups.items():
-                    sub_avg[s] = sum(n[2] for n in g) / len(g)
-                # 按平均音高降序排列 sub
-                sorted_subs = sorted(sub_avg, key=lambda s: sub_avg[s], reverse=True)
-                right_sub = sorted_subs[0]   # 高音 sub → 右手 → V0+V1
-                left_sub = sorted_subs[-1]   # 低音 sub → 左手 → V2+V3
+        # 2. 启发式线条（按 (prog, sub) 分 part）
+        from collections import defaultdict
+        by_part: dict = defaultdict(list)
+        for r in recs:
+            by_part[(r[1], r[2])].append(r)
 
-                new_notes = []
+        line_of: dict = {}
+        for (prog, sub), items in by_part.items():
+            onsets: dict = defaultdict(list)
+            for r in items:
+                onsets[(r[4], r[5])].append(r)
+            lines: list = []          # [next_free_pos, avg_pitch]
+            for (on, dur) in sorted(onsets):
+                chord = onsets[(on, dur)]
+                avg = sum(c[3] for c in chord) / len(chord)
+                free = [i for i, L in enumerate(lines) if L[0] <= on]
+                if free:
+                    li = min(free, key=lambda i: abs(lines[i][1] - avg))
+                else:
+                    li = len(lines)
+                    lines.append([None, avg])
+                lines[li][0] = on + max(1, dur)
+                lines[li][1] = avg
+                for c in chord:
+                    line_of[c[0]] = (prog, sub, li)
 
-                # 右手: 最高音→V0, 其余→V1
-                right_notes = sorted(sub_groups[right_sub],
-                                     key=lambda x: x[2], reverse=True)
-                new_notes.append(
-                    (right_notes[0][0], 0, right_notes[0][2],
-                     right_notes[0][3], right_notes[0][4], right_notes[0][5]))
-                for n in right_notes[1:]:
-                    new_notes.append((n[0], 1, n[2], n[3], n[4], n[5]))
+        if not line_of:
+            # 没有音符：保持原样（只重排 (prog, sub)）
+            return {pos: sorted(notes, key=lambda x: (x[0], x[1]))
+                    for pos, notes in pos_notes.items()}
 
-                # 左手: 最低音→V3, 其余→V2
-                left_notes = sorted(sub_groups[left_sub],
-                                    key=lambda x: x[2])  # 升序, 最低在前
-                new_notes.append(
-                    (left_notes[0][0], 3, left_notes[0][2],
-                     left_notes[0][3], left_notes[0][4], left_notes[0][5]))
-                for n in left_notes[1:]:
-                    new_notes.append((n[0], 2, n[2], n[3], n[4], n[5]))
+        # 3. 线 → 槽位（按平均音高降序；线数超限时保留音符数最多的）
+        pitches_by_line: dict = defaultdict(list)
+        for gid, key in line_of.items():
+            pitches_by_line[key].append(recs[gid][3])
+        stat = {k: (len(v), sum(v) / len(v)) for k, v in pitches_by_line.items()}
+        ordered = sorted(stat, key=lambda k: (-stat[k][1], -stat[k][0]))
+        if len(ordered) > max_slots:
+            keep = sorted(ordered, key=lambda k: -stat[k][0])[:max_slots]
+            keep_by_pitch = sorted(keep, key=lambda k: -stat[k][1])
+            slot_of = {k: i for i, k in enumerate(keep_by_pitch)}
+            for k in ordered:
+                if k in slot_of:
+                    continue
+                target = min(keep_by_pitch,
+                             key=lambda kk: abs(stat[kk][1] - stat[k][1]))
+                slot_of[k] = slot_of[target]
+        else:
+            slot_of = {k: i for i, k in enumerate(ordered)}
 
-                # 中间额外 sub (弦乐室内乐等): 按音高就近分配
-                for s in sorted_subs[1:-1]:
-                    for n in sub_groups[s]:
-                        if n[2] >= sub_avg[right_sub] - 12:
-                            new_notes.append((n[0], 1, n[2], n[3], n[4], n[5]))
-                        else:
-                            new_notes.append((n[0], 2, n[2], n[3], n[4], n[5]))
-            else:
-                # ── 单手: pitch-rank fallback ──────────────────
-                sorted_notes = sorted(notes, key=lambda x: x[2], reverse=True)
-                new_notes = []
-                for rank, (prog, _sub, pitch, vl, dur, gr) in enumerate(sorted_notes):
-                    if rank == 0:
-                        v = 0
-                    elif rank == 1:
-                        v = 1
-                    elif rank == 2:
-                        v = 2
-                    else:
-                        # ≥4 notes → 全进 V3
-                        v = 3
-                    new_notes.append((prog, v, pitch, vl, dur, gr))
-
+        # 4. 回写 pos_notes（保持每个 pos 内按 (prog, slot) 排序）
+        slot_by_rec = {gid: slot_of[key] for gid, key in line_of.items()}
+        out: dict = {}
+        idx = 0
+        for pos in sorted(pos_notes):
+            new_notes = []
+            for (prog, sub, pitch, vl, dur, gr) in pos_notes[pos]:
+                v = slot_by_rec.get(idx, 0)
+                new_notes.append((prog, v, pitch, vl, dur, gr))
+                idx += 1
             new_notes.sort(key=lambda x: (x[0], x[1]))
-            pos_notes[pos] = new_notes
-
-        return pos_notes
+            out[pos] = new_notes
+        return out
 
 
 # ── Fast file processing helper ──────────────────────────────

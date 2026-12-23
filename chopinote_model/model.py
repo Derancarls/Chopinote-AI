@@ -721,31 +721,28 @@ class MusicTransformer(nn.Module):
         """
         B, T = input_ids.shape
         fig_ids = torch.zeros(B, T, dtype=torch.long, device=input_ids.device)
+        n_slots = len(self.voice_tids)
         for b in range(B):
-            vf = [0, 0, 0, 0]  # current fig type per voice
+            vf = [0] * n_slots  # current fig type per voice
             current = 0         # fig type of the voice currently in effect
             for t in range(T):
                 tid = input_ids[b, t].item()
                 if tid == self.config.bar_token_id:
                     # Figuration is a per-bar annotation; an omitted FigV
                     # token means "none" for the new bar.
-                    vf = [0, 0, 0, 0]
+                    vf = [0] * n_slots
                     current = 0
                 # Check for per-voice fig tokens
-                for vi in range(4):
+                for vi in range(n_slots):
                     for fi, ftid in enumerate(self.figv_tids_by_voice[vi]):
                         if ftid > 0 and tid == ftid:
                             vf[vi] = fi  # fi=0 is 'none', 1=block, etc.
                             break
                 # Voice token switches the active voice
-                if tid == self.voice_tids[0]:
-                    current = vf[0]
-                elif tid == self.voice_tids[1]:
-                    current = vf[1]
-                elif tid == self.voice_tids[2]:
-                    current = vf[2]
-                elif tid == self.voice_tids[3]:
-                    current = vf[3]
+                for vi in range(n_slots):
+                    if tid == self.voice_tids[vi]:
+                        current = vf[vi]
+                        break
                 fig_ids[b, t] = current
         return fig_ids
 
@@ -760,14 +757,16 @@ class MusicTransformer(nn.Module):
         self.pad_token_id = tk.pad_token_id
         if (self.config.use_voice_identity or self.config.use_voice_bias
                 or self.config.use_dur_sat or self.config.use_figuration):
-            self.voice_tids: list[int] = [-1] * 4
-            for v in range(4):
+            n_slots = len(tk.VOICE_NAMES)
+            self.voice_tids: list[int] = [-1] * n_slots
+            for v in range(n_slots):
                 self.voice_tids[v] = tk.encode_token(f'<Voice {v}>')
         if self.config.use_figuration:
             # v0.3.2 gen5: per-voice fig tokens (<FigV0 block>, etc.)
             # figv_tids_by_voice[v][fi] = token_id for voice v, fig type fi (0=none)
+            n_slots = len(tk.VOICE_NAMES)
             self.figv_tids_by_voice: list[list[int]] = []
-            for v in range(4):
+            for v in range(n_slots):
                 voice_tids = []
                 for fi, fname in enumerate(tk.FIGURATION_NAMES):
                     if fname == 'none':
@@ -798,7 +797,7 @@ class MusicTransformer(nn.Module):
 
     def _build_voice_ids(self, input_ids,
                          seq_ids: Optional[torch.Tensor] = None):
-        """扫描 token 序列, 返回每个位置的 voice_id (0=structural, 1-4=Voice 0-3)。"""
+        """扫描 token 序列, 返回每个位置的 voice_id (0=structural, 1..N=Voice 0..N-1)。"""
         B, T = input_ids.shape
         voice_ids = torch.zeros(B, T, dtype=torch.long, device=input_ids.device)
         for b in range(B):
@@ -815,8 +814,8 @@ class MusicTransformer(nn.Module):
                     current = 0
                     voice_ids[b, t] = 0
                     continue
-                for v in range(4):
-                    if tid == self.voice_tids[v]:
+                for v, vtid in enumerate(self.voice_tids):
+                    if tid == vtid:
                         current = v + 1
                         break
                 voice_ids[b, t] = current
@@ -897,8 +896,9 @@ class MusicTransformer(nn.Module):
         dur_sat_ids = torch.zeros(B, T, dtype=torch.long, device=input_ids.device)
         # Bucket ceiling follows grid_size (v0.4.2: 16 → 32).
         max_bucket = self.config.dur_sat_buckets - 1
+        n_slots = len(self.voice_tids)
         for b in range(B):
-            cum_dur = [0, 0, 0, 0]
+            cum_dur = [0] * n_slots
             current_voice = 0
             prev_seq = None
             ids = input_ids[b].tolist()
@@ -907,15 +907,15 @@ class MusicTransformer(nn.Module):
                 seq_id = seq_ids[b, t].item() if seq_ids is not None else None
                 if (seq_ids is not None and prev_seq is not None
                         and seq_id != prev_seq):
-                    cum_dur = [0, 0, 0, 0]
+                    cum_dur = [0] * n_slots
                     current_voice = 0
                 prev_seq = seq_id
 
                 if tid in (self.bos_token_id, self.pad_token_id):
-                    cum_dur = [0, 0, 0, 0]
+                    cum_dur = [0] * n_slots
                     current_voice = 0
                 elif tid == self.config.bar_token_id:
-                    cum_dur = [0, 0, 0, 0]
+                    cum_dur = [0] * n_slots
                     current_voice = 0
                 elif tid in self.position_tids:
                     # Look ahead to the first Voice in this Position slot.

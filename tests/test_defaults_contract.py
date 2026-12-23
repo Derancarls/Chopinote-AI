@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # ═══════════════════════════════════════════════════════════════════
 GRID = 32        # grid_size: Position/Duration 词表上界（不是小节容量）
 VELOCITY = 8     # velocity_levels
-VOCAB = 606      # 由 GRID 与 VELOCITY 唯一确定
+VOCAB = 654      # 由 GRID / VELOCITY / MAX_VOICE_SLOTS 唯一确定
 
 
 def test_tokenizer_defaults():

@@ -9,7 +9,7 @@ Figuration 标注脚本 — v0.3.3 LMDB 版。
   5=octave_tremolo, 6=walking_bass, 7=countermelody, 8=pedal,
   9=waltz, 10=broken_octave, 11=tremolo
 
-输出格式 (LMDB key: v5:<file_id>:fig):
+输出格式 (LMDB key: v6:<file_id>:fig):
   {
     "version": 1,
     "bar_figs": {"<bar>": {"<voice>": <fig_type>, ...}, ...}
@@ -65,7 +65,7 @@ def _init_constants():
     global _TIMESIG_IDS
     from chopinote_dataset.tokenizer import REMITokenizer
     t = REMITokenizer(32, 8)
-    _VOICE_IDS = {t.encode_token(f'<Voice {v}>'): v for v in range(4)}
+    _VOICE_IDS = {t.encode_token(f'<Voice {v}>'): v for v in range(len(t.VOICE_NAMES))}
     _BAR_ID = t.bar_token_id
     note_ids = [t.encode_token(f'<Note_ON {i}>') for i in range(-60, 61)]
     _NOTE_ON_MIN = min(note_ids)

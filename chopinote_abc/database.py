@@ -46,11 +46,12 @@ def _resolve_bar_figs(sec, bar_offset: int, voice_plan: list[int]) -> dict[int, 
     if sec.phrases:
         phrase = sec.get_phrase_at_bar(bar_offset)
         if phrase and phrase.motif_variant == 'original':
-            # 乐句开头: 主高音轨用 countermelody, 低音轨默认
-            if 0 in voice_plan:
-                result[0] = 7  # countermelody
-            if 3 in voice_plan:
-                result[3] = 3  # arpeggio
+            # 乐句开头: 最高槽用 countermelody, 最低槽默认（不再写死 0/3，
+            # 声部槽 4→8 后最外声部是 voice_plan 的首尾）
+            if voice_plan:
+                hi, lo = min(voice_plan), max(voice_plan)
+                result[hi] = 7  # countermelody
+                result[lo] = 3  # arpeggio
 
     # 2. SectionPlan 级别的 voice_figs 覆盖（A1 显式指定优先）
     if hasattr(sec, 'voice_figs') and sec.voice_figs:
@@ -386,8 +387,13 @@ class A1DB:
                     f'{tokenizer.PROGRAM} {current_program}>'))
 
                 # ── Clefs (每 bar 活跃声部对应谱号) ──
+                # v0.4.5: 与 renderer 的「活跃槽分半」一致 —— 较高的一半
+                # 归高音谱表，较低的一半归低音谱表（旧规则写死 v<=1 为 treble）。
+                _vp_sorted = sorted(voice_plan)
+                _vp_half = max(1, (len(_vp_sorted) + 1) // 2)
+                _treble_voices = set(_vp_sorted[:_vp_half])
                 for v in voice_plan:
-                    clef = 'treble' if v <= 1 else 'bass'
+                    clef = 'treble' if v in _treble_voices else 'bass'
                     clef_tid = tokenizer.encode_token(
                         f'{tokenizer.CLEF} {clef}>')
                     tokens.append(clef_tid)
@@ -773,14 +779,15 @@ class A3DB:
         # Capacity follows the meter carried by this bar's TimeSig token
         # (v0.4.2); grid_size is only the vocabulary bound.
         bar_capacity = min(tokenizer.grid_size, 16)
-        cum_dur = [0, 0, 0, 0]
+        n_slots = len(tokenizer.VOICE_NAMES)
+        cum_dur = [0] * n_slots
         current_voice = 0
         current_position = 0
         overflows = 0
         for tid in tokens:
             ts = tokenizer.decode_token(tid)
             if ts == _BAR_STR:
-                cum_dur = [0, 0, 0, 0]
+                cum_dur = [0] * n_slots
                 current_position = 0
             elif ts.startswith(tokenizer.TIMESIG):
                 bar_capacity = tokenizer.bar_capacity(

@@ -6,7 +6,7 @@
   - Cross-bar (跨小节):  bar N 末拍 D → bar N+1 首拍 T
 
 输入: 主 LMDB (func v3 beat_funcs + SSF beat_fields)
-输出: 主 LMDB, key v5:<file_id>:cadence (msgpack)
+输出: 主 LMDB, key v6:<file_id>:cadence (msgpack)
 
 用法:
     python scripts/annotate_cadence.py annotate \\

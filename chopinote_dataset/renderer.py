@@ -94,7 +94,7 @@ class REMIToMusicXML:
                fast_path: bool = False):
         """Convert REMI events to music21 Score. Optionally write MusicXML."""
         parsed = self._parse_events(events)
-        parsed = self._merge_piano_parts(parsed)  # 4-voice → 2-staff merge
+        parsed = self._merge_piano_parts(parsed)  # 声部槽 → 2 行谱表
         if fast_path and output_path:
             self._render_raw_xml(parsed, output_path)
             return None  # No music21 Score in fast path
@@ -466,18 +466,25 @@ class REMIToMusicXML:
         }
 
     def _merge_piano_parts(self, parsed: dict) -> dict:
-        """将 4 声部钢琴 (prog=0) 合并为 2 行谱表。
+        """将钢琴多声部槽 (prog=0) 合并为 2 行谱表。
 
-        V0+V1 → 右手 (sub=0, 高音谱号)
-        V2+V3 → 左手 (sub=1, 低音谱号)
-        非钢琴乐器保持不变。
+        v0.4.5: 槽位不再是固定 SATB —— 声部槽按源谱声部线分配，
+        一首曲子可能只用了槽 0..1 或 0..7。合并时**按实际活跃槽位分半**：
+        较高的前一半槽 → 右手（sub=0, 高音谱号），较低的后一半槽 → 左手
+        （sub=1, 低音谱号）。旧实现写死 V0+V1=右手 / V2+V3=左手，会把
+        只用槽 0..3 的钢琴曲的「内声部」全部塞进左手。
 
-        同时 remap performance events (力度/踏板/连奏号等) 中的 sub。
+        非钢琴乐器保持不变；同时 remap performance events 中的 sub。
         """
         parts = parsed['parts']
-        piano_keys = [(p, s) for (p, s) in parts if p == 0]
-        if not piano_keys:
+        piano_subs = sorted({s for (p, s) in parts if p == 0})
+        if not piano_subs:
             return parsed  # 没有钢琴声部，无需合并
+
+        n_hand_slots = len(piano_subs)
+        split_i = max(1, (n_hand_slots + 1) // 2)
+        right_subs = set(piano_subs[:split_i])
+        left_subs = set(piano_subs[split_i:])
 
         right_hand: dict = defaultdict(lambda: defaultdict(list))
         left_hand: dict = defaultdict(lambda: defaultdict(list))
@@ -487,7 +494,7 @@ class REMIToMusicXML:
             if prog != 0:
                 new_parts[(prog, sub)] = part_data
                 continue
-            target = right_hand if sub in (0, 1) else left_hand
+            target = right_hand if sub in right_subs else left_hand
             for m, positions in part_data.items():
                 for pos, items in positions.items():
                     target[m][pos].extend(items)
@@ -499,8 +506,8 @@ class REMIToMusicXML:
         # ── Remap clefs: 右手→高音, 左手→低音 ──
         new_clefs: dict = defaultdict(list)
         for m, clef_list in parsed.get('clef_per_measure', {}).items():
-            has_rh = any(p == 0 and s in (0, 1) for p, s, _ in clef_list)
-            has_lh = any(p == 0 and s in (2, 3) for p, s, _ in clef_list)
+            has_rh = any(p == 0 and s in right_subs for p, s, _ in clef_list)
+            has_lh = any(p == 0 and s in left_subs for p, s, _ in clef_list)
             for prog, sub, clef_name in clef_list:
                 if prog != 0:
                     new_clefs[m].append((prog, sub, clef_name))
@@ -525,7 +532,7 @@ class REMIToMusicXML:
         # ── Remap performance events ──
         def _remap_sub(prog: int, sub: int) -> int:
             if prog == 0:
-                return 0 if sub in (0, 1) else 1
+                return 0 if sub in right_subs else 1
             return sub
 
         for ev_key in ('dynamics', 'pedal_events', 'hairpin_events',

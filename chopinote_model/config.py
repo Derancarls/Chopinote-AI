@@ -17,7 +17,7 @@ class ModelConfig:
     # values in legacy checkpoints preserve the old SDPA/inactive-bias behavior
     # during inference.
     behavior_version: int = 1
-    vocab_size: int = 606                     # v0.4.2: 574 → 606 (grid 32, fixed sixteenth positions)
+    vocab_size: int = 654                     # v0.4.5: 606 → 654 (8 voice slots × 11 FigV)
     d_model: int = 2048
     n_layers: int = 24
     n_heads: int = 32
@@ -99,7 +99,7 @@ class ModelConfig:
     n_voices: int = 16
     # v0.3.0 新增: per-voice identity embedding
     use_voice_identity: bool = True
-    n_voice_ids: int = 5                    # 0=structural, 1-4=Voice 0-3 (SATB)
+    n_voice_ids: int = 9                    # 0=structural, 1..8=Voice 0..7（槽位见 REMITokenizer.MAX_VOICE_SLOTS）
     use_voice_bias: bool = True
     voice_same_init: float = 0.3            # 同声部历史吸引
     voice_samepos_init: float = 0.1         # 同位置跨声部协调

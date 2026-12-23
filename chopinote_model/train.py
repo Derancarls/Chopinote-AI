@@ -1411,12 +1411,13 @@ class Trainer:
             if abs(outer_w - inner_w) > 1e-6:
                 # Reuse model's cached voice token IDs (no tokenizer rebuild)
                 voice_tids = self.model.voice_tids  # always populated by _init_token_maps()
-                assert len(voice_tids) == 4 and all(v >= 0 for v in voice_tids), \
+                n_slots = len(voice_tids)
+                assert n_slots >= 1 and all(v >= 0 for v in voice_tids), \
                     f"voice_tids invalid: {voice_tids}"
                 # Track voice independently per packed sequence and never
                 # carry state across batch samples.
                 voice_appear = torch.zeros(
-                    B, T, 4, dtype=torch.long, device=input_ids.device)
+                    B, T, n_slots, dtype=torch.long, device=input_ids.device)
                 for v, vtid in enumerate(voice_tids):
                     if vtid >= 0:
                         voice_appear[:, :, v] = (input_ids == vtid).long()
@@ -1465,7 +1466,24 @@ class Trainer:
                     )
                     cur_voice_vec = torch.where(seq_mask, selected, cur_voice_vec)
                     any_voice |= seq_mask & has_voice
-                is_outer = (cur_voice_vec == 0) | (cur_voice_vec == 3)
+                # v0.4.5: 「外声部」= 实际出现过的最高/最低槽。
+                # 槽 0 = 最高线（按音高降序分配），所以外声部是「每条序列实际
+                # 用到的第一个和最后一个槽」——固定 (0, 3) 在 8 槽/两声部曲目
+                # 里会把不存在的槽当作外声部，也漏掉真正的最低线。
+                used = voice_appear.any(dim=1)                     # (B, n_slots)
+                slot_idx = torch.arange(n_slots, device=input_ids.device)
+                hi_slot = torch.where(
+                    used, slot_idx.unsqueeze(0),
+                    torch.full((B, n_slots), n_slots, dtype=torch.long,
+                               device=input_ids.device)).min(dim=1).values
+                lo_slot = torch.where(
+                    used, slot_idx.unsqueeze(0),
+                    torch.full((B, n_slots), -1, dtype=torch.long,
+                               device=input_ids.device)).max(dim=1).values
+                is_outer = (
+                    (cur_voice_vec == hi_slot.unsqueeze(1))
+                    | (cur_voice_vec == lo_slot.unsqueeze(1))
+                )
                 voice_scoped_names = {
                     'note', 'velocity', 'duration', 'rest', 'artic',
                     'ornament', 'dynamic', 'hairpin', 'pedal', 'slur',

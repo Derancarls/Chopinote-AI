@@ -1,10 +1,10 @@
-# AGENTS.md — Chopinote-AI v0.4.4
+# AGENTS.md — Chopinote-AI v0.4.5
 
 This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
 
 ## Current State
 
-- **Version**: v0.4.4 (global consistency audit + size reduction; builds on v0.4.3 Chopinote Bench)
+- **Version**: v0.4.5 (eight-voice line assembly; builds on v0.4.4 global consistency audit)
 - **Active branch**: `chopinote/connection-test`
 - **v0.2.x**: abandoned at step ~51000/166000
 - **v0.3.4 training**: not started — curriculum/data readiness still pending
@@ -12,6 +12,7 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 - **v0.4.0-fix2** (`3adcf5ae`): attention-level voice bias and documentation/version synchronization
 - **v0.4.2-fix1~fix43**: pitch-position/grid, causal SSF, affect wiring, B1/B2 constraints, annotation quality and corpus self-calibration (validated on 111 pieces / 13269 bars)
 - **v0.4.3**: Chopinote Bench — model-agnostic, multi-dimensional continuation benchmark (`chopinote_bench/`, `benchmarks/`); also fixed two parser bugs it exposed (time/key signature extraction)
+- **v0.4.5**: eight-voice line assembly — `<Voice 0..7>` slots (a slot = one source voice line, not a pitch rank), vocab 606→654, `n_voice_ids` 5→9, renderer/bench/scoring half-split by active slots, LMDB VERSION 5→6
 - **v0.4.4**: global cross-package consistency audit — flat-key MASK fix, prefix-condition precedence, CLI → Stage3 parameter wiring (`_gen_params_from`), `rest_penalty` sampling, `--target-key` prefix semantics; dead-code/script/doc trimming (30 unused scripts + 1 orphan seed removed, `generate.py` 3463→2924 lines); `tests/test_v044_consistency.py` 12 regression tests
 - **Next**: validate a real 1.21B checkpoint on GPU; recalibrate annotation parameters on the real corpus
 
@@ -21,24 +22,24 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 # install
 pip install -e .
 
-# run tests (baseline 0f8044d: 769 passed / 45 skipped; v0.4.4: 782 passed / 45 skipped on CPU)
+# run tests (baseline 0f8044d: 769/45; v0.4.4: 782/45; v0.4.5: 1217 passed / 45 skipped on CPU)
 python -m pytest tests/ -v
 
-# ── LMDB 标注管线（读 LMDB → 写回 LMDB，键 v5:<id>:<dtype>）──
+# ── LMDB 标注管线（读 LMDB → 写回 LMDB，键 v6:<id>:<dtype>）──
 
-# SSF annotation（三粒度 × 12 = 36 维，因果累积；写 v5:<id>:ssf）
+# SSF annotation（三粒度 × 12 = 36 维，因果累积；写 v6:<id>:ssf）
 python scripts/generate_ssf.py annotate --lmdb-path data/processed/lmdb/chopinote_v0.3.4.lmdb --num-workers 16
 
-# figuration annotation（11 类钢琴织体，per-voice per-bar；写 v5:<id>:fig）
+# figuration annotation（11 类钢琴织体，per-voice per-bar；写 v6:<id>:fig）
 python scripts/generate_fig.py annotate --lmdb-path data/processed/lmdb/chopinote_v0.3.4.lmdb --num-workers 8
 
-# functional harmony annotation（Func v3，beat 级主粒度；写 v5:<id>:func）
+# functional harmony annotation（Func v3，beat 级主粒度；写 v6:<id>:func）
 python scripts/annotate_function.py annotate --lmdb-path data/processed/lmdb/chopinote_v0.3.4.lmdb --num-workers 16
 
-# cadence annotation（写 v5:<id>:cadence，需要 --file-list）
+# cadence annotation（写 v6:<id>:cadence，需要 --file-list）
 python scripts/annotate_cadence.py annotate --lmdb-path data/processed/lmdb/chopinote_v0.3.4.lmdb --file-list data/processed/train.txt --num-workers 8
 
-# section annotation v2（读主 LMDB 的 cadence，覆写 v5:<id>:sec）
+# section annotation v2（读主 LMDB 的 cadence，覆写 v6:<id>:sec）
 python scripts/annotate_sections_v2.py annotate --lmdb-path data/processed/lmdb/chopinote_v0.3.4.lmdb --file-list data/processed/train.txt --num-workers 8
 
 # structure annotation（LMDB 模式用 --lmdb-path；文件模式仍可用 --input-dir/--output-dir）
@@ -75,9 +76,10 @@ v0.4.2-fix9 起为**因果累积滑动场**：位置 t 只依赖 x[0..t]。
 - `SSFReconstructionHead`: d_model → 36 MSE regression (auxiliary task)
 - chord_bias (γ/ε/ζ) removed — SSF field carries chroma information
 
-**Four-Voice Time Slicing**: SATB via `<Voice 0>~<Voice 3>` tokens.
-- 43 Program × 4 subtracks (172) + 4 Voice tokens (down from 512 Program tokens)
-- `voice_embedding: nn.Embedding(5, d_model)` — zero-init per-voice identity
+**Eight-Voice Line Assembly (v0.4.5)**: `<Voice 0..7>` slots; a slot = one
+original voice line (MusicXML `(part, voice)`; MIDI/PDMX heuristic), not a pitch rank.
+- 43 Program × 4 subtracks (172) + 8 Voice tokens (down from 512 Program tokens)
+- `voice_embedding: nn.Embedding(9, d_model)` — zero-init per-voice identity
 - `voice_same/samepos` bias (2 learnable scalars) — same-voice history + same-position cross-voice
 
 **Figuration (11 types)**: `fig_embedding: nn.Embedding(12, d_model)` — zero-init
@@ -86,7 +88,8 @@ v0.4.2-fix9 起为**因果累积滑动场**：位置 t 只依赖 x[0..t]。
 
 **DurSat (v0.4.2)**: `dur_sat_embedding: nn.Embedding(33, d_model)` — 33 buckets (0..32), 上限跟随 `grid_size`
 
-**Vocabulary 演进**: 929 → 542 (v0.3.0) → 574 (v0.3.2 per-voice Fig) → **606** (v0.4.2: grid 16→32)
+**Vocabulary 演进**: 929 → 542 (v0.3.0) → 574 (v0.3.2 per-voice Fig) → 606 (v0.4.2: grid 16→32)
+→ **654** (v0.4.5: voice slots 4→8; FigV 44→88)
 - Removed: 30 Key, 30 Anticipate, 21 Chord func/7th/Inv, 508 unused Program
 - Added: 12 Tonic, 4 Voice, 12 Fig, 5 Cadence
 - v0.4.2 变更：Position 固定为十六分音符（`quarter_per_position=0.25`），`grid_size` 只界定 Position/Duration 词表上界（32），小节容量由 `bar_capacity(timesig)` 按拍号算（4/4→16, 6/4→24, 4/2→32, 9/8→18, 7/8→14）
@@ -107,15 +110,15 @@ A1 (框架记忆) → A2 (动机提取) → A3 (统计画像) → B1 (硬约束)
 ### Packages
 
 - **`chopinote_model/`** — Decoder-only Transformer:
-  - `model.py` — MusicTransformer, 24 layers, 1.21B params (1,210,872,421), RoPE, **QK-Norm**, per-head scaling, **SSF field injection** (ssf_proj 36→d_model), **voice_embedding** (per-voice identity), **voice_bias** (same-voice/same-pos), **fig_embedding**, **cadence_embedding**, sec_bias (α/β/γ/δ), voice_count_embedding, measure_in_section_embedding, SectionPredictionHead (key: **36-dim** regression, type: 23-class), SSFReconstructionHead, weight tying, FP8 Linear, logit soft-capping.
+  - `model.py` — MusicTransformer, 24 layers, 1.21B params (1,210,931,790), RoPE, **QK-Norm**, per-head scaling, **SSF field injection** (ssf_proj 36→d_model), **voice_embedding** (per-voice identity), **voice_bias** (same-voice/same-pos), **fig_embedding**, **cadence_embedding**, sec_bias (α/β/γ/δ), voice_count_embedding, measure_in_section_embedding, SectionPredictionHead (key: **36-dim** regression, type: 23-class), SSFReconstructionHead, weight tying, FP8 Linear, logit soft-capping.
     - **Removed** (v0.3.0): chord_embedding, chord_bias (γ/ε/ζ), ChordPredictionHead, `_compute_chord_bias`
-  - `config.py` — ModelConfig (vocab_size=606, use_ssf, ssf_dim=36, n_voice_ids=5, n_fig_types=12, n_cadence_types=6, n_func_types=5, dur_sat_buckets=33), TrainingConfig (FP8, Z-loss, EMA, dropout schedule, SSF loss weight, use_sequence_packing, use_voice_weighted_loss, num_mtp_heads, dpo_enabled=False)
+  - `config.py` — ModelConfig (vocab_size=654, use_ssf, ssf_dim=36, n_voice_ids=9, n_fig_types=12, n_cadence_types=6, n_func_types=5, dur_sat_buckets=33), TrainingConfig (FP8, Z-loss, EMA, dropout schedule, SSF loss weight, use_sequence_packing, use_voice_weighted_loss, num_mtp_heads, dpo_enabled=False)
   - `train.py` — Trainer: next_token + sec_type(CE) + key_head(MSE) + SSF_recon(MSE) + Z-loss. No chord loss.
-  - `dataset.py` — TokenDataset, reads LMDB (v5); SSF/fig/cadence 侧信道现场计算（`_build_ssf_causal` 等），不再依赖 `ssf` 标注键；collate_fn pads ssf_fields
+  - `dataset.py` — TokenDataset, reads LMDB (key prefix v6); SSF/fig/cadence 侧信道现场计算（`_build_ssf_causal` 等），不再依赖 `ssf` 标注键；collate_fn pads ssf_fields
   - `generate.py` — maintained Stage3 framework/content engine. It preserves full framework KV context and supplies SSF/function/section/voice/fig/cadence/duration side channels during decoding. Legacy `<Key>` and Chord/Inv generation APIs are removed or explicitly deprecated.
 
 - **`chopinote_dataset/`** — Data:
-  - `tokenizer.py` — REMITokenizer, **vocab=606** (grid_size=32, velocity_levels=8; position fixed at one sixteenth note, bar capacity derived per time signature). TONIC_NAMES(12), VOICE_NAMES(4), PROGRAM_NAMES(43), FIGURATION_NAMES(12), CADENCE_NAMES(6), per-voice FigV(44). `framework_token_ids` includes framework Program/Position/Voice tokens.
+  - `tokenizer.py` — REMITokenizer, **vocab=654** (grid_size=32, velocity_levels=8; position fixed at one sixteenth note, bar capacity derived per time signature). TONIC_NAMES(12), VOICE_NAMES(8) via `MAX_VOICE_SLOTS`, PROGRAM_NAMES(43), FIGURATION_NAMES(12), CADENCE_NAMES(6), per-voice FigV(88). `framework_token_ids` includes framework Program/Position/Voice tokens. `vocab_fingerprint()` returns the compatibility signature.
   - `converter.py` — MusicXML/PDMX/MIDI→REMI. Emits `<Tonic X>` (not `<Key X>`), `<Program N> <Voice M>` (not `<Program N_M>`), no Anticipate tokens.
   - `renderer.py` — REMI→MusicXML (fast path via ElementTree, ~100x speedup)
 
@@ -138,7 +141,7 @@ A1 (框架记忆) → A2 (动机提取) → A3 (统计画像) → B1 (硬约束)
 
 ### Key Constraints
 
-- Vocab: 606 tokens, deterministic given grid_size=32, velocity_levels=8
+- Vocab: 654 tokens, deterministic given grid_size=32, velocity_levels=8, MAX_VOICE_SLOTS=8
 - **grid_size=32 bounds the Position/Duration vocabulary only** — it is NOT the bar
   capacity. A position is a fixed sixteenth note (0.25 quarter); per-bar capacity comes
   from `REMITokenizer.bar_capacity(timesig)` (4/4→16, 6/4→24, 4/2→32, 9/8→18, 7/8→14).
