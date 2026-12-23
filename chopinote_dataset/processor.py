@@ -357,7 +357,7 @@ class MusicXMLPreprocessor(_BasePreprocessor):
         # 统计音符数量
         num_notes = 0
         for part in score.parts:
-            num_notes += len(part.flat.notes)
+            num_notes += len(part.flatten().notes)
         
         # 提取乐器信息
         instruments = []
@@ -368,15 +368,18 @@ class MusicXMLPreprocessor(_BasePreprocessor):
         # 检查多声部
         has_polyphony = len(score.parts) > 1
         
+        # 展开一次供下方多处复用
+        flat_score = score.flatten()
+
         # 检查和弦
-        has_chords = any(len(chord.notes) > 1 for chord in score.flat.getElementsByClass('Chord'))
+        has_chords = any(len(chord.notes) > 1 for chord in flat_score.getElementsByClass('Chord'))
         
         # 提取拍号和调号
-        time_sig = str(score.flat.getElementsByClass('TimeSignature')[0]) if score.flat.getElementsByClass('TimeSignature') else "4/4"
-        key_sig = str(score.flat.getElementsByClass('KeySignature')[0]) if score.flat.getElementsByClass('KeySignature') else "C major"
+        time_sig = str(flat_score.getElementsByClass('TimeSignature')[0]) if flat_score.getElementsByClass('TimeSignature') else "4/4"
+        key_sig = str(flat_score.getElementsByClass('KeySignature')[0]) if flat_score.getElementsByClass('KeySignature') else "C major"
         
         # 提取速度
-        tempo_mark = score.flat.getElementsByClass(tempo.MetronomeMark)
+        tempo_mark = flat_score.getElementsByClass(tempo.MetronomeMark)
         tempo_value = None
         if tempo_mark and tempo_mark[0].number is not None:
             try:
@@ -800,7 +803,7 @@ class MIDIPreprocessor(_BasePreprocessor):
             key_signature=key_sig,
             tempo=tempo_val,
             instruments=instruments,
-            has_chords=any(len(ch.notes) > 1 for ch in score.flat.getElementsByClass('Chord')),
+            has_chords=any(len(ch.notes) > 1 for ch in score.flatten().getElementsByClass('Chord')),
             has_polyphony=len(list(score.parts)) > 1,
             processing_time=0.0,
             hash_md5=self._compute_file_hash(file_path),

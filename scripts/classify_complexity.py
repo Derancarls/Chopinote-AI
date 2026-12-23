@@ -556,11 +556,16 @@ def cmd_classify(args):
     """主分类命令: 扫描全部 .tokens 文件, 输出 complexity_labels.json。"""
     _init_lookups()
 
-    # 收集所有 .tokens 文件
+    # 收集 token 文件（.tokens 为主；v0.4.4-fix18 前的 prepare_corpus 产出
+    # 纯 `.json` token 数组，一并接受，避免已有的 .json 产物被打断）。
+    # 排除 `.meta.json` / `token_source.json` 之类的元数据文件。
     all_files = []
     for root, dirs, files in os.walk(args.input_dir):
         for f in files:
             if f.endswith('.tokens'):
+                all_files.append(os.path.join(root, f))
+            elif f.endswith('.json') and not f.endswith('.meta.json') \
+                    and f != 'token_source.json':
                 all_files.append(os.path.join(root, f))
 
     print(f"输入目录: {args.input_dir}")

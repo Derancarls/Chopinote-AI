@@ -52,6 +52,8 @@ def main():
     parser.add_argument('--include-local', action='store_true')
     parser.add_argument('--include-midi', action='store_true',
                         help='也处理 data/raw/ 下的 MIDI (.mid/.midi) 文件')
+    parser.add_argument('--skip-corpus', action='store_true',
+                        help='跳过 music21 内置 corpus，只处理 data/raw/ 下的本地文件')
     parser.add_argument('--output-dir', default='data/processed')
     parser.add_argument('--augment-transpose', action='store_true',
                         help='对每首曲子做移调增强（默认 ±5 semitones）')
@@ -60,8 +62,15 @@ def main():
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
-    token_dir = output_dir / 'tokens'
-    meta_dir = output_dir / 'metadata'
+    # v0.4.4-fix18: 输出目录与扩展名必须与下游约定一致。
+    #
+    # 旧实现写 `<out>/tokens/<name>.json`，但：
+    #   - `classify_complexity.py::cmd_classify` 只扫 `.tokens` 文件
+    #   - `TokenDataset._resolve_path` 找的是 `<data_dir>/tokens_v0.3.4/`
+    #   - `fast_converter` / `processor` 写的也是 `tokens_v0.3.4/*.tokens`
+    # 三处约定不一致，导致 prepare→classify 直接接不上。
+    token_dir = output_dir / 'tokens_v0.3.4'
+    meta_dir = output_dir / 'metadata_v0.3.4'
     token_dir.mkdir(parents=True, exist_ok=True)
     meta_dir.mkdir(parents=True, exist_ok=True)
 
@@ -69,9 +78,11 @@ def main():
     all_files = []
     converted = 0
     skipped = 0
+    # token 文件名 → 原始 raw 源路径，供 curate_corpus 做源语料级过滤
+    token_source: dict[str, str] = {}
 
     # ── 1. Corpus ──────────────────────────────────────────
-    pieces = find_pieces()
+    pieces = [] if args.skip_corpus else find_pieces()
     print(f"候选曲目: {len(pieces)}")
 
     for corpus_path in tqdm(pieces, desc="转换"):
@@ -104,14 +115,16 @@ def main():
 
             suffix = f'_{idx}' if len(scores) > 1 else ''
             safe = f'{base_name}{suffix}'
+            token_path = token_dir / f'{safe}.tokens'
 
-            with open(token_dir / f'{safe}.json', 'w', encoding='utf-8') as f:
+            with open(token_path, 'w', encoding='utf-8') as f:
                 json.dump(tokens, f)
             if meta:
                 with open(meta_dir / f'{safe}.meta.json', 'w', encoding='utf-8') as f:
                     json.dump(meta, f)
 
-            all_files.append(str(token_dir / f'{safe}.json'))
+            all_files.append(str(token_path))
+            token_source[token_path.name] = f'music21_corpus:{corpus_path}'
             converted += 1
 
             # ── 移调增强 ─────────────────────────────────
@@ -123,7 +136,7 @@ def main():
                         ts = score.transpose(semitone, inPlace=False)
                         # 检查所有 MIDI 音高是否仍在 0-127 范围内
                         all_pitches = []
-                        for n in ts.flat.notes:
+                        for n in ts.flatten().notes:
                             if n.isNote:
                                 all_pitches.append(n.pitch.midi)
                             elif n.isChord:
@@ -138,12 +151,14 @@ def main():
                             continue
                         sign = '+' if semitone > 0 else ''
                         safe_t = f'{safe}_t{sign}{semitone}'
-                        with open(token_dir / f'{safe_t}.json', 'w', encoding='utf-8') as f:
+                        token_path_t = token_dir / f'{safe_t}.tokens'
+                        with open(token_path_t, 'w', encoding='utf-8') as f:
                             json.dump(tokens_t, f)
                         if meta_t:
                             with open(meta_dir / f'{safe_t}.meta.json', 'w', encoding='utf-8') as f:
                                 json.dump(meta_t, f)
-                        all_files.append(str(token_dir / f'{safe_t}.json'))
+                        all_files.append(str(token_path_t))
+                        token_source[token_path_t.name] = f'music21_corpus:{corpus_path}'
                         converted += 1
                     except Exception:
                         skipped += 1
@@ -154,9 +169,46 @@ def main():
     if args.include_local:
         raw_dir = Path('data/raw')
         if raw_dir.exists():
-            local_files = list(raw_dir.rglob('*.musicxml')) + list(raw_dir.rglob('*.xml'))
+            # v0.4.4-fix18: 加上 `*.mxl`。下载的 MusicXML 主体（openscore-lieder
+            # 1462 + openscore-quartets 196 + when-in-rome 765）全是压缩 MusicXML
+            # `.mxl`，旧 glob 只认 `*.musicxml` / `*.xml`，会把这 2422 个文件
+            # 全部漏掉。
+            # 排除 `verify/render` —— 那是往返校验的产物，不是训练语料。
+            local_files = sorted(
+                p for p in (set(raw_dir.rglob('*.musicxml'))
+                            | set(raw_dir.rglob('*.xml'))
+                            | set(raw_dir.rglob('*.mxl')))
+                if 'verify' not in p.parts
+            )
             print(f"本地文件: {len(local_files)}")
+            # 全量转换约 2.5 小时（music21 解析慢）。增量落盘 token_source 并
+            # 跳过已转换的文件，中断后重跑不必从头开始。
+            _src_path = output_dir / 'token_source.json'
+            _existing_src = {}
+            if _src_path.is_file():
+                try:
+                    _existing_src = json.loads(
+                        _src_path.read_text(encoding='utf-8'))
+                except Exception:
+                    _existing_src = {}
+            token_source.update(_existing_src)
+
+            def _flush_source():
+                tmp = _src_path.with_suffix('.json.tmp')
+                tmp.write_text(
+                    json.dumps(token_source, ensure_ascii=False, indent=2),
+                    encoding='utf-8')
+                tmp.replace(_src_path)
+
             for path in tqdm(local_files, desc="本地文件"):
+                rel = path.relative_to(raw_dir)
+                safe = ('_'.join(rel.parts)).replace(' ', '_').replace('.', '_')
+                token_path = token_dir / f'{safe}.tokens'
+                if token_path.is_file() and token_path.stat().st_size > 0:
+                    # 已转换过：补回源路径映射并跳过（上次可能中断在写映射之前）
+                    token_source.setdefault(token_path.name, str(rel))
+                    all_files.append(str(token_path))
+                    continue
                 try:
                     tokens, meta = conv.convert(str(path), collect_metadata=True)
                 except Exception:
@@ -165,14 +217,17 @@ def main():
                 if not tokens:
                     skipped += 1
                     continue
-                rel = path.relative_to(raw_dir)
-                safe = ('_'.join(rel.parts)).replace(' ', '_').replace('.', '_')
-                with open(token_dir / f'{safe}.json', 'w', encoding='utf-8') as f:
+                with open(token_path, 'w', encoding='utf-8') as f:
                     json.dump(tokens, f)
-                with open(meta_dir / f'{safe}.meta.json', 'w', encoding='utf-8') as f:
+                meta_path = meta_dir / f'{safe}.meta.json'
+                with open(meta_path, 'w', encoding='utf-8') as f:
                     json.dump(meta, f)
-                all_files.append(str(token_dir / f'{safe}.json'))
+                all_files.append(str(token_path))
+                token_source[token_path.name] = str(rel)
                 converted += 1
+                if converted % 20 == 0:
+                    _flush_source()
+            _flush_source()
 
     # ── 3. MIDI 文件 ───────────────────────────────────────
     if args.include_midi:
@@ -183,23 +238,49 @@ def main():
         for ext in ('*.mid', '*.midi'):
             midi_files.extend(raw_dir.rglob(ext))
         print(f"MIDI 文件: {len(midi_files)}")
+        # MIDI 的 token 文件名带 uuid（`_generate_file_id`），重跑会换名，
+        # 所以按「源路径是否已出现在 token_source 里」跳过，而不是按文件名。
+        done_rels = set(token_source.values())
+        _src_path = output_dir / 'token_source.json'
+        midi_since_flush = 0
         for path in tqdm(midi_files, desc="MIDI 文件"):
+            rel = str(path.relative_to(raw_dir))
+            if rel in done_rels:
+                skipped += 1
+                continue
             try:
                 result = mp.process_file(str(path), str(output_dir))
                 if result:
                     all_files.append(result['token_path'])
+                    token_source[Path(result['token_path']).name] = rel
+                    done_rels.add(rel)
                     converted += 1
+                    midi_since_flush += 1
+                    if midi_since_flush >= 20:
+                        _src_path.write_text(
+                            json.dumps(token_source, ensure_ascii=False,
+                                       indent=2), encoding='utf-8')
+                        midi_since_flush = 0
                 else:
                     skipped += 1
             except Exception:
                 skipped += 1
+        _src_path.write_text(
+            json.dumps(token_source, ensure_ascii=False, indent=2),
+            encoding='utf-8')
 
     # ── 4. 文件列表 ───────────────────────────────────────
     with open(output_dir / 'all_files.txt', 'w', encoding='utf-8') as f:
         for fp in all_files:
             f.write(fp + '\n')
 
+    # ── 5. 源路径映射（供 curate_corpus 做源语料级过滤）──────
+    with open(output_dir / 'token_source.json', 'w', encoding='utf-8') as f:
+        json.dump(token_source, f, ensure_ascii=False, indent=2)
+
     print(f"\n成功: {converted} | 跳过: {skipped}")
+    print(f"token: {token_dir}")
+    print(f"源路径映射: {output_dir / 'token_source.json'} ({len(token_source)} 条)")
 
 
 if __name__ == '__main__':
