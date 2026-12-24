@@ -41,6 +41,13 @@ _ORN_MAP = {
     'trill': 'Trill', 'mordent': 'Mordent', 'turn': 'Turn', 'tremolo': 'Tremolo',
 }
 
+# ── 升号调名 → 等音的降号调名（渲染调号用）────────────────────
+# 词表 TONIC_NAMES 只有升号名，但 music21 对 A#/D#/G# 这类会算出 10/9/8 个
+# 升号的非法调号（A# 大调实际写作 Bb，fifths=-2）。渲染前统一归一化。
+_SHARP_TO_FLAT_KEYS = {
+    'A#': 'Bb', 'D#': 'Eb', 'G#': 'Ab', 'Fb': 'F',
+}
+
 # ── Key fifths → default alter per step (for accidental cleanup) ─
 _KEY_SIG_ALTER: dict[int, dict[str, int]] = {
     -7: {'C':-1,'D':-1,'E':-1,'F':-1,'G':-1,'A':-1,'B':-1},
@@ -131,9 +138,14 @@ class REMIToMusicXML:
             part_name.text = f'Program {prog}' + (f'_{sub}' if sub else '')
 
         # ── Key fifths mapping (avoid music21 import) ──
+        # v0.4.5-fix4: 词表 TONIC_NAMES 只有升号名（A#/D#/G# 等），旧表只列了
+        # 降号名与 7 个升号名，于是 `<Tonic A#>` 这类合法 token 查不到 →
+        # `.get(..., 0)` 落回 0，更糟的是 music21 路径会把 A# 当 A# 大调
+        # 算出 fifths=10（非法调号）。别名映射到等音的降号调号。
         _KEY_TO_FIFTHS = {
             'C': 0, 'G': 1, 'D': 2, 'A': 3, 'E': 4, 'B': 5, 'F#': 6, 'C#': 7,
             'F': -1, 'Bb': -2, 'Eb': -3, 'Ab': -4, 'Db': -5, 'Gb': -6, 'Cb': -7,
+            'A#': -2, 'D#': -3, 'G#': -4, 'Fb': -1,
         }
 
         # ── Clef name → (sign, line) mapping ──
@@ -170,7 +182,11 @@ class REMIToMusicXML:
                         bt_el.text = den
 
                     if key_name and key_name != last_key_name:
-                        fifths = _KEY_TO_FIFTHS.get(key_name.replace(' minor', '').replace(' major', ''), 0)
+                        _kn = key_name.replace(' minor', '').replace(' major', '')
+                        # 词表用升号名（A#/D#/G#），直接交给 music21 会得到
+                        # fifths=10 这类非法调号；先归一化到等音的降号名。
+                        _kn = _SHARP_TO_FLAT_KEYS.get(_kn, _kn)
+                        fifths = _KEY_TO_FIFTHS.get(_kn, 0)
                         key_el = ET.SubElement(attr_el, 'key')
                         f_el = ET.SubElement(key_el, 'fifths')
                         f_el.text = str(fifths)
@@ -618,7 +634,7 @@ class REMIToMusicXML:
                 key_name = parsed['key_per_measure'].get(m)
                 if key_name and key_name != last_key_name:
                     try:
-                        k = key.Key(key_name)
+                        k = key.Key(_SHARP_TO_FLAT_KEYS.get(key_name, key_name))
                         ks = key.KeySignature(k.sharps)
                         measure_obj.append(ks)
                         last_key_name = key_name

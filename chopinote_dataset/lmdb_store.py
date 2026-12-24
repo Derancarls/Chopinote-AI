@@ -78,6 +78,11 @@ class LMDBStore:
     """Versioned LMDB storage for Chopinote-AI data pipeline."""
 
     _instances: set = set()
+    # (realpath, readonly) -> 已打开的 env / main_db / level_db。
+    # lmdb 不允许同一进程对同一路径同时开两个 Environment（会抛
+    # `already open in this process`）。训练时 val 与 train 两个 TokenDataset
+    # 指向同一个 LMDB 是常态，所以这里按路径去重、复用同一条 env。
+    _env_cache: dict = {}
 
     def __init__(self, env: lmdb.Environment, main_db, level_db, readonly: bool = True):
         self.env = env
@@ -96,21 +101,36 @@ class LMDBStore:
         map_size: int = 48 * 1024**3,
         max_dbs: int = 10,
     ) -> "LMDBStore":
-        """Open an existing LMDB environment."""
-        env = lmdb.open(
-            path,
-            readonly=readonly,
-            map_size=map_size,
-            max_dbs=max_dbs,
-            writemap=not readonly,
-            map_async=readonly,
-            metasync=not readonly,
-            lock=not readonly,
-            readahead=readonly,
-        )
-        main_db = env.open_db(DB_MAIN)
-        level_db = env.open_db(DB_LEVEL)
-        return cls(env, main_db, level_db, readonly=readonly)
+        """Open an existing LMDB environment.
+
+        同一路径 + 同一 readonly 模式重复打开时复用已打开的 Environment，
+        避免 lmdb 的 `already open in this process` 报错。调用方 close() 时
+        只是解除自己的引用，不关闭共享的 env（env 由最后一个引用释放）。
+        """
+        key = (os.path.realpath(path), bool(readonly))
+        cached = cls._env_cache.get(key)
+        if cached is None:
+            env = lmdb.open(
+                path,
+                readonly=readonly,
+                map_size=map_size,
+                max_dbs=max_dbs,
+                writemap=not readonly,
+                map_async=readonly,
+                metasync=not readonly,
+                lock=not readonly,
+                readahead=readonly,
+            )
+            main_db = env.open_db(DB_MAIN)
+            level_db = env.open_db(DB_LEVEL)
+            cached = {'env': env, 'main_db': main_db, 'level_db': level_db,
+                      'refs': 0}
+            cls._env_cache[key] = cached
+        cached['refs'] += 1
+        store = cls(cached['env'], cached['main_db'], cached['level_db'],
+                    readonly=readonly)
+        store._cache_key = key
+        return store
 
     @classmethod
     def create(
@@ -144,7 +164,21 @@ class LMDBStore:
 
     def close(self):
         if self.env is not None:
-            self.env.close()
+            key = getattr(self, '_cache_key', None)
+            if key is not None and key in LMDBStore._env_cache:
+                entry = LMDBStore._env_cache[key]
+                entry['refs'] -= 1
+                if entry['refs'] <= 0:
+                    LMDBStore._env_cache.pop(key, None)
+                    try:
+                        entry['env'].close()
+                    except Exception:
+                        pass
+            else:
+                try:
+                    self.env.close()
+                except Exception:
+                    pass
             self.env = None
         LMDBStore._instances.discard(self)
 
