@@ -63,7 +63,7 @@ def detect_active_voices(seed_tokens: list[int], tokenizer) -> list[int]:
     """扫描 seed，返回活跃声部列表。
 
     统计 seed 中各 Voice token 出现次数，>=3 次视为活跃。
-    检测不到时默认返回 [0,1,2,3] (SATB 全开)。
+    检测不到时默认返回 [0]（单声部）；有出现但不足阈值时保留实际出现过的槽。
 
     Returns:
         活跃声部索引列表，如 [0, 3] (两声部) 或 [0, 1, 2, 3] (四声部)
@@ -87,7 +87,7 @@ def detect_active_voices(seed_tokens: list[int], tokenizer) -> list[int]:
         # every voice that actually appeared instead of expanding to SATB.
         return sorted(voice_counts)
     # Legacy/malformed seeds without Voice annotations should remain a
-    # single melodic line; opening all four voices creates empty staves.
+    # single melodic line; opening every voice slot creates empty staves.
     return [0]
 
 

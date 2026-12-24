@@ -182,7 +182,7 @@ def test_checkpoint_safe_config_allowlist(tmp_path):
     path = tmp_path / 'safe.pt'
     torch.save({
         'step': 1,
-        'config': ModelConfig(vocab_size=606),
+        'config': ModelConfig(vocab_size=654),
         'model_state_dict': {},
     }, path)
     checkpoint = load_checkpoint(path)

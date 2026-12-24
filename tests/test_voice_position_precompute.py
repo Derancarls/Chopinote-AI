@@ -56,7 +56,7 @@ def test_precompute_matches_model_builders(tk):
     ids = torch.tensor([_seq(tk)])
     v, p = build_voice_position_ids(ids, tk)
 
-    cfg = ModelConfig(vocab_size=606, d_model=32, n_layers=1, n_heads=2,
+    cfg = ModelConfig(vocab_size=654, d_model=32, n_layers=1, n_heads=2,
                       d_ff=64, max_seq_len=512, dropout=0.0)
     m = MusicTransformer(cfg)
 

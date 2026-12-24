@@ -304,7 +304,7 @@ def test_model_ssf_proj_matches_config_dim(ssf_mod, tk):
     from chopinote_model.config import ModelConfig
     from chopinote_model.model import MusicTransformer
 
-    cfg = ModelConfig(vocab_size=606, d_model=64, n_layers=1, n_heads=4,
+    cfg = ModelConfig(vocab_size=654, d_model=64, n_layers=1, n_heads=4,
                       d_ff=128, max_seq_len=128, dropout=0.0)
     assert cfg.ssf_dim == 36, 'v0.4.2-fix9 起 SSF 是三粒度 × 12 半音'
     model = MusicTransformer(cfg)
@@ -322,11 +322,11 @@ def test_model_forward_accepts_36_dim_ssf(ssf_mod, tk):
     ssf = torch.tensor([ssf_mod.compute_ssf_causal(toks)], dtype=torch.float)
     assert ssf.shape[-1] == 36
 
-    cfg = ModelConfig(vocab_size=606, d_model=64, n_layers=1, n_heads=4,
+    cfg = ModelConfig(vocab_size=654, d_model=64, n_layers=1, n_heads=4,
                       d_ff=128, max_seq_len=128, dropout=0.0)
     model = MusicTransformer(cfg)
     out = model(torch.tensor([toks]), ssf_fields=ssf)
-    assert out.shape == (1, len(toks), 606)
+    assert out.shape == (1, len(toks), 654)
 
 
 def test_inference_and_training_ssf_agree(ssf_mod, tk):

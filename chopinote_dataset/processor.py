@@ -163,6 +163,20 @@ class _BasePreprocessor:
                 h.update(chunk)
         return h.hexdigest()
 
+    @staticmethod
+    def _vocab_cache_tag() -> str:
+        """词表指纹后缀 —— 词表变更后旧缓存不能复用（ID 会静默错位）。
+
+        v0.4.5: 声部槽 4→8 让词表 606→654；缓存 key 原来只有 grid_size，
+        旧 cache 会被命中并返回旧词表的 token。
+        """
+        try:
+            from chopinote_dataset.tokenizer import REMITokenizer
+            fp = REMITokenizer().vocab_fingerprint()
+            return f"_vs{fp.get('max_voice_slots')}_v{fp.get('vocab_size')}"
+        except Exception:  # noqa: BLE001
+            return ''
+
     def _generate_file_id(self, file_path: str) -> str:
         import uuid
         return f"{Path(file_path).stem}_{self._compute_file_hash(file_path)[:8]}_{uuid.uuid4().hex[:8]}"
@@ -296,7 +310,9 @@ class MusicXMLPreprocessor(_BasePreprocessor):
         """
         # 检查缓存
         file_hash = self._compute_file_hash(file_path)
-        cache_key = f"{file_hash}_{self.config['dataset']['preprocessing']['remi']['grid_size']}"
+        cache_key = (f"{file_hash}_"
+                     f"{self.config['dataset']['preprocessing']['remi']['grid_size']}"
+                     f"{self._vocab_cache_tag()}")
         
         cached_result = self._get_from_cache(cache_key)
         if cached_result:
@@ -465,7 +481,9 @@ class PDMXPreprocessor(_BasePreprocessor):
     def process_file(self, file_path: str, output_dir: str) -> Optional[Dict]:
         """处理单个 PDMX JSON 文件。"""
         file_hash = self._compute_file_hash(file_path)
-        cache_key = f"pdmx_{file_hash}_{self.config['dataset']['preprocessing']['remi']['grid_size']}"
+        cache_key = (f"pdmx_{file_hash}_"
+                     f"{self.config['dataset']['preprocessing']['remi']['grid_size']}"
+                     f"{self._vocab_cache_tag()}")
 
         cached = self._get_from_cache(cache_key)
         if cached:
@@ -664,7 +682,9 @@ class MIDIPreprocessor(_BasePreprocessor):
     def process_file(self, file_path: str, output_dir: str) -> Optional[Dict]:
         """处理单个 MIDI 文件。"""
         file_hash = self._compute_file_hash(file_path)
-        cache_key = f"midi_{file_hash}_{self.config['dataset']['preprocessing']['remi']['grid_size']}"
+        cache_key = (f"midi_{file_hash}_"
+                     f"{self.config['dataset']['preprocessing']['remi']['grid_size']}"
+                     f"{self._vocab_cache_tag()}")
 
         cached = self._get_from_cache(cache_key)
         if cached:

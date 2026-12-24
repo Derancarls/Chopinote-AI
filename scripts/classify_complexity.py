@@ -123,7 +123,7 @@ def _init_lookups():
     for d, tid in enumerate(dur_ids, 1):
         _DUR_VALUES[tid] = d
 
-    # Voice: <Voice 0> .. <Voice 3>
+    # Voice: <Voice 0> .. <Voice N-1>（N = len(t.VOICE_NAMES)，v0.4.5 起为 8）
     _VOICE_VALUES = [-1] * vocab_size
     voice_ids = [t.encode_token(f'<Voice {v}>') for v in t.VOICE_NAMES]
     _VOICE_MIN, _VOICE_MAX = min(voice_ids), max(voice_ids)

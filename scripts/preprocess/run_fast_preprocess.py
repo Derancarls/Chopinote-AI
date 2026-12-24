@@ -42,7 +42,9 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ── Converter version: bump when converter logic changes (forces re-conversion) ──
-CONVERTER_VERSION = 'v0.3.4'  # hand-based 4-voice split
+CONVERTER_VERSION = 'v0.4.5'  # voice-slot line assembly (8 slots, vocab 654)
+# v0.4.5: 转换器声部逻辑改为「源谱声部线」（8 槽）+ 词表 606→654。旧 token
+# 在新词表里会静默错位，所以版本号必须递增以触发状态重置与重转。
 
 # ── Paths ──
 # 数据盘根目录可用环境变量覆盖（默认保留原 AutoDL 路径）；所有派生路径都从
@@ -438,8 +440,9 @@ def main():
 
     # Load state
     state = load_state()
+    _version_changed = state.get('state_version') != CONVERTER_VERSION
     # Reset state if converter version changed
-    if state.get('state_version') != CONVERTER_VERSION:
+    if _version_changed:
         logger.info(f"Converter version changed ({state.get('state_version')} → {CONVERTER_VERSION}), resetting state.")
         # Remove stale state file so load_state() returns fresh default
         if os.path.exists(STATE_FILE):
@@ -448,8 +451,13 @@ def main():
     prev_totals = state.get('totals', {})
     logger.info(f"Previous totals: {prev_totals}")
 
-    # Build hash set from existing token filenames
-    processed_hashes = build_processed_hashes()
+    # Build hash set from existing token filenames.
+    # v0.4.5: 词表变更后旧 token 的 ID 会静默错位 —— 转换器版本变化时不能
+    # 按「文件已存在」跳过，必须重新转换。
+    processed_hashes = set() if _version_changed else build_processed_hashes()
+    if _version_changed:
+        logger.info("Converter version changed → ignoring existing token hashes "
+                    "(stale tokens will be reconverted)")
     logger.info(f"Existing token hashes: {len(processed_hashes)}")
 
     n_workers = 23

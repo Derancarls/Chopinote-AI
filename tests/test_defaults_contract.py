@@ -214,7 +214,7 @@ def test_harmony_color_reserved_interface_is_inert_by_default():
     from chopinote_model.config import ModelConfig
     from chopinote_model.model import MusicTransformer
 
-    small = dict(vocab_size=606, d_model=64, n_layers=1, n_heads=4,
+    small = dict(vocab_size=654, d_model=64, n_layers=1, n_heads=4,
                  d_ff=128, max_seq_len=64, dropout=0.0)
 
     # 默认：不创建模块
@@ -237,14 +237,14 @@ def test_harmony_color_forward_accepts_and_ignores_absent_input():
     from chopinote_model.config import ModelConfig
     from chopinote_model.model import MusicTransformer
 
-    cfg = ModelConfig(vocab_size=606, d_model=64, n_layers=1, n_heads=4,
+    cfg = ModelConfig(vocab_size=654, d_model=64, n_layers=1, n_heads=4,
                       d_ff=128, max_seq_len=64, dropout=0.0,
                       use_harmony_color=True, harmony_color_dim=3)
     model = MusicTransformer(cfg)
-    ids = torch.randint(0, 606, (2, 16))
+    ids = torch.randint(0, 654, (2, 16))
 
-    assert model(ids).shape == (2, 16, 606)
-    assert model(ids, harmony_color=torch.rand(2, 16, 3)).shape == (2, 16, 606)
+    assert model(ids).shape == (2, 16, 654)
+    assert model(ids, harmony_color=torch.rand(2, 16, 3)).shape == (2, 16, 654)
 
 
 def test_no_hardcoded_grid_16_in_production_paths():

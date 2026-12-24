@@ -1386,7 +1386,7 @@ def build_voice_position_ids(input_ids: torch.Tensor,
     device = input_ids.device
 
     # ── voice_ids ─────────────────────────────────────────────
-    # 0 = structural，1..4 = Voice 0..3
+    # 0 = structural，1..N = Voice 0..N-1（N = len(VOICE_NAMES)，v0.4.5 起为 8）
     voice_tids = torch.tensor(
         [tk.encode_token(f'<Voice {v}>') for v in range(len(tk.VOICE_NAMES))],
         dtype=torch.long)
@@ -1394,9 +1394,9 @@ def build_voice_position_ids(input_ids: torch.Tensor,
         [tk.bos_token_id, tk.pad_token_id, tk.bar_token_id], dtype=torch.long)
 
     # 每个位置是哪个 Voice（0 表示不是 Voice token）
-    is_voice = (input_ids.unsqueeze(-1) == voice_tids)      # (B,T,4)
+    is_voice = (input_ids.unsqueeze(-1) == voice_tids)      # (B,T,N)
     voice_hit = is_voice.any(dim=-1)                        # (B,T)
-    voice_val = is_voice.to(torch.long).argmax(dim=-1) + 1  # 1..4
+    voice_val = is_voice.to(torch.long).argmax(dim=-1) + 1  # 1..N
     # 结构性 token 重置
     is_reset = (input_ids.unsqueeze(-1) == reset_tids).any(dim=-1)
 

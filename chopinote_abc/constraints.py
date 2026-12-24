@@ -133,12 +133,12 @@ def check_voice_crossing_tokens(
 ) -> list[TokenConstraint]:
     """Token 级声部交叉检测。
 
-    定义：低编号声部（V0=higner）的音高 **低于** 高编号声部（V3=低音）时，
+    定义：低编号槽（V0=最高）的音高 **低于** 高编号槽（末槽=最低）时，
     记为声部交叉。原实现的判据「相邻升序音跨度 > 12」既不是声部交叉的
     定义，又因为返回空禁令而完全无效，本次重写。
 
-    SATB 约定（见 voice_splitting 文档）：V0 最高、V3 最低。
-    因此正常情况下 V0 的 pitch > V1 > V2 > V3（interval 越大音越高）。
+    槽号约定（v0.4.5）：槽位按线平均音高降序 —— V0 最高、末槽最低。
+    因此正常情况下 V0 的 pitch > V1 > ... > 末槽（interval 越大音越高）。
     """
     if tokenizer is None:
         return []

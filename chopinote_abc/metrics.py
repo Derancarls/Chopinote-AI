@@ -975,7 +975,7 @@ def compute_all_metrics(tokens: list[int], tokenizer,
 #
 # ## 依赖已删除的 `<Chord>` token
 #
-# v0.3.0 已把 Chord token 从词表删除（实测 vocab=606 里 0 个 <Chord>），
+# v0.3.0 已把 Chord token 从词表删除（当时代词表里 0 个 <Chord>），
 # 这三个指标必然走空序列早退 → 恒返回 0.5，被 `evaluate_generation` 的
 # token_mean 等权计入，稀释真实信号。重新实现需要「和弦识别」（从音级
 # 集合推断根音与功能），是独立的工作量。

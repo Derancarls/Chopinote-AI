@@ -191,7 +191,7 @@ class BarFramework:
     tempo: int = 120                        # 速度 BPM
     clefs: list[str] = field(default_factory=lambda: ['treble', 'bass'])
     positions: int = 16                     # grid 位置数 (grid_size)
-    active_voices: list[int] = field(default_factory=lambda: [0, 1, 2, 3])
+    active_voices: list[int] = field(default_factory=list)
     cadence: str = ''                       # 终止式类型 (PAC/IAC/HC/DC/PC), 空=非终止区
     voice_figs: dict[int, int] = field(default_factory=dict)  # v0.3.2 gen5: per-voice fig {voice: fig_idx}
     section_type: str = ''                  # 当前段落类型
@@ -338,14 +338,15 @@ class A1DB:
 
         Args:
             tokenizer: REMITokenizer 实例
-            voice_plan: 活跃声部列表，None=[0,1,2,3] 全开
+            voice_plan: 活跃声部列表；None = 全部声部槽全开
+                        （数量取 tokenizer.VOICE_NAMES，不再写死 4 个）
             seed_bar_count: seed 已有小节数 (用于 bar_index 偏移)
 
         Returns:
             完整框架 token ID 列表
         """
         if voice_plan is None:
-            voice_plan = [0, 1, 2, 3]
+            voice_plan = list(range(len(tokenizer.VOICE_NAMES)))
 
         tokens = []
         global_bar = seed_bar_count
@@ -777,8 +778,10 @@ class A3DB:
         _DUR_PREFIX = tokenizer.DURATION
         _BAR_STR = tokenizer.BAR
         # Capacity follows the meter carried by this bar's TimeSig token
-        # (v0.4.2); grid_size is only the vocabulary bound.
-        bar_capacity = min(tokenizer.grid_size, 16)
+        # (v0.4.2); grid_size is only the vocabulary bound. Until a TimeSig
+        # token is seen, fall back to 4/4's capacity (16) — do not clamp to
+        # grid_size, which would silently cap 6/4, 4/2 and other wide meters.
+        bar_capacity = tokenizer.bar_capacity('4/4', tokenizer.grid_size)
         n_slots = len(tokenizer.VOICE_NAMES)
         cum_dur = [0] * n_slots
         current_voice = 0

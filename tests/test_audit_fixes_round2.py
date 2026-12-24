@@ -452,7 +452,7 @@ def test_cadence_contrastive_groups_by_seq():
     seq_ids[0, 4:8] = 1
     seq_ids[0, 8:12] = 2
 
-    cfg = ModelConfig(vocab_size=606, d_model=D, n_layers=1, n_heads=2,
+    cfg = ModelConfig(vocab_size=654, d_model=D, n_layers=1, n_heads=2,
                       d_ff=16, max_seq_len=64, dropout=0.0,
                       n_cadence_types=6)
     tr = Trainer.__new__(Trainer)

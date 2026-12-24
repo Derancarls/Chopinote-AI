@@ -161,7 +161,8 @@ class REMITokenizer:
     Token types (v0.3.0 changes):
         <Tonic X>          — Tonic pitch class (12), replaces <Key> (30)
         <Program N>        — Instrument program (43 retained, ×4 subtracks)
-        <Voice N>          — Voice ID (4: SATB), replaces subtrack-only marking
+        <Voice N>          — Voice slot (8, MAX_VOICE_SLOTS; one per source voice line),
+                             replaces subtrack-only marking
         <Fig X>            — Figuration type (12)
         <Cad X>            — Cadence type (5)
         (removed)          — <Anticipate>, <Chord>, <Chord 7>, <Inv>
@@ -342,7 +343,7 @@ class REMITokenizer:
                 self._id_to_token[idx] = t
                 idx += 1
 
-        # ── Voice (4 SATB) ──
+        # ── Voice slots (MAX_VOICE_SLOTS = 8) ──
         for vname in self.VOICE_NAMES:
             t = f'{self.VOICE} {vname}>'
             self._token_to_id[t] = idx
@@ -719,7 +720,7 @@ class REMITokenizer:
 
     @property
     def figv_token_ids(self) -> List[int]:
-        """All <FigV V X> token IDs (44: 4 voices × 11 non-none types)."""
+        """All <FigV V X> token IDs (MAX_VOICE_SLOTS × 11 non-none types = 88)."""
         ids = []
         for v in self.VOICE_NAMES:
             for f in self.FIGURATION_NAMES:

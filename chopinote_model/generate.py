@@ -491,7 +491,7 @@ def _build_inference_conditioning(
     model: MusicTransformer,
     a1,
     seed_bar_count: int,
-    voice_plan: list[int],
+    voice_plan: list[int],          # 未使用（保留位置参数以兼容调用方）
     gen_params: GenerationParams | None = None,
     seed_annotation: dict | None = None,
     ssf_state: dict | None = None,

@@ -671,7 +671,7 @@ def test_section_bars_from_lmdb_sidechannel(tk):
     """真实数据里没有 <Section> token，段落信息只在 LMDB 侧信道。
 
     annotate_sections_v2.py 输出 section_bar_boundaries /
-    section_token_positions 写进 LMDB 的 v5:<id>:sec，**不修改 token 序列**。
+    section_token_positions 写进 LMDB 的 `v<LMDBStore.VERSION>:<id>:sec`，**不修改 token 序列**。
 
     修复前 _section_start_bars_for 只扫 token 流里的 <Section>，对真实语料
     永远返回 None → TonicField 永不按段重置；而推理侧按 A1 规划会重置，

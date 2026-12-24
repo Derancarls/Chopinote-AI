@@ -67,8 +67,13 @@ def cosine_sim(a, b):
     return dot / (na * nb)
 
 
-def parse_tokens(ids: list[int], tonic_ids: dict, position_ids: dict, note_on_range: tuple):
-    """从 token 序列提取结构化信息。"""
+def parse_tokens(ids: list[int], tonic_ids: dict, position_ids: dict, note_on_range: tuple,
+                 voice_ids: dict | None = None):
+    """从 token 序列提取结构化信息。
+
+    voice_ids: {token_id: voice_slot}；None 时按当前词表动态推导（避免写死
+    旧词表的 193..196 —— v0.4.5 声部槽 4→8 后 <Voice N> 的 ID 已经位移）。
+    """
     note_min, note_max, note_zero = note_on_range
     bar_idx = -1
     current_tonic = 'C'
@@ -91,8 +96,8 @@ def parse_tokens(ids: list[int], tonic_ids: dict, position_ids: dict, note_on_ra
             current_position = position_ids[tid]
             if bar_idx >= 0 and len(bars_with_positions) > bar_idx:
                 bars_with_positions[bar_idx].add(current_position)
-        elif 193 <= tid <= 196:  # <Voice N>
-            current_voice = tid - 193
+        elif voice_ids and tid in voice_ids:  # <Voice N>
+            current_voice = voice_ids[tid]
         elif note_min <= tid <= note_max:
             interval = tid - note_zero
             notes.append((bar_idx, current_position, current_voice, interval))
@@ -179,9 +184,11 @@ def _scan_lmdb_ids(store, dtype: str) -> list[str]:
 
 
 def analyze_one(file_id: str, tokens: list[int], ssf_data: dict, sec_data: dict | None,
-                tonic_ids: dict, position_ids: dict, note_on_range: tuple) -> dict:
+                tonic_ids: dict, position_ids: dict, note_on_range: tuple,
+                voice_ids: dict | None = None) -> dict:
     """深度分析单个文件的 SSF 标注质量。"""
-    parsed = parse_tokens(tokens, tonic_ids, position_ids, note_on_range)
+    parsed = parse_tokens(tokens, tonic_ids, position_ids, note_on_range,
+                          voice_ids=voice_ids)
     notes = parsed['notes']
     num_bars = parsed['num_bars']
     final_tonic = parsed['final_tonic']
@@ -502,6 +509,9 @@ def main():
     note_ids = [t.encode_token(f'<Note_ON {i}>') for i in range(-60, 61)]
     note_on_range = (min(note_ids), max(note_ids), t.encode_token('<Note_ON 0>'))
 
+    # 声部槽 token ID 从词表动态派生（v0.4.5: 8 个槽；旧硬编码 193..196 已失效）
+    voice_ids = {t.encode_token(f'<Voice {v}>'): v for v in range(len(t.VOICE_NAMES))}
+
     # 用只读打开, 仅做 point read — 不会触发 cursor assertion
     store = LMDBStore.open(args.lmdb_path, readonly=True, map_size=200 * 1024**3)
 
@@ -579,7 +589,8 @@ def main():
 
         try:
             result = analyze_one(fid, tokens, ssf_data, sec_data,
-                               tonic_ids, position_ids, note_on_range)
+                               tonic_ids, position_ids, note_on_range,
+                               voice_ids=voice_ids)
         except ValueError as e:
             # Schema mismatch (no section_start_bars): the audit cannot run,
             # so report it instead of skipping the file silently.

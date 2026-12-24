@@ -21,7 +21,7 @@ cuda_only = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires C
 @pytest.fixture
 def config():
     return ModelConfig(
-        vocab_size=606,
+        vocab_size=654,
         d_model=64,
         n_layers=1,
         n_heads=4,

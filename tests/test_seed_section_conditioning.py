@@ -27,7 +27,7 @@ from chopinote_abc.planner import plan_harmony
 
 
 def _cfg(**kw):
-    base = dict(vocab_size=606, d_model=32, n_layers=2, n_heads=4, d_ff=64,
+    base = dict(vocab_size=654, d_model=32, n_layers=2, n_heads=4, d_ff=64,
                 max_seq_len=512, dropout=0.0)
     base.update(kw)
     return ModelConfig(**base)

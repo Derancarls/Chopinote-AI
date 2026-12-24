@@ -546,7 +546,10 @@ def generate_with_progress(
 
         conditioning = _build_inference_conditioning(
             generated[0].tolist(), tokenizer, model,
-            None, seed_measure_count, [0, 1, 2, 3],
+            None, seed_measure_count,
+            # voice_plan 在此函数内未使用（保留位置参数）；按当前词表取全部槽位，
+            # 不再写死 4 个（v0.4.5: MAX_VOICE_SLOTS=8）。
+            list(range(len(tokenizer.VOICE_NAMES))),
         )
         logits = model.forward(
             next_token, kv_caches=kv_caches, **conditioning)

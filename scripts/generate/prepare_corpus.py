@@ -78,6 +78,28 @@ def main():
     all_files = []
     converted = 0
     skipped = 0
+
+    # ── 0. 词表指纹校验（v0.4.5）───────────────────────────
+    # 词表变更（如 606→654 的声部槽扩容）后，旧 token 文件里的 ID 在新词表里
+    # 会**静默错位**。下面「文件存在就跳过」的逻辑必须知道这一点，否则会
+    # 悄悄复用旧词表的 token 去训练新模型。指纹不匹配时拒绝跳过、强制重转。
+    from chopinote_dataset.tokenizer import REMITokenizer as _RT
+    _tk_fp = _RT()
+    _cur_fp = _tk_fp.vocab_fingerprint()
+    _fp_path = output_dir / 'vocab_fingerprint.json'
+    _stale_tokens = False
+    if _fp_path.is_file():
+        try:
+            import json as _json
+            _old_fp = _json.loads(_fp_path.read_text(encoding='utf-8'))
+            if _old_fp != _cur_fp:
+                _stale_tokens = True
+                print(f"[!] 词表指纹不匹配：已有 token 文件可能来自旧词表 "
+                      f"({_old_fp.get('vocab_size')} → {_cur_fp.get('vocab_size')})，"
+                      f"将强制重新转换。")
+        except Exception as _e:  # noqa: BLE001
+            print(f"[!] 词表指纹文件无法解析（{_e}），按旧词表处理。")
+            _stale_tokens = True
     # token 文件名 → 原始 raw 源路径，供 curate_corpus 做源语料级过滤
     token_source: dict[str, str] = {}
 
@@ -204,7 +226,8 @@ def main():
                 rel = path.relative_to(raw_dir)
                 safe = ('_'.join(rel.parts)).replace(' ', '_').replace('.', '_')
                 token_path = token_dir / f'{safe}.tokens'
-                if token_path.is_file() and token_path.stat().st_size > 0:
+                if (token_path.is_file() and token_path.stat().st_size > 0
+                        and not _stale_tokens):
                     # 已转换过：补回源路径映射并跳过（上次可能中断在写映射之前）
                     token_source.setdefault(token_path.name, str(rel))
                     all_files.append(str(token_path))
@@ -245,7 +268,7 @@ def main():
         midi_since_flush = 0
         for path in tqdm(midi_files, desc="MIDI 文件"):
             rel = str(path.relative_to(raw_dir))
-            if rel in done_rels:
+            if rel in done_rels and not _stale_tokens:
                 skipped += 1
                 continue
             try:
