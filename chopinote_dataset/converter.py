@@ -31,12 +31,19 @@ def _key_name_to_tonic(key_name: str | None) -> str | None:
 logger = logging.getLogger(__name__)
 
 
-def _locate_measure_pos(elem, part, quarter_per_position: float, grid_size: int):
+def _locate_measure_pos(elem, part, quarter_per_position: float, grid_size: int,
+                        measures: list | None = None):
     """Find (measure_idx, position) for a spanner anchor or marking.
 
     Anchor measures may belong to a different PartStaff (e.g. a slur read
     from staff 1 whose notes live on staff 2), so fall back to matching the
     measure number within the part being converted.
+
+    v0.4.5-fix2: `measures` may be passed in as a precomputed
+    `list(part.getElementsByClass('Measure'))`. Calling that inside this
+    function made it O(n_measures) **per anchor**, and a spanner-heavy
+    score (e.g. a string quartet with hundreds of slurs) is O(n^2) —
+    one 0.56MB Schubert quartet did not finish in 7+ minutes.
     """
     if elem is None:
         return None
@@ -45,7 +52,8 @@ def _locate_measure_pos(elem, part, quarter_per_position: float, grid_size: int)
         ctx = ctx[0] if ctx else None
     if ctx is None:
         return None
-    measures = list(part.getElementsByClass('Measure'))
+    if measures is None:
+        measures = list(part.getElementsByClass('Measure'))
     match_idx = None
     chosen = None
     for mi, m in enumerate(measures):
@@ -185,6 +193,29 @@ def _measure_voice_map(measure) -> Dict[int, str]:
         for e in vc.flatten():
             if isinstance(e, (note.Note, chord.Chord)):
                 mapping[id(e)] = vid
+
+    # v0.4.5-fix2: 有些小节 music21 根本没建 Voice 容器（实测 Bach BWV846
+    # 第 19 小节、Schubert 四重奏 24325/24379 个音符都直接挂在 Measure 下）。
+    # 那时只能问 `getContextByClass(stream.Voice)` —— 它会 `asTree` 重建整棵
+    # stream 树，大谱上单次 ~33ms；对每个音符都调是 O(n^2)，一个 0.56MB 的
+    # 四重奏 10 分钟都跑不完。
+    #
+    # 同一小节内这些音符共享同一个 voice（实测），所以按小节只探一次：
+    # 取第一个未命中的音符问一次 context，结果套给本小节其余未命中音符。
+    # 仍拿不到就退 '1'（单声部）。
+    missing = [e for e in measure.flatten()
+               if isinstance(e, (note.Note, chord.Chord)) and id(e) not in mapping]
+    if missing:
+        probed = None
+        try:
+            vc = missing[0].getContextByClass(stream.Voice)
+            if vc is not None and getattr(vc, 'id', None) is not None:
+                probed = str(vc.id)
+        except Exception:  # noqa: BLE001
+            probed = None
+        if probed is not None:
+            for e in missing:
+                mapping[id(e)] = probed
     return mapping
 
 
@@ -194,11 +225,16 @@ def _voice_line_id(elem, voice_map: Dict[int, str] | None = None) -> str:
     MusicXML 的 `<voice>` 是**严格单声部**的线性序列（实测按
     (staff, voice) 检查时间重叠：0 重叠），而且和弦成员共享同一个 voice
     标签 —— 所以它是「声部线」的权威标识，不能按音高重排。
+
+    `voice_map` 由 `_measure_voice_map` 预扫描该小节全部 Voice 得到，并对
+    「music21 没建 Voice 容器」的音符按小节探一次 context 补齐（见该函数）。
+    因此这里命中即返回；仍未命中说明该小节确实没有 voice 信息，退 '1'。
     """
     if voice_map is not None:
         vid = voice_map.get(id(elem))
         if vid is not None:
             return vid
+        return '1'
     try:
         vc = elem.getContextByClass(stream.Voice)
         if vc is not None and getattr(vc, 'id', None) is not None:
@@ -624,13 +660,19 @@ class MusicXMLToREMI(_BaseREMI):
         # ── 收集 Spanner 类标记（不在 measure.flatten 中）───
         for part_idx, part in enumerate(parts):
             part_flat = part.flatten()
+            # v0.4.5-fix2: 每条 spanner 锚点都要查所在小节。之前
+            # `_locate_measure_pos` 内部每次都重扫 `part.getElementsByClass
+            # ('Measure')`，spanner 多的谱（弦乐四重奏动辄上千 slur）是 O(n^2)，
+            # 实测一个 0.56MB 的四重奏 7 分钟都跑不完。这里预取一次复用。
+            _measures_cache = list(part.getElementsByClass('Measure'))
 
             # 连奏线 — emit both start and end
             for sl in part_flat.getElementsByClass(spanner.Slur):
                 for anchor, sval in [(sl.getFirst(), 'start'), (sl.getLast(), 'end')]:
                     if anchor is None:
                         continue
-                    mp = _locate_measure_pos(anchor, part, self.quarter_per_position, self.grid_size)
+                    mp = _locate_measure_pos(anchor, part, self.quarter_per_position, self.grid_size,
+                                             measures=_measures_cache)
                     if mp:
                         extra.append((mp[0], mp[1], part_idx,
                                       REMITokenizer.SLUR, sval))
@@ -640,14 +682,16 @@ class MusicXMLToREMI(_BaseREMI):
                 anchor = h.getFirst()
                 if anchor is None:
                     continue
-                mp = _locate_measure_pos(anchor, part, self.quarter_per_position, self.grid_size)
+                mp = _locate_measure_pos(anchor, part, self.quarter_per_position, self.grid_size,
+                                         measures=_measures_cache)
                 if mp:
                     extra.append((mp[0], mp[1], part_idx, REMITokenizer.HAIRPIN, 'cresc'))
             for h in part_flat.getElementsByClass(dynamics.Diminuendo):
                 anchor = h.getFirst()
                 if anchor is None:
                     continue
-                mp = _locate_measure_pos(anchor, part, self.quarter_per_position, self.grid_size)
+                mp = _locate_measure_pos(anchor, part, self.quarter_per_position, self.grid_size,
+                                         measures=_measures_cache)
                 if mp:
                     extra.append((mp[0], mp[1], part_idx, REMITokenizer.HAIRPIN, 'dim'))
 
@@ -660,7 +704,8 @@ class MusicXMLToREMI(_BaseREMI):
                                        (o.getLast(), 'end')]:
                     if anchor is None:
                         continue
-                    mp = _locate_measure_pos(anchor, part, self.quarter_per_position, self.grid_size)
+                    mp = _locate_measure_pos(anchor, part, self.quarter_per_position, self.grid_size,
+                                             measures=_measures_cache)
                     if mp:
                         extra.append((mp[0], mp[1], part_idx,
                                       REMITokenizer.OCTAVE, otype))
