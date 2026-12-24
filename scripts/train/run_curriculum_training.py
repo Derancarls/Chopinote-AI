@@ -67,6 +67,22 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+# ── 模型规模档位 ────────────────────────────────────────────────
+# `--model-scale` 的取值表；main() 与测试都引用这份单一真值。
+_SCALES = {
+    'full': {},
+    'proxy-s': {'d_model': 256, 'n_layers': 4, 'n_heads': 4, 'd_ff': 1024,
+                'max_seq_len': 1024},
+    'proxy-l': {'d_model': 512, 'n_layers': 6, 'n_heads': 8, 'd_ff': 2048,
+                'max_seq_len': 2048},
+    # CPU 端到端微型模型（约 0.15M 参数，实测 145,502）：只验证链路，不做质量评估。
+    # 实测 8 核 CPU 上 ~5k tok/s（B=4, T=512），1 万步约 1.6 小时；
+    # proxy-s 在 CPU 上仅 142 tok/s（慢 ~35x），不适合做 CPU 端到端。
+    'cpu-tiny': {'d_model': 64, 'n_layers': 2, 'n_heads': 4, 'd_ff': 128,
+                 'max_seq_len': 512},
+}
+
+
 def main():
     parser = argparse.ArgumentParser(description='分层训练 Chopinote-AI 模型')
     # 数据路径
@@ -111,9 +127,14 @@ def main():
                         help='FP8 前用 BF16 warmup 的步数 (default: 100)')
     parser.add_argument('--no-checkpointing', action='store_true', default=False,
                         help='关闭 gradient checkpointing 提高训练速度')
+    # v0.4.5-fix2: 默认输出目录曾是 AutoDL 专用路径 /root/autodl-tmp/...，
+    # 在非 AutoDL 机器（本地 CPU、CI）上不可写 → Trainer 初始化直接 PermissionError。
+    # 改为「CHOPINOTE_CHECKPOINT_DIR 环境变量 → ./checkpoints」。
     parser.add_argument('--output-dir', type=str,
-                        default='/root/autodl-tmp/chopinote/checkpoints',
-                        help='checkpoint 输出目录（默认 400G 数据盘）')
+                        default=os.environ.get('CHOPINOTE_CHECKPOINT_DIR',
+                                                './checkpoints'),
+                        help='checkpoint 输出目录（默认 CHOPINOTE_CHECKPOINT_DIR '
+                             '或 ./checkpoints）')
     parser.add_argument('--log-dir', type=str, default='./logs',
                         help='TensorBoard 日志目录 (default: ./logs)')
     parser.add_argument('--resume', type=str, default=None,
@@ -144,8 +165,9 @@ def main():
                         help='评估温度档位（逗号分隔）')
     # ── 消融试验支持（experiments/tools/run.py 使用）──────────────
     parser.add_argument('--model-scale', type=str, default='full',
-                        choices=['full', 'proxy-s', 'proxy-l'],
-                        help='模型规模档位。proxy-* 用于消融筛选，full 为 1.21B')
+                        choices=['full', 'proxy-s', 'proxy-l', 'cpu-tiny'],
+                        help='模型规模档位。proxy-* 用于消融筛选，cpu-tiny 用于'
+                             ' CPU 端到端链路验证，full 为 1.21B')
     parser.add_argument('--config-override', type=str, default=None,
                         help='覆盖 ModelConfig 字段的 JSON，如 \'{"use_ssf": false}\'')
     parser.add_argument('--train-override', type=str, default=None,
@@ -179,20 +201,17 @@ def main():
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     logger.info(f'设备: {device}')
 
-    # ── 模型规模档位 ────────────────────────────────────────────
-    _SCALES = {
-        'full': {},
-        'proxy-s': {'d_model': 256, 'n_layers': 4, 'n_heads': 4, 'd_ff': 1024,
-                    'max_seq_len': 1024},
-        'proxy-l': {'d_model': 512, 'n_layers': 6, 'n_heads': 8, 'd_ff': 2048,
-                    'max_seq_len': 2048},
-    }
+    # ── 模型规模档位（模块级 _SCALES，见文件顶部）────────────────
     model_kwargs = dict(_SCALES[args.model_scale])
     if args.model_scale != 'full':
         logger.info(f'模型规模: {args.model_scale} → {model_kwargs}')
         logger.warning(
             'proxy 档的侧信道 embedding 参数量占比被放大（proxy-s 约 1.5%，'
             '全量约 0.034%），消融幅度相对全量有失真，仅作方向性参考')
+    if args.model_scale == 'cpu-tiny':
+        logger.warning(
+            'cpu-tiny 档（64d/2L，约 0.15M 参数）只用于验证 CPU 端到端链路，'
+            '不能用于质量评估或消融结论')
 
     if args.config_override:
         try:
@@ -206,15 +225,23 @@ def main():
         logger.info(f'ModelConfig 覆盖: {override}')
 
     # Model — 直接在 GPU bf16 创建，避免 fp32→bf16 中间态翻倍
+    # CPU 路径（torch 为 +cpu 构建）没有 CUDA 分配器：memory_allocated 是空
+    # 操作，empty_cache 安全；但下面的 mem_get_info 会抛 ValueError，所以统一
+    # 用 `_cuda_available` 守卫分支，避免 CPU 上直接崩溃。
+    _cuda_available = torch.cuda.is_available()
     model_config = ModelConfig(
         gradient_checkpointing=not args.no_checkpointing, **model_kwargs)
     model = MusicTransformer(model_config).bfloat16().to(device)
-    mem = torch.cuda.memory_allocated(device) / 1024**3
     total_params = sum(p.numel() for p in model.parameters())
-    logger.info(f'模型参数量: {total_params:,} | 显存: {mem:.2f} GiB')
+    if _cuda_available:
+        mem = torch.cuda.memory_allocated(device) / 1024**3
+        logger.info(f'模型参数量: {total_params:,} | 显存: {mem:.2f} GiB')
+    else:
+        logger.info(f'模型参数量: {total_params:,} | 设备: {device}（无 CUDA，跳过显存统计）')
     # 释放模型创建过程中的缓存碎片
     gc.collect()
-    torch.cuda.empty_cache()
+    if _cuda_available:
+        torch.cuda.empty_cache()
 
     # Phase 1: MIDI 预训练，屏蔽所有表现力 token
     phase1_mask = TokenLossMask()
@@ -330,11 +357,15 @@ def main():
         )
         logger.info(f'验证集: {len(val_dataset)} 个样本，来自 {args.val_list}')
 
-    # 进入训练前整理显存
+    # 进入训练前整理显存（CPU 构建没有 CUDA 分配器，mem_get_info 会抛
+    # ValueError，所以只在 CUDA 可用时统计）
     gc.collect()
-    torch.cuda.empty_cache()
-    mem_info = torch.cuda.mem_get_info(device)
-    logger.info(f'训练前显存: 已用 {(mem_info[1] - mem_info[0]) / 1024**3:.2f} GiB / {mem_info[1] / 1024**3:.2f} GiB')
+    if _cuda_available:
+        torch.cuda.empty_cache()
+        mem_info = torch.cuda.mem_get_info(device)
+        logger.info(f'训练前显存: 已用 {(mem_info[1] - mem_info[0]) / 1024**3:.2f} GiB / {mem_info[1] / 1024**3:.2f} GiB')
+    else:
+        logger.info(f'训练前设备: {device}（CPU 模式）')
 
     trainer.train(val_dataloader=val_loader)
 

@@ -1437,11 +1437,15 @@ class Trainer:
                     seq_mask = (seq_ref == seq_id)
                     pos_1d = torch.arange(
                         T, device=input_ids.device).view(1, T)
+                    # seq_start is the first position of this sequence,
+                    # shape (B,). Broadcasting it against last_seen_pos (B, T)
+                    # only works when B == 1; unsqueeze to (B, 1) so batched
+                    # training (B > 1) matches element-wise per row.
                     seq_start = torch.where(
                         seq_mask,
                         pos_1d,
                         torch.full_like(pos_1d, T),
-                    ).min(dim=1).values
+                    ).min(dim=1).values.unsqueeze(1)
                     last_pos = torch.cummax(
                         voice_appear * pos_idx * seq_mask.unsqueeze(-1),
                         dim=1,
