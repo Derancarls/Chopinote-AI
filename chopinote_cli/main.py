@@ -779,15 +779,18 @@ def save_to_musicxml(
 
     renderer = REMIToMusicXML(grid_size=tokenizer.grid_size,
                                velocity_levels=tokenizer.velocity_levels)
-    score = renderer.render_from_tokens(token_ids, output_path, fast_path=fast_path)
 
-    # 保存 token 序列（用于退回重写和 DPO）
+    # v0.4.5-fix5: 先落 token 再渲染。渲染（music21 写 XML）可能抛
+    # MusicXMLExportException（例如极短时值 2048th），一旦抛错，本次生成的
+    # token 就全丢了 —— 而 token 正是排查和重渲染需要的东西。
     if save_tokens and token_ids:
         tok_path = output_path.rsplit('.musicxml', 1)[0] + '.tokens'
         try:
             write_token_file(tok_path, list(token_ids))
         except OSError as e:
             logger.warning('保存 token 文件失败: %s', e)
+
+    score = renderer.render_from_tokens(token_ids, output_path, fast_path=fast_path)
 
     # 自动导出 MIDI（快速试听反馈）— fast_path 跳过
     if export_midi and score is not None:

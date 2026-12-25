@@ -2287,20 +2287,34 @@ def _affect_planning_params(gen_params) -> dict:
     没有显式目标（``use_affect_bias`` 关或 ``affect_target`` 为 None）时全部
     返回 None → planner 用曲式默认，不改变既有规划结果。
     """
-    none = {'modulation_allowance': None, 'cadence_strength': None,
-            'harmonic_rhythm': None}
-    if gen_params is None or not getattr(gen_params, 'use_affect_bias', False):
-        return none
+    out = {'modulation_allowance': None, 'cadence_strength': None,
+           'harmonic_rhythm': None}
+    if gen_params is None:
+        return out
+
+    # v0.4.5-fix5: `lock_key` 以前只是 GenerationParams 上的字段、CLI 也传了，
+    # 但 A1 规划层从没读过它 —— planner 一律在发展/变奏段转关系调，
+    # 「调性锁定」只在日志里显示。这里把它接到 modulation_allowance：
+    # lock_key=True（默认）→ 0.0，全曲留在主调；False → 允许按曲式转调。
+    if getattr(gen_params, 'lock_key', False):
+        out['modulation_allowance'] = 0.0
+
+    if not getattr(gen_params, 'use_affect_bias', False):
+        return out
     target = getattr(gen_params, 'affect_target', None)
     if target is None:
-        return none
+        return out
     from chopinote_abc.decision import apply_affect_bias
     bias = apply_affect_bias(target)
-    return {
-        'modulation_allowance': float(bias.modulation_allowance),
-        'cadence_strength': float(bias.cadence_strength),
-        'harmonic_rhythm': float(bias.harmonic_rhythm),
-    }
+    # 显式 affect 目标给出的调制许可，与 lock_key 取更严格的一侧：
+    # 锁调时不允许被 affect 打开转调。
+    _mod = float(bias.modulation_allowance)
+    out['modulation_allowance'] = (
+        min(_mod, out['modulation_allowance'])
+        if out['modulation_allowance'] is not None else _mod)
+    out['cadence_strength'] = float(bias.cadence_strength)
+    out['harmonic_rhythm'] = float(bias.harmonic_rhythm)
+    return out
 
 
 def _affect_context_for_bar(a1, current_section, global_bar: int,
@@ -2394,7 +2408,13 @@ def _content_ids_for_state(tokenizer, state: str) -> set[int]:
         return (cache['note'] | cache['rest'] | cache['prefix_decoration']
                 | cache['note_decoration'])
     if state == 'note_pending':
-        return cache['note'] | cache['velocity'] | cache['note_decoration']
+        # v0.4.5-fix5: 语料的 Note_ON 之后**必定**是 Velocity（全量 176 首
+        # 197,748 个音符 0 例外），「和弦」在语料里也是 Note_ON/Velocity/
+        # Duration 三元组的重复，不是连续 Note_ON。旧实现放行 cache['note']
+        # 让模型能连写多个 Note_ON 再跟一个 Duration，产出语料里不存在的
+        # 语法形态（实测生成 157 个 Note_ON 只有 59 个 Duration，55 组连续
+        # Note_ON、最长 12 个）。这里收紧为只剩 Velocity + 演奏法标记。
+        return cache['velocity'] | cache['note_decoration']
     if state == 'velocity_seen':
         return cache['duration'] | cache['note_decoration']
     if state == 'rest_pending':

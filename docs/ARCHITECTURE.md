@@ -1137,12 +1137,15 @@ retry 循环 → C 审查 → 渲染。
 | 当前状态 | 下一步只能填 |
 |----------|-------------|
 | `start`（刚开始） | 音符、休止符、或各种前置标记（力度记号、踏板……） |
-| `note_pending`（写了音符） | 力度、**又一个音符**（和弦堆叠）、或演奏法标记 |
+| `note_pending`（写了音符） | 力度、或演奏法标记 |
 | `velocity_seen`（写了力度） | 时值、或演奏法标记 |
 | `rest_pending`（写了休止符） | 时值 |
 
-**为什么 `note_pending` 还能再写音符**：这是键盘乐器的和弦——一个拍点上可以同时
-按好几个音，它们是"同时发生"，不是"依次发生"。
+**`note_pending` 不再允许再写音符**（v0.4.5-fix5）：和弦在语料里写成
+`Note_ON/Velocity/Duration` 三元组的**重复**，不是连续 Note_ON。全量 176 首
+197,748 个音符实测 `Note_ON` 之后 100% 是 `Velocity`、`Velocity` 之后 100% 是
+`Duration`（0 例外）。旧实现放行 `Note_ON`，模型便产出语料里不存在的语法形态
+（实测生成 157 个 Note_ON 只配到 59 个 Duration，55 组连续 Note_ON 最长 12 个）。
 
 **一个槽最多写 12 个词**（`_MAX_CONTENT_TOKENS_PER_SLOT`），写到时值就结束。写完 12 个还
 没写时值（模型卡住）时**兜底**：有音符就补力度+时值，什么都没写就**直接放弃这个槽**
@@ -1153,7 +1156,7 @@ retry 循环 → C 审查 → 渲染。
 | 状态 | 合法 token | 大小 |
 |------|-----------|------|
 | start | Note_ON ∪ Rest ∪ prefix_decoration(55) ∪ note_decoration(10) | 187 |
-| note_pending | Note_ON ∪ Velocity ∪ note_decoration（允许和弦堆叠） | 139 |
+| note_pending | Velocity ∪ note_decoration | 18 |
 | velocity_seen | Duration ∪ note_decoration | 42 |
 | rest_pending | Duration | 32 |
 

@@ -183,10 +183,17 @@ def _convert_score(m21_score: music21.stream.Score) -> Score:
             for m21_note in m21_measure.flatten().notesAndRests:
                 if m21_note.isChord:
                     # 和弦：拆分为多个 note
+                    # v0.4.5-fix5: 和弦成员（Chord 内的 Pitch/Note 子对象）不在
+                    # stream 里，`offset` 恒为 0.0、也没进 offset_map ——
+                    # `_extract_note_data` 读 offset_map.get(成员, 0.0) 于是
+                    # 拿不到 onset（实测 bar2 的 [74,71] 和弦变成 onset 0.0，
+                    # 而真值是 2.0）。把和弦自身的 offset/duration 传给成员。
                     for chord_note in m21_note.notes:
                         note_data = _extract_note_data(
                             chord_note, m21_measure, staff_idx,
-                            current_time_sig, offset_map
+                            current_time_sig, offset_map,
+                            override_offset=m21_note.offset,
+                            override_duration=m21_note.duration.quarterLength,
                         )
                         if note_data:
                             all_parts_notes.setdefault(mn, []).append(note_data)
@@ -342,8 +349,14 @@ def _extract_note_data(
     staff_idx: int,
     time_sig: tuple[int, int],
     offset_map: dict,
+    override_offset: float | None = None,
+    override_duration: float | None = None,
 ) -> dict | None:
-    """从 music21 音符/和弦音提取内部 Note 数据。"""
+    """从 music21 音符/和弦音提取内部 Note 数据。
+
+    override_offset / override_duration: 和弦成员专用 —— 成员对象不在
+    stream 里，自身的 offset 恒为 0.0，必须用外层 Chord 的值。
+    """
     is_rest = isinstance(m21_el, music21.note.Rest)
     # 跳过未命名休止符（pickup 小节保护性休止）
     if is_rest and hasattr(m21_el, 'style') and m21_el.style.hideObjectOnPrint:
@@ -373,10 +386,14 @@ def _extract_note_data(
             pitch = None
 
     # 时值（以四分音符为单位）
-    qtr_duration = m21_el.duration.quarterLength
+    qtr_duration = (override_duration
+                    if override_duration is not None
+                    else m21_el.duration.quarterLength)
 
     # 起始拍（以四分音符为单位）
-    onset = offset_map.get(m21_el, 0.0)
+    onset = (override_offset
+             if override_offset is not None
+             else offset_map.get(m21_el, 0.0))
 
     # 力度
     velocity = 64  # 默认

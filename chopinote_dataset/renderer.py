@@ -309,6 +309,12 @@ class REMIToMusicXML:
         pos_ornaments: list = []
 
         # ── Tuplet tracking (spans multiple notes) ──
+        # v0.4.5-fix5: 按声部 (prog, sub) 分别跟踪。转换侧一个 <TupletStart>
+        # 只对**它所属的那条声部线**有效（同一小节里其它 part/voice 的音符不在
+        # 三连音里）。旧实现用单个全局值：一个 part 的 <TupletStart> 会把
+        # 中间穿插进来的其它声部的音符也标上 tuplet，渲染时按 6:4 缩放到 2/3
+        # （实测 lieder 的 1.5→1.0、0.5→0.333，roundtrip 时值全错）。
+        tuplet_by_voice: dict[tuple[int, int], Optional[tuple]] = {}
         current_tuplet: Optional[tuple] = None
 
         for token_type, value in events:
@@ -362,10 +368,12 @@ class REMIToMusicXML:
 
             # ── Old-style <Program 0_3> format: Voice encoded in sub ──
 
-            # ── Tuplet context ──
+            # ── Tuplet context (per voice) ──
             elif token_type == '<TupletStart':
                 current_tuplet = _parse_tuplet_ratio(value)
+                tuplet_by_voice[(current_prog, current_sub)] = current_tuplet
             elif token_type == '<TupletEnd>':
+                tuplet_by_voice[(current_prog, current_sub)] = None
                 current_tuplet = None
 
             # ── Grace note context (applies to NEXT note only) ──
@@ -382,7 +390,7 @@ class REMIToMusicXML:
                     'sub': current_sub,
                     'articulations': list(pos_articulations),
                     'ornaments': list(pos_ornaments),
-                    'tuplet': current_tuplet,
+                    'tuplet': tuplet_by_voice.get((current_prog, current_sub)),
                 })
                 pending_rest = False
 
@@ -407,6 +415,12 @@ class REMIToMusicXML:
                             'ornaments': list(pn['ornaments']),
                             'grace_type': pending_grace_type,
                             'tuplet': pn['tuplet'],
+                            # v0.4.5-fix5: 记下**原始声部槽**。`_merge_piano_parts`
+                            # 会把 8 个槽合并成左右手两行，若只留 (prog, sub) 就
+                            # 再也分不清各音符原来属于哪条声部线，写谱时只能把
+                            # 同一 position 的多个声部压成一个和弦（节奏/时值
+                            # 全被改写）。
+                            'voice': pn['sub'],
                         })
                     pending_notes.clear()
                     pending_grace_type = None
@@ -414,6 +428,7 @@ class REMIToMusicXML:
                     parts[(pending_rest_prog, pending_rest_sub)][cur_measure][cur_position].append({
                         'type': 'rest',
                         'duration': dur_val,
+                        'voice': pending_rest_sub,
                     })
                     pending_rest = False
 
@@ -513,6 +528,9 @@ class REMIToMusicXML:
             target = right_hand if sub in right_subs else left_hand
             for m, positions in part_data.items():
                 for pos, items in positions.items():
+                    # v0.4.5-fix5: 合并的是**谱表**（右手/左手），不是声部线。
+                    # 每个 item 的 'voice' 保留原始槽号，写谱时按它拆回
+                    # stream.Voice，避免同一 position 的多个声部被压成和弦。
                     target[m][pos].extend(items)
 
         new_parts[(0, 0)] = {m: dict(ps) for m, ps in right_hand.items()}
@@ -648,6 +666,30 @@ class REMIToMusicXML:
 
                 # ── Notes / Rests / Dynamics ──
                 positions = sorted(part_data.get(m, {}).keys())
+
+                # v0.4.5-fix5: 一个谱表（右手/左手）合并了多条原始声部线。
+                # 之前不管有多少条，都把同一 position 的音符塞进 measure_obj，
+                # music21 遇到重叠音符会把后一个**顺延**到前一个结束之后
+                # （实测 bar 时值从 1.5 涨到 2.0、整小节超容量 14 倍），
+                # 声部关系彻底丢失（渲染出的 MusicXML 一个 <voice> 都没有）。
+                # 现在按原始声部槽写进 stream.Voice —— music21 会用
+                # <backup>/<voice> 保住各自的 offset。
+                _voice_slots = sorted({
+                    ni.get('voice') for p_ in positions
+                    for ni in part_data[m][p_]
+                    if ni.get('voice') is not None
+                })
+                _use_voices = len(_voice_slots) > 1
+                _voice_streams: dict = {}
+                if _use_voices:
+                    for _v in _voice_slots:
+                        _voice_streams[_v] = stream.Voice(id=str(_v))
+
+                def _slot_target(ni):
+                    if not _use_voices:
+                        return measure_obj
+                    return _voice_streams.get(ni.get('voice'), measure_obj)
+
                 for pos in positions:
                     note_items = part_data[m][pos]
                     offset = pos * self.quarter_per_position
@@ -669,42 +711,52 @@ class REMIToMusicXML:
 
                         for gn in grace_notes:
                             g_note = self._make_grace_note(gn)
-                            measure_obj.insert(offset, g_note)
+                            _slot_target(gn).insert(offset, g_note)
 
-                        if regular_notes:
-                            if len(regular_notes) == 1:
-                                ni = regular_notes[0]
+                        # v0.4.5-fix5: 同一 (bar, pos) 的 regular notes 要**先按
+                        # 声部槽分组**，组内多个音就是和弦（转换器把和弦拆成了
+                        # 多个 Note_ON/Velocity/Duration 三元组，它们仍在同一个
+                        # 声部槽里）。旧实现把整个 position 的音都当成一个和弦
+                        # → 不同声部被压在一起；而只按声部插入不分组又会让同声部
+                        # 的两个音落在同一 offset，music21 会把后一个顺延。
+                        _by_voice: dict = {}
+                        for ni in regular_notes:
+                            _by_voice.setdefault(ni.get('voice'), []).append(ni)
+
+                        for _vkey, _grp in _by_voice.items():
+                            if len(_grp) == 1:
+                                ni = _grp[0]
                                 n = self._make_note(ni, offset)
                                 # insert(), not append(): Stream.append() places
                                 # the element at highestTime and discards the
                                 # offset already set on it, which collapsed
                                 # every gap between notes.
-                                measure_obj.insert(offset, n)
+                                _slot_target(ni).insert(offset, n)
                                 notes_created.append(n)
                                 if ni.get('tuplet'):
                                     _apply_tuplet(n, ni['tuplet'])
                             else:
                                 c = chord.Chord(
-                                    [ni['pitch'] for ni in regular_notes],
-                                    quarterLength=regular_notes[0]['duration'] * self.quarter_per_position,
+                                    [ni['pitch'] for ni in _grp],
+                                    quarterLength=_grp[0]['duration'] * self.quarter_per_position,
                                 )
                                 c.offset = offset
                                 c.volume.velocity = self._vel_to_midi(
-                                    regular_notes[0]['velocity'])
-                                for ni in regular_notes:
+                                    _grp[0]['velocity'])
+                                for ni in _grp:
                                     for art_name in ni.get('articulations', []):
                                         _attach_articulation(c, art_name)
                                     for orn_name in ni.get('ornaments', []):
                                         _attach_ornament(c, orn_name)
-                                if regular_notes[0].get('tuplet'):
-                                    _apply_tuplet(c, regular_notes[0]['tuplet'])
+                                if _grp[0].get('tuplet'):
+                                    _apply_tuplet(c, _grp[0]['tuplet'])
                                 # Arpeggio
                                 if (prog, sub) in arp_index.get((m, pos), []):
                                     try:
                                         c.expressions.append(expressions.ArpeggioMark())
                                     except Exception:
                                         pass
-                                measure_obj.insert(offset, c)
+                                _slot_target(_grp[0]).insert(offset, c)
                                 notes_created.append(c)
 
                     # Slur starts
@@ -729,7 +781,12 @@ class REMIToMusicXML:
                         r = note.Rest(
                             quarterLength=ri.get('duration', 1) * self.quarter_per_position)
                         r.offset = offset
-                        measure_obj.insert(offset, r)
+                        _slot_target(ri).insert(offset, r)
+
+                # 把各声部流挂回小节（<backup> + <voice> 由 music21 生成）。
+                if _use_voices:
+                    for _v in _voice_slots:
+                        measure_obj.insert(0, _voice_streams[_v])
 
                 part_stream.append(measure_obj)
 
@@ -1051,10 +1108,36 @@ def _midi_to_step_octave(midi_pitch: int) -> tuple[str, int, int]:
     return _STEP_NAMES[pc], octave, _ALTERS[pc]
 
 
+# MusicXML 能表达的最短时值是 1024th（2048th 会抛 MusicXMLExportException）。
+_MAX_TUPLET_ACTUAL = 22   # TUPLET_RATIOS 上界，超出说明 token 流不是一个完整小节
+
+
 def _apply_tuplet(note_or_chord, tuplet_ratio: tuple):
-    """Apply tuplet duration scaling to a Note or Chord."""
+    """Apply tuplet duration scaling to a Note or Chord.
+
+    v0.4.5-fix5: 模型可以采出 `<TupletStart 19:8>` 这类极端连音，把音符时值缩成
+    `2/19` 拍 —— music21 的 `duration.type` 变成 'complex'，写 MusicXML 时抛
+    `Cannot convert "2048th" duration to MusicXML`。这个异常会让整次生成在最后
+    一步崩掉、连 token 都保存不下来。这里在附上 tuplet 之前先确认结果时值仍
+    能表达，否则**放弃这个 tuplet**（音符保留原时值）而不是让渲染失败。
+    """
     actual, normal = tuplet_ratio
+    if not normal or actual <= 0:
+        return
     t = duration.Tuplet()
     t.numberNotesActual = actual
     t.numberNotesNormal = normal
+    base_ql = note_or_chord.duration.quarterLength
+    if base_ql <= 0:
+        return
+    # tuplet 会把时值缩成 base_ql * normal / actual。合法的音乐记号要求结果
+    # 是「二分音符的整数倍」—— 即分子为 1、分母是 2 的幂（或约分后分母是
+    # 2 的幂）。17:8 / 19:8 / 4:5 这类比例会产出 4/17、2/19、2/5 拍，
+    # music21 无法写成 MusicXML（写盘抛 `Cannot convert "2048th"`），还会给
+    # 所在 Measure/Voice 自动补出 76:51 之类更离谱的 tuplet。
+    from fractions import Fraction
+    scaled = Fraction(base_ql).limit_denominator(10 ** 6) * Fraction(normal, actual)
+    den = scaled.denominator
+    if den & (den - 1) != 0 or den > 1024:
+        return
     note_or_chord.duration.tuplets = (t,)

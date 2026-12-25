@@ -133,12 +133,60 @@ def _analyze_key_safe(score):
 
 
 def _key_changes_by_measure(score, block_size: int = 4) -> List[Tuple[int, str]]:
-    """Key changes in blocks of ``block_size`` measures, collapsing repeats."""
+    """Key changes per measure, preferring explicit key-signature changes.
+
+    v0.4.5-fix5: 旧实现把全曲按 4 小节切块、每块独立 `analyze('key')`，
+    把**局部调性游移**当成了正式转调。实测巴赫 BWV856（全曲 F 大调，只有
+    1 个调号）被判出 11 次转调、开头 4 小节还错判成 Dm；一首曲子平均
+    6.5 个不同 Tonic。这既污染训练信号（`<Tonic>` 是模型的条件输入），
+    也让「调性锁定」无从谈起。
+
+    现在优先读**谱面显式写出的调号**（`KeySignature`）：乐谱真正换掉调号
+    的那一小节才是转调点。只有全曲没有任何调号时才退回按块统计估计。
+    第一个调号所在的块沿用全局主音（不把「第一块」也当成一次转调）。
+    """
     if not score.parts:
         return []
     measures = list(score.parts[0].getElementsByClass('Measure'))
     if not measures:
         return []
+
+    def _key_name_of(k_obj) -> str:
+        return k_obj.tonic.name.replace('-', 'b') + (
+            'm' if k_obj.mode == 'minor' else '')
+
+    # ── 1. 显式调号变化 ────────────────────────────────────────
+    from music21 import key as m21key
+    explicit: List[Tuple[int, str]] = []
+    _seen_idx: set[int] = set()
+    for ks in score.recurse().getElementsByClass(m21key.KeySignature):
+        ctx = ks.getContextByClass('Measure')
+        num = getattr(ctx, 'number', None)
+        if num is None:
+            continue
+        idx = max(0, int(num) - 1)
+        if idx >= len(measures):
+            continue
+        # 每个 part 都会带一份调号 —— 同一小节只取一次，不要重复记录。
+        if idx in _seen_idx:
+            continue
+        _seen_idx.add(idx)
+        try:
+            name = _key_name_of(ks.asKey())
+        except Exception:  # noqa: BLE001
+            continue
+        if not explicit or name != explicit[-1][1]:
+            explicit.append((idx, name))
+    if explicit:
+        # `_assemble_events` 的约定：`key_changes[0]` 是「全曲初始主音」锚点
+        # （建 map 时被跳过），index >= 1 的才是真正的转调点。所以这里必须
+        # 保证第 0 条是初始调：第一个显式调号不在第 0 小节时，补一条
+        # (0, 初始调) 占位，让它在 map 里落到 index 1。
+        if explicit[0][0] != 0:
+            explicit = [(0, explicit[0][1])] + explicit
+        return explicit
+
+    # ── 2. 无任何调号 → 退回按块统计估计 ───────────────────────
     key_changes: List[Tuple[int, str]] = []
     for start in range(0, len(measures), block_size):
         end = min(start + block_size - 1, len(measures) - 1)
@@ -161,9 +209,12 @@ def _key_changes_by_measure(score, block_size: int = 4) -> List[Tuple[int, str]]
             continue
         if k_obj is None:
             continue
-        seg_key = k_obj.tonic.name.replace('-', 'b') + ('m' if k_obj.mode == 'minor' else '')
+        seg_key = _key_name_of(k_obj)
         if not key_changes or seg_key != key_changes[-1][1]:
             key_changes.append((start, seg_key))
+    # 第一个块（start=0）就是全曲主调的锚点，保留在 index 0 由
+    # `_assemble_events` 跳过；不要删掉它，否则真正的转调点会挪到 index 0
+    # 并被一起跳过。
     return key_changes
 
 
