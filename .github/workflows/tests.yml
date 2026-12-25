@@ -73,15 +73,18 @@ jobs:
 
       # 断言 skip 数没有意外增长。45 个 CUDA-gated 用例（39 个在
       # test_fp8_linear.py，没有 torch._scaled_mm 的 CPU fallback）是已知且
-      # 合理的；除此之外的 skip 意味着某个测试在 CI 被静默跳过 —— 正是
-      # test_audit_fixes_round4.py 硬编码本地路径时发生的事。
+      # 合理的；另有 1 个 SSF 性能基准（test_v045_fix8_ssf_reference_diff.py
+      # 的 benchmark），默认 skip、需显式 CHOPINOTE_SSF_BENCH=1 才运行 ——
+      # 正确性测试不依赖机器性能。除此之外的 skip 意味着某个测试在 CI 被
+      # 静默跳过 —— 正是 test_audit_fixes_round4.py 硬编码本地路径时发生的事。
       - name: Assert skip count has not grown
         run: |
           python - <<'PY'
           import sys, xml.etree.ElementTree as ET
           root = ET.parse('pytest-report.xml').getroot()
           skipped = sum(int(ts.get('skipped', 0)) for ts in root.iter('testsuite'))
-          EXPECTED = 45
+          # 45 CUDA-gated + 1 opt-in SSF benchmark (v0.4.5-fix8)
+          EXPECTED = 46
           print(f'skipped={skipped} expected={EXPECTED}')
           if skipped > EXPECTED:
               print(f'::error::skip 数从 {EXPECTED} 涨到 {skipped} —— '
