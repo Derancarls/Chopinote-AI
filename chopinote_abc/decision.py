@@ -194,6 +194,36 @@ class BHardBans:
         self.bar_early = False
         return False
 
+    def voice_occupied(self, voice_id: int, cur_pos: int,
+                       cum_dur: list[int] | None = None) -> bool:
+        """当前声部在该位置是否仍在发声（同一 voice 槽不可再出内容）。
+
+        v0.4.5-fix11: 训练语料里 `<Voice N>` 槽只在**该声部开始新音/休止**时
+        才有内容 —— 一个 `<Duration 8>` 占满 8 个 position 后，中间的 position
+        上该声部的槽是空的（实测 6 首语料 0.5%~7.7% 的槽是重叠的，且那些
+        重叠都是**同一槽内的和弦**，不是跨槽起音）。模型却会在已发声的
+        槽里继续采样 —— 实测一次生成 241 个内容槽里 **152 个**（63.1%）是
+        跨槽重叠（rest 还没走完就又在下一个 position 出 Note_ON）。
+
+        这种重叠 token 流是两个渲染器的分水岭：
+          * fast 渲染器写 `<backup>` 保住各自 offset → 保真度 1.0；
+          * music21 渲染器（**交付路径**）把同 voice 的事件顺序拼接 →
+            起音后移、小节超容量（实测 bar 5 塞了 5.5 拍），保真度 0.16。
+        所以必须在 B1 层禁掉：声部还在响，就给它留空槽。
+
+        Args:
+            voice_id: 声部索引
+            cur_pos: 当前 Position 值
+            cum_dur: 本小节各声部累计时长（纯累加口径，与训练侧同源）
+
+        Returns:
+            True = 该声部此刻仍在发声，槽应跳过
+        """
+        if not cum_dur:
+            return False
+        consumed = cum_dur[voice_id] if voice_id < len(cum_dur) else 0
+        return consumed > cur_pos
+
     def get_note_on_banned_ids(self, tokenizer) -> set[int]:
         """获取所有 Note_ON token ID（当 note_on_banned=True 时使用）。"""
         banned = set()

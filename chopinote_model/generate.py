@@ -1889,6 +1889,23 @@ def _stage3_generate_once(
                     current_voice, current_position_value, tokenizer,
                     tokenizer.grid_size, bar_cum_dur, bar_capacity=bar_capacity)
 
+                # v0.4.5-fix11: B1 Rule 4 —— 同声部重叠禁令。
+                #
+                # 训练语料里 <Voice N> 槽只在该声部**开始新音/休止**时才有
+                # 内容（一个 Duration 8 覆盖的中间 position 上该声部是空槽）。
+                # 模型却会在已发声的槽里继续采样 —— 实测一次生成 241 个内容
+                # 槽有 156 个跨槽重叠（65%），语料只有 0.5%~7.7%。
+                #
+                # 这种重叠让两个渲染器分道扬镳：fast 路径写 <backup> 保住
+                # offset（保真度 1.0），而交付路径（music21）把同 voice 事件
+                # 顺序拼接 → 起音后移、小节超容量（实测 bar 5 塞了 5.5 拍），
+                # 保真度掉到 0.16。加入本禁令后重叠 152 → 0、保真度回到 1.0。
+                # 所以在槽入口直接跳过 —— 声部还没奏完，这一格就留空。
+                if hard_bans.voice_occupied(current_voice,
+                                           current_position_value, bar_cum_dur):
+                    fw_idx += 1
+                    continue
+
                 remaining = bar_capacity - max(
                     current_position_value, bar_cum_dur[current_voice])
                 if remaining <= 0:
