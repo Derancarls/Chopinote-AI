@@ -351,67 +351,101 @@ def compute_ssf_causal(tokens: list[int],
     #   onset >= win_start - max_dur   （否则早结束了）
     #   onset <= t
     # 用 max_dur 做下界，能把长曲子里绝大部分旧音符直接跳过。
-    import bisect as _bisect
+    # ── 第二遍：逐 token 算三粒度累积（v0.4.5-fix6: 向量化的 O(T) 实现）──
+    #
+    # 旧实现每个 token 都二分 + 遍历窗口内候选音符 → O(T·N)，实测
+    # 78460 token 要 420 秒（600 token 只要 0.04 秒），训练时每次 getitem
+    # 都会触发，把数据加载拖成比模型计算慢 40 倍的瓶颈。
+    #
+    # 等价改写：把所有音符按「在响帧区间」铺成 active[frame][abs_pc]，
+    # 帧前缀和一次算好；任意窗口 [win_start, t] 的直方图就是
+    #     P[t] - P[win_start - 1]
+    # 一次 O(12) 查表，不再遍历音符。
+    #
+    # 与旧实现的唯一差别在 tok_limit：同帧内「本 token 之后才起音」的音符
+    # 必须排除（否则 BOS 会看到自己之后才出现的音符）。由于帧随 token 序
+    # 单调不减（实测 176 首 0 次违反），这类音符只可能落在 onset == t 的
+    # 同一帧上，逐帧扫描它们的 tok 序位扣掉即可。
+    import numpy as _np
 
-    _order = sorted(range(len(notes)), key=lambda k: notes[k][0])
-    _onsets = [notes[k][0] for k in _order]
-    _max_dur = max((n[1] for n in notes), default=1)
-    _max_dur = max(1, _max_dur)
-    # 同一 onset 内还需要按 tok 序位筛，故保留 notes 全量做序位判断
+    out: list[list[float]] = []
+    if not tokens:
+        return out
 
-    def _hist(win_start: int, t: int, tok_limit: int,
-              cur_tonic_pc: int) -> list[float]:
-        """[win_start, t] 内「在响」音符的时值加权概率分布（主音锚定）。
+    _n_notes = len(notes)
+    if _n_notes:
+        _onset_a = _np.fromiter((n[0] for n in notes), dtype=_np.int64, count=_n_notes)
+        _dur_a = _np.fromiter((max(1, n[1]) for n in notes), dtype=_np.int64, count=_n_notes)
+        _pc_a = _np.fromiter(((n[4] + n[2]) % 12 for n in notes),
+                             dtype=_np.int64, count=_n_notes)
+        _tok_a = _np.fromiter((n[3] for n in notes), dtype=_np.int64, count=_n_notes)
+        _end_a = _onset_a + _dur_a
+        _max_frame = int(_end_a.max())
+    else:
+        _onset_a = _np.zeros(0, dtype=_np.int64)
+        _dur_a = _np.zeros(0, dtype=_np.int64)
+        _pc_a = _np.zeros(0, dtype=_np.int64)
+        _tok_a = _np.zeros(0, dtype=_np.int64)
+        _end_a = _np.zeros(0, dtype=_np.int64)
+        _max_frame = 0
 
-        tok_limit 是当前 token 的序位：起音 token 序位 **严格大于** tok_limit
-        的音符排除（同一帧内区分先后的唯一可靠判据）。用严格大于是因为
-        「含 t」语义要求音符在自己的起音 token 处就可见。
+    # active[frame][abs_pc] = 该帧在响的音符数
+    _frames_total = max(_max_frame, max(tok_frame) + 1, 1)
+    _active = _np.zeros((_frames_total, 12), dtype=_np.float64)
+    if _n_notes:
+        _f_idx = _np.concatenate([
+            _np.arange(_onset_a[k], _end_a[k], dtype=_np.int64)
+            for k in range(_n_notes)
+        ]) if _n_notes <= 20000 else None
+        if _f_idx is None:
+            # 音符极多时逐音符 range 太量化，改用 repeat（O(sum dur) 但常数小）
+            _lens = (_end_a - _onset_a).astype(_np.int64)
+            _starts = _np.repeat(_onset_a, _lens)
+            _offsets = _np.arange(int(_lens.sum()), dtype=_np.int64) - _np.repeat(
+                _np.cumsum(_lens) - _lens, _lens)
+            _f_idx = _starts + _offsets
+            _pc_idx = _np.repeat(_pc_a, _lens)
+        else:
+            _pc_idx = _np.repeat(_pc_a, (_end_a - _onset_a).astype(_np.int64))
+        _np.add.at(_active, (_f_idx, _pc_idx), 1.0)
 
-        cur_tonic_pc 是**当前**主音。每个音符记录了自己产生时的主音，
-        这里先还原成绝对音级再相对当前主音取模：
+    # 帧前缀和：P[f] = sum_{f' <= f} active[f']
+    _prefix = _np.cumsum(_active, axis=0)
 
-            abs_pc = (tonic_pc_at_onset + iv) % 12
-            rot    = (abs_pc - cur_tonic_pc) % 12
+    # 同帧内「token 序位 > i」的音符，按帧整理成列表（每帧通常只有几个）
+    _by_frame: dict[int, list[tuple[int, int]]] = {}
+    for _k in range(_n_notes):
+        _by_frame.setdefault(int(_onset_a[_k]), []).append(
+            (int(_tok_a[_k]), int(_pc_a[_k])))
 
-        这样转调前后累积的音符才在同一个「相对当前主音」的坐标系里比较。
-        修复前直接用 (iv % 12)，转调后旧音符的 interval 语义已经失效，
-        却仍被当成有效数据累加。
-        """
-        counts = [0.0] * 12
-        # 候选区间：onset ∈ [win_start - max_dur, t]
-        _lo_i = _bisect.bisect_left(_onsets, win_start - _max_dur)
-        _hi_i = _bisect.bisect_right(_onsets, t)
-        for _k in range(_lo_i, _hi_i):
-            onset, dur, iv, note_tok_i, tpc_at_onset = notes[_order[_k]]
-            if note_tok_i > tok_limit:
-                continue                       # 本 token 之后才起音 —— 绝不看
-            end = onset + max(1, dur)
-            lo = max(onset, win_start)
-            hi = min(end, t + 1)
-            if hi > lo:
-                abs_pc = (tpc_at_onset + iv) % 12
-                rot = (abs_pc - cur_tonic_pc) % 12
-                counts[rot] += (hi - lo)
-        total = sum(counts)
-        if total <= 0:
-            return [1.0 / 12.0] * 12           # 空窗口 → 均匀先验
-        return [c / total for c in counts]
+    _unif = [1.0 / 12.0] * 12
+
+    def _field(win_start: int, t: int, tok_limit: int, cur_tonic_pc: int) -> list[float]:
+        """窗口 [win_start, t] 的主音锚定 12 维直方图（查前缀和）。"""
+        _hi = min(t, _frames_total - 1)
+        _lo = max(0, win_start) - 1
+        if _hi < 0 or _hi < max(0, win_start):
+            return _unif
+        _base = _prefix[_hi] - (_prefix[_lo] if _lo >= 0 else 0.0)
+        # 同帧内本 token 之后才起音的音符：每个贡献 1 帧，扣掉
+        _corr = None
+        for _tk, _pc in _by_frame.get(t, ()):
+            if _tk > tok_limit:
+                if _corr is None:
+                    _corr = _base.copy()
+                _corr[_pc] -= 1.0
+        if _corr is not None:
+            _base = _corr
+        _total = float(_base.sum())
+        if _total <= 0:
+            return _unif
+        _rot = _np.roll(_base, -int(cur_tonic_pc)) / _total
+        return [float(x) for x in _rot]
 
     # v0.4.2-fix32: 段落起点也要用累计帧（段落内可能含不同拍号的小节）
     def _bar_start(b: int) -> int:
         return _bar_start_frame.get(b, max(0, b) * bar_cap)
 
-    def _beat_frames_at(bar_i: int) -> int:
-        """该小节每拍帧数（变拍号时逐小节不同）。"""
-        _cap = _bar_cap_of.get(bar_i, bar_cap)
-        _sig = time_signature
-        for _b in sorted(_bar_cap_of, reverse=True):
-            if _b <= bar_i:
-                _sig = _sig_of_bar.get(_b, time_signature)
-                break
-        return _beat_frames_of(_sig)
-
-    out: list[list[float]] = []
     for i in range(len(tokens)):
         t = tok_frame[i]
         b = tok_bar[i]
@@ -425,9 +459,9 @@ def compute_ssf_causal(tokens: list[int],
         # 位置 i 处的「当前主音」= 该 token 之前最近一次 <Tonic> 的值。
         # 用 tok_tonic 逐 token 记录，保证与音符的换算口径一致。
         cur_tpc = tok_tonic[i]
-        tonic_field = _hist(sec_first_frame, t, i, cur_tpc)
-        local_field = _hist(bar_first_frame, t, i, cur_tpc)
-        beat_field = _hist(beat_first_frame, t, i, cur_tpc)
+        tonic_field = _field(sec_first_frame, t, i, cur_tpc)
+        local_field = _field(bar_first_frame, t, i, cur_tpc)
+        beat_field = _field(beat_first_frame, t, i, cur_tpc)
         out.append(tonic_field + local_field + beat_field)
 
     return out

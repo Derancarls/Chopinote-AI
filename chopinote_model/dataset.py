@@ -575,6 +575,9 @@ class TokenDataset(Dataset):
             if lmdb_path is None:
                 lmdb_path = str(self.data_dir / 'lmdb' / 'chopinote_v0.3.4.lmdb')
             self.lmdb = LMDBStore.open(lmdb_path, readonly=True)
+            # v0.4.5-fix6: 记下 LMDB 路径 —— 供 SSF 磁盘缓存定位
+            # (`<lmdb_dir>/ssf_cache/`，由 scripts/precompute_ssf.py 写入)。
+            self._lmdb_path = str(lmdb_path)
 
             # file_ids 来自路径 basename 去后缀
             self.file_ids = [Path(fp).stem for fp in self.file_paths]
@@ -964,6 +967,47 @@ class TokenDataset(Dataset):
             return None
         return sorted({0} | set(starts))
 
+    def _ssf_cache_dir(self) -> Path | None:
+        """SSF 磁盘缓存目录（`<data_dir>/ssf_cache`，由预计算脚本写入）。"""
+        if getattr(self, '_ssf_disk_dir', None) is not None:
+            return self._ssf_disk_dir
+        candidates = []
+        p = getattr(self, '_lmdb_path', None)
+        if p:
+            candidates.append(Path(p).parent / 'ssf_cache')
+        candidates.append(self.data_dir / 'ssf_cache')
+        for c in candidates:
+            if c.is_dir():
+                self._ssf_disk_dir = c
+                return c
+        self._ssf_disk_dir = None
+        return None
+
+    def _load_ssf_cache(self, tokens: list[int], section_data: dict | None,
+                        grid: int):
+        """从磁盘缓存读取该曲子的 SSF；未命中返回 None。
+
+        缓存文件名 = file_id（由预计算脚本写入）。这里按 token 序列长度
+        校验形状，防止缓存与当前 token 不对应（例如 vocab 变更后残留）。
+        """
+        d = self._ssf_cache_dir()
+        if d is None:
+            return None
+        fid = getattr(self, '_current_file_id', None)
+        if not fid:
+            return None
+        f = d / f'{fid}.npy'
+        if not f.is_file():
+            return None
+        try:
+            import numpy as _np
+            arr = _np.load(f)
+            if arr.shape != (len(tokens), 36):
+                return None
+            return torch.from_numpy(arr.astype('float32'))
+        except Exception:  # noqa: BLE001
+            return None
+
     def _build_ssf_causal(self, tokens: list[int],
                           section_data: dict | None = None) -> torch.Tensor:
         """计算整个 token 序列的因果三粒度 SSF（带文件级缓存）。
@@ -1030,6 +1074,17 @@ class TokenDataset(Dataset):
         # —— 整曲视为一段，TonicField 从曲子开头累积到当前光标、永不重置。
         # 于是第 5 小节转调后，TonicField 里仍混着前 4 小节旧调的音级，
         # 段落语义完全失效。
+        # v0.4.5-fix6: 先查磁盘缓存（scripts/precompute_ssf.py 预计算）。
+        # SSF 只依赖 token 序列与段落边界，同一首曲子在整个训练过程中不变，
+        # 但旧实现每个 epoch 都要重算（缓存容量 64 < 数据集 150，必然反复
+        # 失效）。磁盘缓存命中时是 O(1) 的 np.load。
+        _loader = getattr(self, '_load_ssf_cache', None)
+        _disk = _loader(tokens, section_data, grid) if _loader else None
+        if _disk is not None:
+            cache[key] = _disk
+            cache.move_to_end(key)
+            return _disk
+
         rows = compute_ssf_causal(
             tokens,
             section_start_bars=self._section_start_bars_for(
@@ -1048,6 +1103,9 @@ class TokenDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict:
         file_idx = self.valid_indices[idx % len(self.valid_indices)]
+        # v0.4.5-fix6: 供 SSF 磁盘缓存定位（_load_ssf_cache 用 file_id 找 .npy）
+        self._current_file_id = (
+            self.file_ids[file_idx] if self.use_lmdb else None)
         tokens = self._load_tokens(file_idx)
 
         if len(tokens) <= self.max_seq_len + 1:
