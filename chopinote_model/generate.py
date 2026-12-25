@@ -2296,7 +2296,7 @@ def _affect_planning_params(gen_params) -> dict:
     # 但 A1 规划层从没读过它 —— planner 一律在发展/变奏段转关系调，
     # 「调性锁定」只在日志里显示。这里把它接到 modulation_allowance：
     # lock_key=True（默认）→ 0.0，全曲留在主调；False → 允许按曲式转调。
-    if getattr(gen_params, 'lock_key', False):
+    if getattr(gen_params, 'lock_key', True):
         out['modulation_allowance'] = 0.0
 
     if not getattr(gen_params, 'use_affect_bias', False):

@@ -142,10 +142,11 @@ class REMIToMusicXML:
         # 降号名与 7 个升号名，于是 `<Tonic A#>` 这类合法 token 查不到 →
         # `.get(..., 0)` 落回 0，更糟的是 music21 路径会把 A# 当 A# 大调
         # 算出 fifths=10（非法调号）。别名映射到等音的降号调号。
+        # 升号别名（A#/D#/G#/Fb）不在这里重复列出 —— 查表前一律先过
+        # `_SHARP_TO_FLAT_KEYS` 归一化，重复写两处只会漏改一处。
         _KEY_TO_FIFTHS = {
             'C': 0, 'G': 1, 'D': 2, 'A': 3, 'E': 4, 'B': 5, 'F#': 6, 'C#': 7,
             'F': -1, 'Bb': -2, 'Eb': -3, 'Ab': -4, 'Db': -5, 'Gb': -6, 'Cb': -7,
-            'A#': -2, 'D#': -3, 'G#': -4, 'Fb': -1,
         }
 
         # ── Clef name → (sign, line) mapping ──
@@ -315,7 +316,6 @@ class REMIToMusicXML:
         # 中间穿插进来的其它声部的音符也标上 tuplet，渲染时按 6:4 缩放到 2/3
         # （实测 lieder 的 1.5→1.0、0.5→0.333，roundtrip 时值全错）。
         tuplet_by_voice: dict[tuple[int, int], Optional[tuple]] = {}
-        current_tuplet: Optional[tuple] = None
 
         for token_type, value in events:
             # ── Skip special tokens ──
@@ -370,11 +370,10 @@ class REMIToMusicXML:
 
             # ── Tuplet context (per voice) ──
             elif token_type == '<TupletStart':
-                current_tuplet = _parse_tuplet_ratio(value)
-                tuplet_by_voice[(current_prog, current_sub)] = current_tuplet
+                tuplet_by_voice[(current_prog, current_sub)] = \
+                    _parse_tuplet_ratio(value)
             elif token_type == '<TupletEnd>':
                 tuplet_by_voice[(current_prog, current_sub)] = None
-                current_tuplet = None
 
             # ── Grace note context (applies to NEXT note only) ──
             elif token_type == '<GraceNote':
@@ -1108,36 +1107,43 @@ def _midi_to_step_octave(midi_pitch: int) -> tuple[str, int, int]:
     return _STEP_NAMES[pc], octave, _ALTERS[pc]
 
 
-# MusicXML 能表达的最短时值是 1024th（2048th 会抛 MusicXMLExportException）。
-_MAX_TUPLET_ACTUAL = 22   # TUPLET_RATIOS 上界，超出说明 token 流不是一个完整小节
+# music21 的 typeToMusicXMLType 会拒绝这些时值类型（写盘抛
+# MusicXMLExportException）。
+_UNWRITABLE_TYPES = frozenset({
+    '2048th', 'complex', 'inexpressible', 'zero', 'duplex-maxima',
+})
+
+# MusicXML 能表达的最短时值是 1024th。实测 actual > 16 的连音（17:8 / 19:8 /
+# 21:8 ...）会让 music21 导出时补出的休止符派生 `2048th` 的 durationNormal，
+# 写盘抛 MusicXMLExportException。语料实际只用到 3:2 / 5:4 / 6:4 / 9:8 /
+# 7:4 / 11:8 / 2:3 / 4:3（最大 actual=11），按 16 截断不影响任何真实连音。
+_MAX_TUPLET_ACTUAL = 16
 
 
 def _apply_tuplet(note_or_chord, tuplet_ratio: tuple):
     """Apply tuplet duration scaling to a Note or Chord.
 
-    v0.4.5-fix5: 模型可以采出 `<TupletStart 19:8>` 这类极端连音，把音符时值缩成
-    `2/19` 拍 —— music21 的 `duration.type` 变成 'complex'，写 MusicXML 时抛
-    `Cannot convert "2048th" duration to MusicXML`。这个异常会让整次生成在最后
-    一步崩掉、连 token 都保存不下来。这里在附上 tuplet 之前先确认结果时值仍
-    能表达，否则**放弃这个 tuplet**（音符保留原时值）而不是让渲染失败。
+    v0.4.5-fix7: **不能**用「时值分母是 2 的幂」判定可写性 —— 连音时值本来
+    就不是二进制有理数（三连音 = 1/3 拍、五连音 = 1/5 拍），那样会把语料
+    2847 个连音里的 2805 个（98.5%）静默丢掉，三连音也不例外。
+
+    真正会让 music21 写盘失败的有两类，都在这里挡住：
+
+    1. `actual > 16` 的极端比例（17:8 / 19:8 / 21:8）—— 导出时 music21 给
+       缺音符的小节补休止符，会派生 `durationNormal` 为 2048th 的 tuplet。
+    2. 基础时值本身是**复合时值**（如 2.5 拍 = 二分 + 八分，`duration.type`
+       为 'complex'）—— 挂上 tuplet 后仍不可表达，写盘抛
+       `Cannot convert complex durations to MusicXML`。语料里的音符时值
+       都是单一可表达类型（16th / eighth / quarter ...），不受影响。
     """
     actual, normal = tuplet_ratio
     if not normal or actual <= 0:
         return
+    if actual > _MAX_TUPLET_ACTUAL:
+        return
+    if note_or_chord.duration.type in _UNWRITABLE_TYPES:
+        return
     t = duration.Tuplet()
     t.numberNotesActual = actual
     t.numberNotesNormal = normal
-    base_ql = note_or_chord.duration.quarterLength
-    if base_ql <= 0:
-        return
-    # tuplet 会把时值缩成 base_ql * normal / actual。合法的音乐记号要求结果
-    # 是「二分音符的整数倍」—— 即分子为 1、分母是 2 的幂（或约分后分母是
-    # 2 的幂）。17:8 / 19:8 / 4:5 这类比例会产出 4/17、2/19、2/5 拍，
-    # music21 无法写成 MusicXML（写盘抛 `Cannot convert "2048th"`），还会给
-    # 所在 Measure/Voice 自动补出 76:51 之类更离谱的 tuplet。
-    from fractions import Fraction
-    scaled = Fraction(base_ql).limit_denominator(10 ** 6) * Fraction(normal, actual)
-    den = scaled.denominator
-    if den & (den - 1) != 0 or den > 1024:
-        return
     note_or_chord.duration.tuplets = (t,)

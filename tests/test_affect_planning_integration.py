@@ -179,6 +179,9 @@ def test_affect_off_leaves_planning_untouched(tk, seed_tokens):
     from chopinote_model.generate import _affect_planning_params
 
     class _GP:
+        # lock_key 单独控制调性锁定（v0.4.5-fix5 起接进 A1 规划层），
+        # 本用例只验「affect 关掉时不影响规划」，故显式放开锁调。
+        lock_key = False
         use_affect_bias = False
         affect_target = _affect(stability=1.0, closure=0.0, depth=0.0)
 

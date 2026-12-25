@@ -578,6 +578,7 @@ class TokenDataset(Dataset):
             # v0.4.5-fix6: 记下 LMDB 路径 —— 供 SSF 磁盘缓存定位
             # (`<lmdb_dir>/ssf_cache/`，由 scripts/precompute_ssf.py 写入)。
             self._lmdb_path = str(lmdb_path)
+            self._current_file_id = None
 
             # file_ids 来自路径 basename 去后缀
             self.file_ids = [Path(fp).stem for fp in self.file_paths]
@@ -993,7 +994,11 @@ class TokenDataset(Dataset):
         d = self._ssf_cache_dir()
         if d is None:
             return None
-        fid = getattr(self, '_current_file_id', None)
+        # v0.4.5-fix7: 一次消费即失效。`_current_file_id` 由 `__getitem__`
+        # 设置；若直接调用 `_build_ssf_causal`（推理脚本/测试），残留的
+        # file_id 会让我们读到上一首曲子的缓存 —— 形状恰好相同就静默错配。
+        fid = self._current_file_id
+        self._current_file_id = None
         if not fid:
             return None
         f = d / f'{fid}.npy'
@@ -1083,6 +1088,13 @@ class TokenDataset(Dataset):
         if _disk is not None:
             cache[key] = _disk
             cache.move_to_end(key)
+            # v0.4.5-fix7: 磁盘缓存命中分支也必须执行 LRU 裁剪 —— 预计算后
+            # 命中率 100%，这里若不裁剪，_ssf_causal_cache 会无界增长
+            # （150 首 ≈ 147 MB），下面的现场计算分支的 cap 永远轮不到。
+            _cap = int(getattr(self, '_ssf_cache_capacity', 64))
+            if _cap > 0:
+                while len(cache) > _cap:
+                    cache.popitem(last=False)
             return _disk
 
         rows = compute_ssf_causal(

@@ -25,7 +25,7 @@ pickle 传结果 —— 实测可用。
         --num-workers 6
 
 缓存写在 `<lmdb_dir>/ssf_cache/<file_id>.npy`，`TokenDataset` 会自动读取
-（见 `chopinote_model/dataset.py::_build_ssf_causal`）。
+（见 `chopinote_model/dataset.py::_load_ssf_cache`）。
 """
 from __future__ import annotations
 
