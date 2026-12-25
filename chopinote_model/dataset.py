@@ -985,11 +985,17 @@ class TokenDataset(Dataset):
         return None
 
     def _load_ssf_cache(self, tokens: list[int], section_data: dict | None,
-                        grid: int):
-        """从磁盘缓存读取该曲子的 SSF；未命中返回 None。
+                        grid: int, section_start_bars=(),
+                        time_signature: str = '4/4'):
+        """从磁盘缓存读取该曲子的 SSF；未命中/失效返回 None。
 
-        缓存文件名 = file_id（由预计算脚本写入）。这里按 token 序列长度
-        校验形状，防止缓存与当前 token 不对应（例如 vocab 变更后残留）。
+        v0.4.5-fix8: 校验升级为**内容级**。旧实现只比 shape
+        （`arr.shape == (len(tokens), 36)`），但形状相同不代表内容对得上
+        —— token 内容变化、section boundaries 变化、拍号或 grid 变化、
+        SSF 算法更新，都会让「新 token 配旧 SSF」静默污染训练数据。
+
+        现在只读 manifest，全部字段（含 token/section 摘要与算法版本）
+        匹配才复用；否则返回 None 让调用方重新计算。
         """
         d = self._ssf_cache_dir()
         if d is None:
@@ -1001,9 +1007,16 @@ class TokenDataset(Dataset):
         self._current_file_id = None
         if not fid:
             return None
-        f = d / f'{fid}.npy'
-        if not f.is_file():
+        from chopinote_model.ssf_cache import cache_valid
+        from scripts.generate_ssf import SSF_ALGORITHM_VERSION
+
+        ok, reason = cache_valid(
+            d, fid, tokens, section_start_bars, time_signature,
+            int(grid), int(SSF_ALGORITHM_VERSION))
+        if not ok:
+            logger.debug('SSF 缓存未命中 (%s): %s', fid, reason)
             return None
+        f = d / f'{fid}.npy'
         try:
             import numpy as _np
             arr = _np.load(f)
@@ -1084,7 +1097,12 @@ class TokenDataset(Dataset):
         # 但旧实现每个 epoch 都要重算（缓存容量 64 < 数据集 150，必然反复
         # 失效）。磁盘缓存命中时是 O(1) 的 np.load。
         _loader = getattr(self, '_load_ssf_cache', None)
-        _disk = _loader(tokens, section_data, grid) if _loader else None
+        # v0.4.5-fix8: 把段落边界与拍号一并传下去 —— 缓存 manifest 用它做
+        # 内容级校验（段落/拍号变了 SSF 就不同，必须失效）。
+        _disk = (_loader(tokens, section_data, grid,
+                         self._section_start_bars_for(tokens, section_data),
+                         timesig)
+                 if _loader else None)
         if _disk is not None:
             cache[key] = _disk
             cache.move_to_end(key)

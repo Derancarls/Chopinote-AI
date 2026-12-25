@@ -92,6 +92,12 @@ def _beat_frames_of(sig: str, quarter_per_position: float = 0.25) -> int:
         return 4
 
 
+# v0.4.5-fix8: SSF 算法版本号。**只要 compute_ssf_causal 的数学定义或输出
+# 布局发生变化就必须递增** —— SSF 磁盘缓存 manifest 用它做失效判定，
+# 否则算法更新后旧缓存仍会被命中，训练数据被静默污染。
+SSF_ALGORITHM_VERSION = 2
+
+
 def compute_ssf_causal(tokens: list[int],
                        section_start_bars: list[int] | None = None,
                        time_signature: str = '4/4',

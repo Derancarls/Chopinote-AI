@@ -20,7 +20,12 @@ from torch.amp import autocast
 from torch.utils.tensorboard import SummaryWriter
 
 from .config import ModelConfig, TrainingConfig
-from .checkpoint import load_checkpoint
+from .checkpoint import (
+    load_checkpoint,
+    migrate_embedding_rows,
+    token_migration_kind,
+    tokenizer_metadata,
+)
 from .dataset import TokenDataset, collate_fn, collate_fn_packed
 
 try:
@@ -371,8 +376,12 @@ class Trainer:
     """模型训练器。"""
 
     def __init__(self, model: nn.Module, model_config: ModelConfig,
-                 train_config: TrainingConfig, device: torch.device):
+                 train_config: TrainingConfig, device: torch.device,
+                 tokenizer=None):
         self.model = model.to(device)
+        # v0.4.5-fix8: tokenizer 用于 checkpoint 的词表语义校验与迁移。
+        # 不传时惰性用默认 REMITokenizer()（与训练数据口径一致）。
+        self._tokenizer = tokenizer
         if train_config.compile:
             self.model = torch.compile(self.model)
         self.model_config = model_config
@@ -432,6 +441,13 @@ class Trainer:
         Path(train_config.output_dir).mkdir(parents=True, exist_ok=True)
         Path(train_config.log_dir).mkdir(parents=True, exist_ok=True)
 
+    def _get_tokenizer(self):
+        """当前训练使用的 tokenizer（惰性构造，固定口径 grid=32/vel=8）。"""
+        if getattr(self, '_tokenizer', None) is None:
+            from chopinote_dataset.tokenizer import REMITokenizer
+            self._tokenizer = REMITokenizer()
+        return self._tokenizer
+
     def save_checkpoint(self, loss: float):
         """异步保存 checkpoint + cleanup（上个线程确保完成）。"""
         # 等待上一个保存线程完成（避免并发写 best.pt / 旧的 step 文件）
@@ -464,6 +480,10 @@ class Trainer:
         def _do_save():
             _output = Path(output_dir)
             step_path = _output / f'step_{step}.pt'
+            # v0.4.5-fix8: 记录词表语义（id→token 映射 + 指纹），供加载时
+            # 校验与按 token 名迁移 —— 仅靠 shape 判断会把 ID 语义错位的
+            # 权重静默拷进来。
+            _tk_meta = tokenizer_metadata(self._get_tokenizer())
             step_state = {
                 'step': step,
                 'model_state_dict': model_cpu,
@@ -473,6 +493,7 @@ class Trainer:
                 'config': asdict(self.model_config),
                 'ema_state_dict': ema_cpu,  # immutable CPU snapshot
                 'rng_state': rng_state,
+                **_tk_meta,
             }
             torch.save(step_state, step_path)
             logger.info(f'Checkpoint saved: {step_path}')
@@ -507,6 +528,7 @@ class Trainer:
                     'loss': loss,
                     'config': asdict(self.model_config),
                     'ema_state_dict': ema_cpu,
+                    **_tk_meta,
                 }
                 torch.save(best_state, tmp_path)
                 tmp_path.rename(best_path)
@@ -576,17 +598,51 @@ class Trainer:
                     reinit_params.add(k)
 
         # ── Embedding 行拷贝（处理 vocab 扩展，复用旧行） ──────
+        # ── Embedding 行迁移（v0.4.5-fix8: 词表语义校验）──────────
+        #
+        # 旧实现按「行号前缀」复制：`new[:k] = old[:k]`。但词表变动不一定
+        # 是尾部追加 —— v0.4.5 声部槽 4→8 让 `<Voice N>` 与后续 `<Note_ON>`
+        # 的 ID 整体后移，旧 ID 与新 ID 语义不同，按行复制即静默错配。
+        #
+        # 现在 checkpoint 带完整 id→token 映射：先判定迁移类型
+        # （identical / append / reorder），reorder 时按 token 名逐行搬运；
+        # 无映射且形状不同则拒绝加载（不能侥幸复制）。
+        _cur_tk = self._get_tokenizer()
+        _new_vocab = _cur_tk.id_to_token_map()
+        _old_vocab = checkpoint.get('tokenizer_vocab')
         for key in ('token_embedding.weight', 'lm_head.weight'):
             if key in state_dict and key in model_state:
                 old_emb = state_dict[key]
                 new_emb = model_state[key]
                 if old_emb.shape != new_emb.shape:
-                    copy_rows = min(old_emb.shape[0], new_emb.shape[0])
-                    new_emb[:copy_rows] = old_emb[:copy_rows]
-                    logger.info(f'Embedding {key}: 复用 {copy_rows}/{new_emb.shape[0]} 行来自 checkpoint')
-                    # 行被部分复用：moments 形状与新参数不符，交给
-                    # sanitize_optimizer_state 按 shape 丢弃（见 fix12）。
+                    _res = migrate_embedding_rows(
+                        old_emb, new_emb, _old_vocab, _new_vocab)
+                    if _res['kind'] in ('unknown', 'no_overlap'):
+                        # 无映射且形状不同：不安全，拒绝在此基础上继续。
+                        raise RuntimeError(
+                            f'拒绝加载: {key} 形状不匹配（checkpoint '
+                            f'{tuple(old_emb.shape)} vs 模型 '
+                            f'{tuple(new_emb.shape)}），且 checkpoint 未记录 '
+                            f'tokenizer 词表映射，无法验证 Token ID 语义。'
+                            f'请确认 checkpoint 与当前 tokenizer 是否同一套词表。')
+                    logger.info(
+                        'Embedding %s: 按 token 语义迁移 %d/%d 行 '
+                        '(kind=%s)', key, _res['migrated'],
+                        int(new_emb.shape[0]), _res['kind'])
                     reinit_params.discard(key)
+                elif _old_vocab is not None:
+                    # 形状相同也要校验语义：ID 映射可能整体重排，
+                    # 此时按行号直接复制会把向量挂到错误的 token 上。
+                    _kind = token_migration_kind(
+                        _old_vocab, _new_vocab,
+                        int(old_emb.shape[0]), int(new_emb.shape[0]))
+                    if _kind['kind'] == 'reorder':
+                        _res2 = migrate_embedding_rows(
+                            old_emb, new_emb, _old_vocab, _new_vocab)
+                        logger.info(
+                            'Embedding %s: 形状相同但词表 ID 重排，按 token '
+                            '名迁移 %d/%d 行', key, _res2['migrated'],
+                            int(new_emb.shape[0]))
 
         # ── key_head 语义迁移（v0.4.4-fix11）──────────────────
         # 旧 checkpoint 的 section_head.key_head 是 ssf_dim(36) 维、对 ssf_fields

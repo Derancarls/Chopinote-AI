@@ -170,6 +170,17 @@ def test_guard_does_not_use_power_of_two_predicate():
 #  2. 磁盘缓存命中分支必须执行 LRU 裁剪
 # ═══════════════════════════════════════════════════════════════════
 
+
+def _write_cache(cache_dir, fid, toks):
+    """按 v0.4.5-fix8 的缓存契约写入 npy + manifest（内容级校验需要）。"""
+    import numpy as np
+    from scripts.generate_ssf import SSF_ALGORITHM_VERSION
+    from chopinote_model.ssf_cache import save_array_and_manifest
+    save_array_and_manifest(
+        cache_dir, fid, np.zeros((len(toks), 36), dtype=np.float32),
+        toks, [0], '4/4', 32, int(SSF_ALGORITHM_VERSION))
+
+
 def test_disk_cache_hit_respects_lru_cap(tk, tmp_path):
     """磁盘缓存命中时也要裁剪 LRU，否则缓存无界增长。"""
     import numpy as np
@@ -192,10 +203,9 @@ def test_disk_cache_hit_respects_lru_cap(tk, tmp_path):
 
     for i in range(6):
         fid = f'piece{i}'
-        np.save(cache_dir / f'{fid}.npy',
-                np.zeros((len(toks), 36), dtype=np.float32))
+        _write_cache(cache_dir, fid, toks)
         stub._current_file_id = fid
-        got = TokenDataset._load_ssf_cache(stub, toks, None, 32)
+        got = TokenDataset._load_ssf_cache(stub, toks, None, 32, [0], '4/4')
         assert got is not None
         # 模拟 _build_ssf_causal 命中分支的入库
         key = (i, 0)
@@ -239,13 +249,13 @@ def test_current_file_id_consumed_once(tk, tmp_path):
     cache_dir = tmp_path / 'ssf_cache'
     cache_dir.mkdir()
     toks = [1, 2, 3, 4]
-    np.save(cache_dir / 'piece.npy', np.zeros((len(toks), 36), dtype=np.float32))
+    _write_cache(cache_dir, 'piece', toks)
 
     stub = _Stub()
     stub._current_file_id = 'piece'
-    first = TokenDataset._load_ssf_cache(stub, toks, None, 32)
+    first = TokenDataset._load_ssf_cache(stub, toks, None, 32, [0], '4/4')
     assert first is not None
-    second = TokenDataset._load_ssf_cache(stub, toks, None, 32)
+    second = TokenDataset._load_ssf_cache(stub, toks, None, 32, [0], '4/4')
     assert second is None, 'file_id 未被消费，残留值会命中错误缓存'
 
 

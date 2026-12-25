@@ -106,6 +106,20 @@ def load_model(checkpoint_path: str, device: torch.device, infer_cfg=None):
     else:
         config = ModelConfig()
 
+    # v0.4.5-fix8: 词表语义校验 —— checkpoint 记录的 id→token 映射若与当前
+    # tokenizer 不一致，推理时生成的 token 会按错误语义解码（shape 恰好相同
+    # 时完全静默）。这里显式告警；只有哈希不一致才提示。
+    _ckpt_fp = ckpt.get('tokenizer_fingerprint')
+    if isinstance(_ckpt_fp, dict) and _ckpt_fp.get('vocab_hash'):
+        try:
+            _cur_hash = REMITokenizer().vocab_hash()
+        except Exception:  # noqa: BLE001
+            _cur_hash = None
+        if _cur_hash and _ckpt_fp['vocab_hash'] != _cur_hash:
+            print('      [!] checkpoint 的 tokenizer 词表与当前不一致 '
+                  f"(ckpt {_ckpt_fp['vocab_hash']} vs 当前 {_cur_hash})，"
+                  '推理结果的 token 语义可能错位')
+
     model = MusicTransformer(config)
     state_dict = ckpt['model_state_dict']
     model_state = model.state_dict()

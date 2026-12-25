@@ -418,6 +418,9 @@ class FastMIDIToREMI:
         events: List[Tuple[str, Optional[Any]]] = []
         initial_key = first_key or 'C'
         last_key_name: Optional[str] = None
+        # v0.4.5-fix8 (P2-02): 跨小节槽位追踪表 —— 记录上一小节每个槽位的
+        # 最后音高与平均音高，供 `_voice_split_piano_notes` 接续槽号。
+        voice_state: dict = {}
 
         for m in all_measures:
             key_at_m = _get_key_name(measure_starts[m])
@@ -469,7 +472,7 @@ class FastMIDIToREMI:
             # ── v0.4.5: 按声部线装配（启发式，MIDI 无原谱 <voice>）──
             # 同一 (prog, sub) 内同一 onset 同时值的音算一个和弦 = 一条线，
             # 线按最近空闲复用；空槽不产生 token。
-            pos_notes = self._voice_split_piano_notes(pos_notes)
+            pos_notes = self._voice_split_piano_notes(pos_notes, voice_state)
             # ───────────────────────────────────────────────────────
 
             all_positions = sorted(set(list(pos_notes.keys()) +
@@ -537,18 +540,24 @@ class FastMIDIToREMI:
         return events
 
     @staticmethod
-    def _voice_split_piano_notes(pos_notes: dict) -> dict:
+    def _voice_split_piano_notes(pos_notes: dict, voice_state: dict | None = None) -> dict:
         """v0.4.5: 声部线装配 —— 与 converter.py `_split_to_four_voices` 语义一致。
 
         fast_converter 只看得到 MIDI（没有原谱 `<voice>` 标签），所以走与
         converter 相同的启发式：同一 (prog, sub) 内，同一 onset 上**时值相同**
         的一组音算一个和弦 → 同一条线；线按「最近空闲」复用，没有空闲才开新线。
-        声部槽号按线平均音高降序：最高线 → 槽 0，最低线 → 末槽。
 
-        本函数按**小节**调用（pos_notes 只有本小节的音符），所以线条数是
-        每小节的局部上限；槽号在每小节内重新排序，跨小节由「小节首音高
-        排序 + 槽号稳定」近似保持。线数 > MAX_VOICE_SLOTS 时按音符数保留
-        前 N 条，其余并入平均音高最近的槽。
+        v0.4.5-fix8 (P2-02): **跨小节槽位连续性**。
+        旧实现每小节独立按「平均音高降序」重新编号槽位 —— 一旦两小节间声部
+        音域交叉（两条线相互越过），槽号就会互换，同一条旋律线在不同小节被
+        写成不同 Voice ID。现在传入 `voice_state`（跨小节累积的槽位追踪表），
+        用「上一小节该槽的最后音高 + 平均音高」做匹配代价，把本小节的线接续
+        到上一小节的槽位；新出现的线分空闲槽，消失的线槽位释放供后续复用。
+
+        `voice_state` 为 None（或空）时行为与旧实现完全一致（首小节按音高排序），
+        因此现有单小节语义不变。
+
+        线数 > MAX_VOICE_SLOTS 时按音符数保留前 N 条，其余并入平均音高最近的槽。
         """
         max_slots = len(REMITokenizer.VOICE_NAMES)
 
@@ -589,24 +598,86 @@ class FastMIDIToREMI:
             return {pos: sorted(notes, key=lambda x: (x[0], x[1]))
                     for pos, notes in pos_notes.items()}
 
-        # 3. 线 → 槽位（按平均音高降序；线数超限时保留音符数最多的）
+        # 3. 线 → 槽位
         pitches_by_line: dict = defaultdict(list)
+        last_pitch_of: dict = {}
         for gid, key in line_of.items():
             pitches_by_line[key].append(recs[gid][3])
+        # 每条线取「最后一个音符」的音高（gid 随 pos 递增 → 顺序即时间序）
+        for gid in sorted(line_of):
+            key = line_of[gid]
+            last_pitch_of[key] = recs[gid][3]
+
         stat = {k: (len(v), sum(v) / len(v)) for k, v in pitches_by_line.items()}
         ordered = sorted(stat, key=lambda k: (-stat[k][1], -stat[k][0]))
-        if len(ordered) > max_slots:
-            keep = sorted(ordered, key=lambda k: -stat[k][0])[:max_slots]
-            keep_by_pitch = sorted(keep, key=lambda k: -stat[k][1])
-            slot_of = {k: i for i, k in enumerate(keep_by_pitch)}
-            for k in ordered:
-                if k in slot_of:
+
+        slot_of: dict = {}
+        prev_tracks = []
+        if voice_state:
+            prev_tracks = list(voice_state.get('tracks', []))
+
+        if prev_tracks and stat:
+            # ── 跨小节匹配：按「上一小节该槽的最后音高」接续 ──
+            # 代价 = |本线平均音高 - 上一槽最后音高|，再加一点平均音高的
+            # 权重，避免长线条的均值漂移把槽号带偏。
+            # 同一条上一槽只匹配一次（消耗式），保证一对一的稳定接续。
+            used_slots: set = set()
+            # 参与匹配的上一槽按 part 分组，避免跨乐器抢槽
+            prev_by_part: dict = defaultdict(list)
+            for tr in prev_tracks:
+                prev_by_part[(tr['prog'], tr['sub'])].append(tr)
+
+            # v0.4.5-fix8: **按代价全局排序**再做一对一指派，而不是按音高顺序
+            # 贪心。按音高贪心会让高音线先挑走槽位，把原本属于低音线的槽
+            # 占掉（实测新增一条线时旧线槽位被挤走）。
+            # 代价 = |本线平均音高 - 上一槽最后音高| + 0.5×|本线 - 上一槽均值|
+            pairs = []
+            for key in ordered:
+                prog, sub, _li = key
+                for tr in prev_by_part.get((prog, sub), []):
+                    cost = (abs(stat[key][1] - tr['last_pitch'])
+                            + 0.5 * abs(stat[key][1] - tr['avg_pitch']))
+                    pairs.append((cost, key, tr['slot']))
+            pairs.sort(key=lambda x: (x[0], x[1]))
+            matched_line: set = set()
+            for cost, key, slot in pairs:
+                if key in matched_line or slot in used_slots:
                     continue
-                target = min(keep_by_pitch,
-                             key=lambda kk: abs(stat[kk][1] - stat[k][1]))
-                slot_of[k] = slot_of[target]
+                slot_of[key] = slot
+                used_slots.add(slot)
+                matched_line.add(key)
+
+            unmatched = [k for k in ordered if k not in slot_of]
+
+            # 新出现的线：分配尚未占用的最小槽号（全局不冲突）
+            free_slots = [i for i in range(max_slots) if i not in used_slots]
+            for key in unmatched:
+                if free_slots:
+                    slot_of[key] = free_slots.pop(0)
+                else:
+                    # 没有空闲槽：并入当前已分配中音高最近的槽
+                    if slot_of:
+                        nearest = min(
+                            slot_of,
+                            key=lambda kk: abs(stat.get(kk, (0, 0.0))[1]
+                                               - stat[key][1]))
+                        slot_of[key] = slot_of[nearest]
+                    else:
+                        slot_of[key] = 0
         else:
-            slot_of = {k: i for i, k in enumerate(ordered)}
+            # 首小节（或没有历史）：沿用旧行为 —— 按平均音高降序编号
+            if len(ordered) > max_slots:
+                keep = sorted(ordered, key=lambda k: -stat[k][0])[:max_slots]
+                keep_by_pitch = sorted(keep, key=lambda k: -stat[k][1])
+                slot_of = {k: i for i, k in enumerate(keep_by_pitch)}
+                for k in ordered:
+                    if k in slot_of:
+                        continue
+                    target = min(keep_by_pitch,
+                                 key=lambda kk: abs(stat[kk][1] - stat[k][1]))
+                    slot_of[k] = slot_of[target]
+            else:
+                slot_of = {k: i for i, k in enumerate(ordered)}
 
         # 4. 回写 pos_notes（保持每个 pos 内按 (prog, slot) 排序）
         slot_by_rec = {gid: slot_of[key] for gid, key in line_of.items()}
@@ -620,6 +691,18 @@ class FastMIDIToREMI:
                 idx += 1
             new_notes.sort(key=lambda x: (x[0], x[1]))
             out[pos] = new_notes
+
+        # 5. 更新跨小节状态：记录每个已用槽位的最后音高与平均音高
+        if voice_state is not None:
+            tracks = []
+            for key, slot in slot_of.items():
+                prog, sub, _li = key
+                tracks.append({
+                    'prog': prog, 'sub': sub, 'slot': slot,
+                    'last_pitch': last_pitch_of[key],
+                    'avg_pitch': stat[key][1],
+                })
+            voice_state['tracks'] = tracks
         return out
 
 

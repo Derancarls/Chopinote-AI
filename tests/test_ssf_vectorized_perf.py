@@ -143,10 +143,14 @@ def test_dataset_reads_disk_cache(tk, tmp_path):
     cache_dir = tmp_path / 'ssf_cache'
     cache_dir.mkdir()
     toks = _mk_tokens(tk, n_bars=2)
-    np.save(cache_dir / 'abc.npy',
-            np.zeros((len(toks), 36), dtype=np.float32))
+    # v0.4.5-fix8: 缓存必须带 manifest（内容级校验），只写 npy 会被判失效。
+    from scripts.generate_ssf import SSF_ALGORITHM_VERSION
+    from chopinote_model.ssf_cache import save_array_and_manifest
+    save_array_and_manifest(
+        cache_dir, 'abc', np.zeros((len(toks), 36), dtype=np.float32),
+        toks, [0], '4/4', 32, int(SSF_ALGORITHM_VERSION))
 
-    got = TokenDataset._load_ssf_cache(stub, toks, None, 32)
+    got = TokenDataset._load_ssf_cache(stub, toks, None, 32, [0], '4/4')
     assert got is not None, '没有命中磁盘缓存'
     assert tuple(got.shape) == (len(toks), 36)
 

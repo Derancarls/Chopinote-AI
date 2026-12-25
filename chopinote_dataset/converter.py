@@ -3,6 +3,7 @@ MusicXML / PDMX → REMI 序列转换器
 将乐谱解析、按 grid 对齐、转换为 REMI token 序列
 """
 import os
+import re
 import json
 from typing import List, Tuple, Optional, Dict, Any, Union
 from collections import defaultdict
@@ -270,29 +271,60 @@ def _measure_voice_map(measure) -> Dict[int, str]:
     return mapping
 
 
-def _voice_line_id(elem, voice_map: Dict[int, str] | None = None) -> str:
-    """取音符所属的原谱 `<voice>` 标签（music21 `Voice.id`）。
+def _staff_id_of(elem, part=None) -> str:
+    """音符所属的谱表标识（v0.4.5-fix8 P2-01）。
 
-    MusicXML 的 `<voice>` 是**严格单声部**的线性序列（实测按
-    (staff, voice) 检查时间重叠：0 重叠），而且和弦成员共享同一个 voice
-    标签 —— 所以它是「声部线」的权威标识，不能按音高重排。
+    MusicXML 里同一个 Part 可以有多张谱表，且不同谱表可能**复用同一个
+    `<voice>` 编号**（MusicXML 的 `<voice>` 只保证在单个 staff 内唯一）。
+    只按 `(part_idx, voice_id)` 认声部线，会把两张谱表上的音符并成同一条线。
+
+    取值顺序：
+      1. 音符自身的 `staff` 属性（music21 解析 `<staff>` 标签时写入；
+         并非所有文件都有）；
+      2. `PartStaff` 的 id 后缀（music21 会把多谱表 Part 拆成
+         `P1-Staff1` / `P1-Staff2` 这样的 PartStaff）；
+      3. 缺省 `'1'` —— 单谱表文件的所有音符都落在同一张谱表上，行为不变。
+    """
+    st = getattr(elem, 'staff', None)
+    if st is not None:
+        return str(st)
+    if part is not None:
+        pid = str(getattr(part, 'id', '') or '')
+        m = re.search(r'Staff(\d+)$', pid)
+        if m:
+            return m.group(1)
+    return '1'
+
+
+def _voice_line_id(elem, voice_map: Dict[int, str] | None = None,
+                   part=None) -> str:
+    """取音符所属的声部线标识 `f'{staff}:{voice}'`。
+
+    MusicXML 的 `<voice>` 只在**单张谱表内**唯一：同一 Part 的两张谱表可以
+    都用 `<voice>1</voice>`。因此声部线必须是 `(staff, voice)` 二元组 ——
+    这正是 tokenizer 里「槽 = 原谱一条声部线 (part, staff, voice)」的定义。
+    只取 `voice` 会把两张谱表的线并成一条。
 
     `voice_map` 由 `_measure_voice_map` 预扫描该小节全部 Voice 得到，并对
     「music21 没建 Voice 容器」的音符按小节探一次 context 补齐（见该函数）。
     因此这里命中即返回；仍未命中说明该小节确实没有 voice 信息，退 '1'。
+
+    `part` 用于在缺少 `<staff>` 标签时从 PartStaff id 推断谱表号；单谱表
+    文件的所有音符都得到 `'1'`，line id 语义与改动前等价。
     """
+    staff = _staff_id_of(elem, part)
     if voice_map is not None:
         vid = voice_map.get(id(elem))
         if vid is not None:
-            return vid
-        return '1'
+            return f'{staff}:{vid}'
+        return f'{staff}:1'
     try:
         vc = elem.getContextByClass(stream.Voice)
         if vc is not None and getattr(vc, 'id', None) is not None:
-            return str(vc.id)
+            return f'{staff}:{vc.id}'
     except Exception:  # noqa: BLE001
         pass
-    return '1'
+    return f'{staff}:1'
 
 
 def _auto_voice_lines(notes):
@@ -574,6 +606,81 @@ class _BaseREMI:
         return events
 
 
+def _ensure_staves_declaration(file_path: str) -> str:
+    """确保 MusicXML 声明了 `<staves>`，让 music21 按谱表拆分 Part。
+
+    v0.4.5-fix8 (P2-01): music21 只在 `<attributes><staves>N</staves>` 出现时
+    才把多谱表 Part 拆成 `PartStaff`（`maxStaves > 1` → `separateOutPartStaves`）。
+    如果文件里只有 `<staff>` 标签而没写 `<staves>`，两张谱表的音会落进同一个
+    Part、且 staff 信息被丢弃 —— 两张谱表共用一个 `<voice>` 编号时就会被并成
+    同一条声部线。
+
+    这里在原文里补一个 `<staves>` 声明（只在确实缺声明、且音符上出现了多个
+    不同 staff 号时才补），之后交给 music21 正常解析即可得到 `P1-Staff1` /
+    `P1-Staff2` 两个 PartStaff，staff identity 一路保留到 tokenization。
+
+    Returns:
+        可用于解析的文件路径 —— 无需修补时原样返回 `file_path`。
+    """
+    import tempfile
+    import xml.etree.ElementTree as ET
+
+    try:
+        tree = ET.parse(file_path)
+    except Exception:  # noqa: BLE001
+        return file_path
+
+    root = tree.getroot()
+    parts = root.findall('part')
+    if not parts:
+        return file_path
+
+    needs = False
+    max_staff = 1
+    for part in parts:
+        has_staves = any(a.find('staves') is not None
+                         for a in part.iter('attributes'))
+        staff_nums = set()
+        for n in part.iter('note'):
+            st = n.find('staff')
+            if st is not None and st.text and st.text.strip().isdigit():
+                staff_nums.add(int(st.text.strip()))
+        if staff_nums:
+            max_staff = max(max_staff, max(staff_nums))
+            if len(staff_nums) > 1 and not has_staves:
+                needs = True
+
+    if not needs:
+        return file_path
+
+    # 给缺 <staves> 的 part 补上声明
+    for part in parts:
+        has_staves = any(a.find('staves') is not None
+                         for a in part.iter('attributes'))
+        if has_staves:
+            continue
+        staff_nums = set()
+        for n in part.iter('note'):
+            st = n.find('staff')
+            if st is not None and st.text and st.text.strip().isdigit():
+                staff_nums.add(int(st.text.strip()))
+        if not staff_nums:
+            continue
+        attrs = part.find('measure/attributes')
+        if attrs is None:
+            continue
+        el = ET.SubElement(attrs, 'staves')
+        el.text = str(max(staff_nums))
+
+    try:
+        fd, tmp_path = tempfile.mkstemp(suffix='.musicxml')
+        os.close(fd)
+        tree.write(tmp_path, xml_declaration=True, encoding='utf-8')
+        return tmp_path
+    except Exception:  # noqa: BLE001
+        return file_path
+
+
 class MusicXMLToREMI(_BaseREMI):
     """MusicXML → REMI 转换器
 
@@ -591,11 +698,20 @@ class MusicXMLToREMI(_BaseREMI):
             logger.error(f"文件不存在: {file_path}")
             return [], {}
 
+        # v0.4.5-fix8 (P2-01): 缺 <staves> 声明时 music21 会把多谱表 Part
+        # 合并成一个 Part 并丢掉 staff 信息；先补声明，让标题/声部保持分开。
+        _parse_path = _ensure_staves_declaration(file_path)
         try:
-            score = converter.parse(file_path)
+            score = converter.parse(_parse_path)
         except Exception as e:
             logger.error(f"解析 MusicXML 失败 {file_path}: {e}")
             return [], {}
+        finally:
+            if _parse_path != file_path:
+                try:
+                    os.unlink(_parse_path)
+                except OSError:
+                    pass
 
         return self._convert_score(score, file_path, collect_metadata)
 
@@ -906,14 +1022,14 @@ class MusicXMLToREMI(_BaseREMI):
                     is_grace = getattr(elem.duration, 'isGrace', False)
                     if is_grace:
                         gn_type = 'acciaccatura' if getattr(elem.duration, 'slash', False) else 'appoggiatura'
-                        _gline = _voice_line_id(elem, _voice_map)
+                        _gline = _voice_line_id(elem, _voice_map, part)
                         for p in pitches:
                             all_grace_notes.append((measure_idx, pos, part_idx, gn_type,
                                                     p, vel_level, 1))
                             _grace_line_of[len(all_grace_notes) - 1] = (part_idx, _gline)
                         continue  # 倚音不进入 all_notes
 
-                    _vline = _voice_line_id(elem, _voice_map)
+                    _vline = _voice_line_id(elem, _voice_map, part)
                     for p in pitches:
                         all_notes.append((measure_idx, pos, part_idx, p, vel_level, dur_positions))
                         _note_line_of[len(all_notes) - 1] = (part_idx, _vline)

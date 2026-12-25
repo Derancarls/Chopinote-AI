@@ -56,24 +56,25 @@ def cache_dir_for(split_file: str | Path, lmdb_path: str | Path | None = None,
 
 
 def _ssf_for_file(args: tuple):
-    """Worker：算一首曲子的 SSF 并存盘。
+    """Worker：算一首曲子的 SSF 并存盘（含内容级 manifest）。
 
     args = (file_id, tokens, section_start_bars, timesig, grid, out_dir)
     """
     file_id, tokens, sec_starts, timesig, grid, out_dir = args
     try:
-        from scripts.generate_ssf import compute_ssf_causal
+        from scripts.generate_ssf import (
+            compute_ssf_causal, SSF_ALGORITHM_VERSION)
+        from chopinote_model.ssf_cache import save_array_and_manifest
+
         rows = compute_ssf_causal(
             tokens, section_start_bars=sec_starts,
             time_signature=timesig, grid_size=grid)
         arr = np.asarray(rows, dtype=np.float32)
-        out = Path(out_dir) / f'{file_id}.npy'
-        tmp = out.with_suffix('.npy.tmp')
-        # np.save 对不含 .npy 后缀的路径会自己补一个 .npy，导致 os.replace
-        # 找不到临时文件 —— 传文件句柄避免这个行为。
-        with open(tmp, 'wb') as fh:
-            np.save(fh, arr)
-        os.replace(tmp, out)
+        # v0.4.5-fix8: npy + manifest 一起原子写 —— manifest 记录 token /
+        # section 摘要、拍号、grid 与算法版本，Dataset 据此判定能否复用。
+        save_array_and_manifest(
+            out_dir, file_id, arr, tokens, sec_starts, timesig,
+            int(grid), int(SSF_ALGORITHM_VERSION))
         return (file_id, arr.shape[0], None)
     except Exception as e:  # noqa: BLE001
         return (file_id, 0, f'{type(e).__name__}: {e}')
@@ -139,54 +140,156 @@ def _section_starts_for(tokens: list[int], section_data: dict | None,
     return sorted({0} | set(starts))
 
 
-def _parallel_fork(tasks: list, num_workers: int):
-    """用 fork + pipe 并行执行；不用 multiprocessing（/dev/shm 不可写）。"""
+def _parallel_fork(tasks: list, num_workers: int,
+                   timeout: float | None = None):
+    """用 fork + pipe 并行执行；不用 multiprocessing（/dev/shm 不可写）。
+
+    v0.4.5-fix8 (P2-03): 父进程必须核对**每一个**子进程的退出状态与返回
+    结果。旧实现只看管道里有没有字节，吞掉了三类失败：
+
+      1. 子进程崩溃 / 非零退出；
+      2. 结果丢失（管道没数据或反序列化失败）；
+      3. 超时挂死。
+
+    合起来就是「部分缓存没生成，脚本仍返回 0」—— 大规模数据准备时最危险
+    的静默失败。现在每个任务都会得到一个结果（成功或具体错误），并且
+    对每个 worker 做 waitpid 状态检查。
+    """
     if num_workers <= 1:
         return [_ssf_for_file(t) for t in tasks]
 
-    results = []
+    import select
+    import signal
+
+    results: list = [None] * len(tasks)
     n = len(tasks)
-    idx = 0
-    while idx < n:
-        batch = list(range(idx, min(idx + num_workers, n)))
-        idx += num_workers
+    start = 0
+    while start < n:
+        batch = list(range(start, min(start + num_workers, n)))
+        start += num_workers
         children = []
         for bi in batch:
             r, w = os.pipe()
             pid = os.fork()
             if pid == 0:
-                # 子进程：算完写回父进程后退出
-                os.close(r)
+                # 子进程：算完写回父进程后退出。
+                # v0.4.5-fix8 (P2-03): worker 异常也要**传回父进程**（旧实现
+                # 只让子进程以非零码退出，父进程拿不到异常类型/消息，也分不清
+                # 「任务失败」和「结果丢失」）。
+                fid_child = tasks[bi][0]
+                code = 0
                 try:
-                    payload = pickle.dumps(_ssf_for_file(tasks[bi]))
+                    os.close(r)
+                    try:
+                        result = _ssf_for_file(tasks[bi])
+                    except BaseException as exc:  # noqa: BLE001
+                        result = (fid_child, 0,
+                                  f'{type(exc).__name__}: {exc}')
+                    # worker 返回 None 同样视为失败（否则父进程会把它当成
+                    # 「结果缺失」而丢任务）
+                    if result is None:
+                        result = (fid_child, 0, 'worker returned None')
+                    payload = pickle.dumps(result)
                     view = memoryview(payload)
                     while view:
                         written = os.write(w, view)
                         view = view[written:]
-                except Exception:
-                    pass
+                except BaseException:
+                    code = 1
                 finally:
                     try:
                         os.close(w)
-                    finally:
-                        os._exit(0)
+                    except OSError:
+                        pass
+                os._exit(code)
             os.close(w)
-            children.append((pid, r))
-        for pid, r in children:
-            chunks = []
-            while True:
-                b = os.read(r, 1 << 20)
-                if not b:
+            children.append((bi, pid, r))
+
+        buffers: dict = {bi: bytearray() for bi, _, _ in children}
+        open_fds = [r for _, _, r in children]
+        deadline = (time.time() + timeout) if timeout else None
+        timed_out = False
+        while open_fds:
+            wait = 1.0
+            if deadline is not None:
+                left = deadline - time.time()
+                if left <= 0:
+                    timed_out = True
                     break
-                chunks.append(b)
-            os.close(r)
-            os.waitpid(pid, 0)
-            raw = b''.join(chunks)
-            if raw:
+                wait = min(1.0, left)
+            try:
+                ready, _, _ = select.select(open_fds, [], [], wait)
+            except (OSError, ValueError):
+                break
+            for fd in ready:
                 try:
-                    results.append(pickle.loads(raw))
-                except Exception:
+                    chunk = os.read(fd, 1 << 20)
+                except OSError:
+                    chunk = b''
+                if not chunk:
+                    open_fds.remove(fd)
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                else:
+                    for bi, _, r in children:
+                        if r == fd:
+                            buffers[bi] += chunk
+                            break
+
+        if timed_out:
+            for bi, pid, r in children:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
                     pass
+                try:
+                    os.close(r)
+                except OSError:
+                    pass
+
+        for bi, pid, r in children:
+            fid = tasks[bi][0]
+            # 回收子进程并检查退出状态（旧实现丢弃了 waitpid 的 status）
+            status = None
+            try:
+                _, status = os.waitpid(pid, 0)
+            except OSError:
+                status = None
+            exitcode = None
+            if status is not None:
+                exitcode = (os.WEXITSTATUS(status)
+                            if os.WIFEXITED(status) else -1)
+
+            if timed_out:
+                results[bi] = (fid, 0, f'timeout after {timeout}s')
+                continue
+            if exitcode is None:
+                results[bi] = (fid, 0, f'waitpid failed for pid {pid}')
+                continue
+            if exitcode != 0:
+                results[bi] = (fid, 0, f'worker exited with code {exitcode}')
+                continue
+            raw = bytes(buffers.get(bi, b''))
+            if not raw:
+                results[bi] = (fid, 0, 'no result returned by worker')
+                continue
+            try:
+                got = pickle.loads(raw)
+            except Exception as e:  # noqa: BLE001
+                results[bi] = (fid, 0,
+                               f'result decode failed: {type(e).__name__}: {e}')
+                continue
+            # v0.4.5-fix8 (P2-03): 结构校验 —— 结果必须是 (file_id, rows, err)。
+            # 旧实现直接信任反序列化回来的一切，None / 错误类型会让后续
+            # `r[2]` 直接崩掉或静默算错成功数。
+            if (not isinstance(got, tuple) or len(got) != 3
+                    or not isinstance(got[2], (type(None), str))):
+                results[bi] = (fid, 0,
+                               f'malformed worker result: {type(got).__name__}')
+                continue
+            results[bi] = got
     return results
 
 
@@ -197,6 +300,8 @@ def main() -> int:
                     help='文件名列表（每行一个）。默认用 LMDB 的全部 file_ids')
     ap.add_argument('--num-workers', type=int, default=6)
     ap.add_argument('--force', action='store_true', help='覆盖已存在的缓存')
+    ap.add_argument('--timeout', type=float, default=None,
+                    help='单个 worker 超时秒数（默认不限制）')
     args = ap.parse_args()
 
     from chopinote_dataset.lmdb_store import LMDBStore
@@ -219,46 +324,80 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     tk = REMITokenizer()
+    from scripts.generate_ssf import SSF_ALGORITHM_VERSION
+    from chopinote_model.ssf_cache import cache_valid
+
     tasks = []
     skipped = 0
+    stale = 0
+    missing_tokens: list[str] = []
     for fid in file_ids:
-        cache_file = out_dir / f'{fid}.npy'
-        if cache_file.exists() and not args.force:
-            skipped += 1
-            continue
         try:
             tokens = store.get_tokens(fid)
         except Exception:
+            missing_tokens.append(fid)
             continue
         if not tokens:
+            missing_tokens.append(fid)
             continue
         sec = store.get_sec(fid)
+        sec_starts = _section_starts_for(tokens, sec, tk)
+        timesig = _timesig_of(tokens, tk)
+
+        # v0.4.5-fix8: 不是「文件存在就跳过」—— 必须内容级校验通过。
+        # 旧实现看 `.npy` 在不在，token/段落/拍号/算法变了也照样复用。
+        if not args.force:
+            ok, _reason = cache_valid(
+                out_dir, fid, tokens, sec_starts, timesig,
+                tk.grid_size, int(SSF_ALGORITHM_VERSION))
+            if ok:
+                skipped += 1
+                continue
+            if (out_dir / f'{fid}.npy').exists():
+                stale += 1
         tasks.append((
-            fid, tokens,
-            _section_starts_for(tokens, sec, tk),
-            _timesig_of(tokens, tk),
+            fid, tokens, sec_starts, timesig,
             tk.grid_size, str(out_dir),
         ))
 
     print(f'[ssf-cache] total={len(file_ids)} skipped={skipped} '
+          f'stale={stale} missing_tokens={len(missing_tokens)} '
           f'to_compute={len(tasks)} workers={args.num_workers}')
+    if missing_tokens:
+        print(f'[ssf-cache] 警告: {len(missing_tokens)} 个 file_id 取不到 '
+              f'tokens（示例: {missing_tokens[:3]}）')
+
     if not tasks:
         store.close()
+        if missing_tokens:
+            print('[ssf-cache] 有 file_id 取不到 tokens，退出码 1')
+            return 1
         print('[ssf-cache] 无需计算')
         return 0
 
     t0 = time.time()
-    results = _parallel_fork(tasks, args.num_workers)
+    results = _parallel_fork(tasks, args.num_workers, timeout=args.timeout)
     elapsed = time.time() - t0
-    ok = sum(1 for _, n, err in results if err is None)
-    bad = [(f, e) for f, _, e in results if e]
+    ok = sum(1 for r in results if r and r[2] is None)
+    bad = [(r[0], r[2]) for r in results if r and r[2] is not None]
+    lost = [tasks[i][0] for i, r in enumerate(results) if r is None]
     print(f'[ssf-cache] 完成 {ok}/{len(tasks)} 用时 {elapsed:.1f}s '
           f'({elapsed / max(ok, 1):.2f}s/曲)')
     if bad:
         print(f'[ssf-cache] 失败 {len(bad)}:')
-        for f, e in bad[:5]:
+        for f, e in bad[:20]:
             print(f'   {f}: {e}')
+    if lost:
+        print(f'[ssf-cache] 结果缺失 {len(lost)} 个: {lost[:5]}')
     store.close()
+
+    # v0.4.5-fix8 (P2-03): 只有全部任务成功、且缓存校验通过才返回 0。
+    # 旧实现无论失败多少都 `return 0`，让「部分缓存没生成」看起来成功。
+    failed = len(bad) + len(lost) + len(missing_tokens)
+    if failed:
+        print(f'[ssf-cache] 共 {failed} 个任务未成功，退出码 1')
+        return 1
+    print('[ssf-cache] 全部完成')
     return 0
 
 

@@ -529,7 +529,13 @@ class REMITokenizer:
 
     def vocab_fingerprint(self) -> dict:
         """词表指纹：词表变体变化后（如声部槽 4→8、grid/速度档位）旧 token
-        文件与 embedding 不再兼容，用它做加载前校验。"""
+        文件与 embedding 不再兼容，用它做加载前校验。
+
+        v0.4.5-fix8: 增加 `vocab_hash` —— 对整个 id→token 映射的稳定摘要。
+        前 6 个字段只描述**规模**（词表多大、几档网格），两个规模完全相同
+        但 token 顺序不同的词表指纹会一模一样；`vocab_hash` 覆盖实际映射，
+        能识别「中间插入 token 导致后续 ID 整体偏移」这类迁移风险。
+        """
         return {
             'vocab_size': self.vocab_size,
             'max_voice_slots': self.MAX_VOICE_SLOTS,
@@ -537,7 +543,20 @@ class REMITokenizer:
             'velocity_levels': self.velocity_levels,
             'n_voice_tokens': len(self.VOICE_NAMES),
             'n_figv_tokens': len(self.VOICE_NAMES) * (len(self.FIGURATION_NAMES) - 1),
+            'vocab_hash': self.vocab_hash(),
         }
+
+    def id_to_token_map(self) -> dict:
+        """完整 id→token 映射的副本（供 checkpoint 记录 token 语义）。"""
+        return dict(self._id_to_token)
+
+    def vocab_hash(self) -> str:
+        """整个 id→token 映射的 sha256 摘要（稳定、与 dict 插入顺序无关）。"""
+        import hashlib
+        h = hashlib.sha256()
+        for tid in sorted(self._id_to_token):
+            h.update(f'{tid}\t{self._id_to_token[tid]}\n'.encode('utf-8'))
+        return h.hexdigest()[:16]
 
     @property
     def pad_token_id(self) -> int:

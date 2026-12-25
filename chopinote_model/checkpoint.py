@@ -102,3 +102,117 @@ def load_checkpoint(
     if not isinstance(checkpoint, dict):
         raise ValueError(f'checkpoint 顶层必须是 dict，实际为 {type(checkpoint).__name__}')
     return checkpoint
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  Tokenizer 词表语义迁移（v0.4.5-fix8）
+# ═══════════════════════════════════════════════════════════════════
+#
+# 背景：旧代码在 embedding / lm_head 形状不同时按「行号前缀」复制
+#   new_emb[:copy_rows] = old_emb[:copy_rows]
+# 但词表变化不一定是**尾部追加**。v0.4.5 把声部槽 4→8，`<Voice N>` 与
+# 紧随其后的 `<Note_ON ...>` 等 token 的 ID 整体后移 —— 旧 ID 与新 ID
+# 语义不同，按行复制等于把 A token 的向量塞给 B token，且**静默成功**。
+#
+# 现在 checkpoint 记录完整 id→token 映射；加载时逐 token 名迁移。
+# 没有映射的旧 checkpoint 只能确认「形状相同」时安全加载，形状不同则
+# 拒绝（除非调用方显式接受风险）。
+
+
+def tokenizer_metadata(tk) -> dict[str, Any]:
+    """要写进 checkpoint 的 tokenizer 语义信息（纯容器，weights_only 可读）。"""
+    return {
+        'tokenizer_vocab': tk.id_to_token_map(),
+        'tokenizer_fingerprint': tk.vocab_fingerprint(),
+    }
+
+
+def token_migration_kind(old_vocab: dict[int, str] | None,
+                         new_vocab: dict[int, str],
+                         old_size: int, new_size: int) -> dict[str, Any]:
+    """判定旧→新词表能否安全迁移。
+
+    Returns dict:
+      ``kind``: 'identical' | 'append' | 'reorder' | 'unknown'
+      ``detail``: 人类可读说明
+    """
+    if old_vocab is None or not old_vocab:
+        if old_size == new_size:
+            return {'kind': 'unknown', 'detail':
+                    f'旧 checkpoint 未记录 token 映射，但形状相同（{new_size} 行）'}
+        return {'kind': 'unknown', 'detail':
+                f'旧 checkpoint 未记录 token 映射，且形状不同'
+                f'（旧 {old_size} → 新 {new_size} 行）'}
+
+    # id→token 完全一致？
+    if all(old_vocab.get(i) == new_vocab.get(i) for i in range(new_size)) \
+            and len(old_vocab) == len(new_vocab):
+        return {'kind': 'identical', 'detail': '新旧 token→id 映射完全一致'}
+
+    # 旧映射是新映射的前缀（纯尾部追加）？
+    prefix_ok = all(old_vocab.get(i) == new_vocab.get(i)
+                    for i in range(len(old_vocab)))
+    if prefix_ok and new_size >= len(old_vocab):
+        return {'kind': 'append', 'detail':
+                f'旧词表是新词表的前缀（{len(old_vocab)} → {new_size} 行），'
+                f'ID 语义未变'}
+
+    return {'kind': 'reorder', 'detail':
+            '新旧词表的 ID 语义不一致（存在插入/重排），需按 token 名迁移'}
+
+
+def migrate_embedding_rows(old_weight, new_weight,
+                           old_vocab: dict[int, str] | None,
+                           new_vocab: dict[int, str],
+                           ) -> dict[str, Any]:
+    """按 token 名把旧 embedding 行迁到新矩阵（原地写 ``new_weight``）。
+
+    返回统计数据：``migrated`` / ``skipped`` / ``kind``。
+    """
+    import torch
+
+    old_rows = int(old_weight.shape[0])
+    new_rows = int(new_weight.shape[0])
+    kind = token_migration_kind(old_vocab, new_vocab, old_rows, new_rows)
+    migrated = skipped = 0
+
+    if kind['kind'] == 'unknown':
+        # 没有映射且形状相同：可按行号安全复制
+        if old_rows == new_rows:
+            new_weight[:old_rows].copy_(old_weight)
+            migrated = old_rows
+            return {'migrated': migrated, 'skipped': 0, 'kind': 'identical_rows'}
+        return {'migrated': 0, 'skipped': new_rows,
+                'kind': 'unknown',
+                'detail': kind['detail']}
+
+    if kind['kind'] in ('identical', 'append'):
+        # ID 语义一致：前缀复制即正确
+        copy_rows = min(old_rows, new_rows)
+        new_weight[:copy_rows].copy_(old_weight[:copy_rows])
+        migrated = copy_rows
+        skipped = new_rows - copy_rows
+        return {'migrated': migrated, 'skipped': skipped, 'kind': kind['kind']}
+
+    # reorder: 按 token 名逐行搬运
+    new_by_token: dict[str, int] = {t: i for i, t in new_vocab.items()}
+    rows = torch.zeros(new_rows, old_weight.shape[1],
+                       dtype=new_weight.dtype, device=new_weight.device)
+    moved_dst: set[int] = set()
+    for old_id, tok in (old_vocab or {}).items():
+        new_id = new_by_token.get(tok)
+        if new_id is None or old_id >= old_rows or new_id >= new_rows:
+            continue
+        if new_id in moved_dst:
+            continue
+        rows[new_id] = old_weight[old_id].to(rows.dtype)
+        moved_dst.add(new_id)
+        migrated += 1
+    new_weight.copy_(rows)
+    skipped = new_rows - migrated
+    # 一行都没匹配上说明新旧词表根本无交集（例如 checkpoint 的映射来自
+    # 另一个 tokenizer）—— 这等于把 embedding 全部清零，必须当失败处理。
+    if migrated == 0 and old_rows > 0:
+        return {'migrated': 0, 'skipped': skipped, 'kind': 'no_overlap',
+                'detail': '新旧词表没有任何同名 token，无法迁移'}
+    return {'migrated': migrated, 'skipped': skipped, 'kind': 'reorder'}
