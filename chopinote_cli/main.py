@@ -409,6 +409,8 @@ def generate_with_progress(
     eos_id = tokenizer.eos_token_id
     bar_id = tokenizer.bar_token_id
     start_time = time.time()
+    logger.info('[生成] legacy 采样开始 | max_bars=%d T=%.2f top_k=%d',
+                max_bars, temperature, top_k)
 
     # ── 退回重写：截断到指定位置 ─────────────────────────────
     if rollback_from_token is not None:
@@ -769,6 +771,9 @@ def generate_with_progress(
         'time_seconds': elapsed,
         'tokens_per_sec': new_tokens / elapsed if elapsed > 0 else 0,
     }
+    logger.info('[生成] legacy 采样完成 | %d tokens, %d bars, %.1fs, %.1f tok/s',
+                result.size(1), bar_count, elapsed,
+                new_tokens / elapsed if elapsed > 0 else 0)
     return result, stats
 
 
@@ -791,6 +796,8 @@ def save_to_musicxml(
     """
     from chopinote_dataset.renderer import REMIToMusicXML
 
+    logger.info('[渲染] 开始导出 MusicXML | tokens=%d max_bars=%d fast_path=%s '
+                'output=%s', len(token_ids), max_bars, fast_path, output_path)
     renderer = REMIToMusicXML(grid_size=tokenizer.grid_size,
                                velocity_levels=tokenizer.velocity_levels)
 
@@ -822,6 +829,8 @@ def save_to_musicxml(
         num_measures = len(list(parts[0].getElementsByClass('Measure')))
     else:
         num_measures = 0
+    logger.info('[渲染] MusicXML 导出完成 | %d 小节 → %s',
+                num_measures, output_path)
     return num_measures
 
 
@@ -1279,6 +1288,8 @@ def generate_section_aware_once(
             torch.cuda.manual_seed_all(_seed)
 
     start_time = time.time()
+    logger.info('[生成] section-aware 入口 → stage3 | max_bars=%s form=%s',
+                params.get('max_bars'), params.get('section_form', 'free'))
     # v0.4.2-fix13/fix26 + v0.4.4-fix: 全部采样/ABC 参数经 _gen_params_from 透传
     _gp = _gen_params_from(params)
     # --section-total-bars 仅在显式指定时覆盖 max_bars；默认沿用 max_bars，
@@ -1310,6 +1321,9 @@ def generate_section_aware_once(
         'tokens_per_sec': max(0, new_tokens) / elapsed if elapsed > 0 else 0,
         'abc_report': report,
     }
+    logger.info('[生成] section-aware 完成 | %d tokens, %.1fs, %.1f tok/s',
+                len(full_tokens), elapsed,
+                max(0, new_tokens) / elapsed if elapsed > 0 else 0)
 
     return full_tokens, stats
 
@@ -1454,6 +1468,19 @@ def main():
                         help='种子乐谱文件路径（续写场景评价）')
     parser.add_argument('--alpha', type=float, default=0.3,
                         help='场景权重 0~1（1=纯内在评价，0.3=续写评价）')
+    # v0.4.5-fix10: 统一推理日志（.log，标准 DEBUG/INFO/WARNING/ERROR）
+    parser.add_argument('--log-dir', type=str, default='logs/inference',
+                        help='统一推理日志目录（默认 logs/inference）')
+    parser.add_argument('--no-log', action='store_true',
+                        help='关闭推理日志落盘')
+    parser.add_argument('--log-level',
+                        choices=['DEBUG', 'INFO', 'WARNING', 'ERROR'],
+                        default='DEBUG',
+                        help='推理日志文件级别（默认 DEBUG，含每 token 采样明细）')
+    parser.add_argument('--log-tokens', action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help='记录逐 token 采样明细（DEBUG 级别，默认开启；'
+                             '用 --no-log-tokens 关闭）')
     args = parser.parse_args()
 
     # 判断用户是否主动传了 CLI 参数（config 覆盖前计算，避免被配置默认值误判）
@@ -1503,6 +1530,31 @@ def main():
 
     print('=== Chopinote-AI - 钢琴谱续写工具 ===')
     print()
+
+    # ── v0.4.5-fix10: 统一推理日志（覆盖生成用到的所有模块）──────────
+    # 此前推理过程没有任何落盘日志：ABCGenerationLogger 实现完整却无人
+    # 传入，各模块 logger 没有 handler（等于静默），CLI 只有 print()。
+    inf_log = None
+    if not getattr(args, 'no_log', False):
+        from chopinote_cli.inference_log import setup_inference_log
+        import atexit as _atexit
+
+        _sess = Path(args.input).stem if args.input else 'inference'
+        inf_log = setup_inference_log(
+            log_dir=getattr(args, 'log_dir', 'logs/inference'),
+            session_name=_sess,
+            level=getattr(args, 'log_level', 'DEBUG'),
+            log_tokens=getattr(args, 'log_tokens', True),
+        )
+        _atexit.register(inf_log.close)
+        print(f'  推理日志: {inf_log.path}')
+        inf_log.info(f'=== 推理会话开始 session={inf_log.session_id} ===',
+                     component='chopinote_cli')
+        inf_log.info(f'命令行参数: {vars(args)}', component='chopinote_cli',
+                     data={'argv': sys.argv})
+        if cfg_path:
+            inf_log.info(f'配置文件: {cfg_path}', component='chopinote_cli')
+
     if cfg_path:
         print(f'  配置文件: {cfg_path}')
         print()
@@ -1510,10 +1562,17 @@ def main():
     # -- 设备与硬件检测 -----------------------------------
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f'  设备: {device}')
+    if inf_log:
+        inf_log.info(f'[设备] {device}', component='chopinote_cli')
 
     sys_profile = detect_system()
     infer_cfg = suggest_inference(sys_profile)
     print_hardware_report(sys_profile, infer_cfg)
+    if inf_log:
+        inf_log.info('[硬件检测] 系统画像', component='chopinote_cli',
+                     data={'profile': str(sys_profile)})
+        inf_log.info('[推理配置] 自动配置', component='chopinote_cli',
+                     data={'infer_cfg': str(infer_cfg)})
     # 在 PyTorch 初始化线程池前设置线程数
     if infer_cfg.num_threads:
         torch.set_num_threads(infer_cfg.num_threads)
@@ -1531,13 +1590,30 @@ def main():
     if loss is not None:
         print(f'      | 保存时 loss: {loss:.4f}')
     print(f'      | 词表大小:   {model_vocab_size}')
-    print(f'      | 模型参数:   {sum(p.numel() for p in model.parameters()):,}')
+    _n_params = sum(p.numel() for p in model.parameters())
+    print(f'      | 模型参数:   {_n_params:,}')
+    if inf_log:
+        inf_log.info(f'[模型加载] checkpoint={args.checkpoint}',
+                     component='chopinote_model.checkpoint',
+                     data={'step': step,
+                           'loss': (round(loss, 4) if loss is not None else None),
+                           'vocab_size': model_vocab_size,
+                           'n_params': _n_params,
+                           'device': str(device)})
     print()
 
     # -- 第 2 步：解析输入 --------------------------------
     print('[2/4] 解析输入乐谱...')
     tokenizer = REMITokenizer(grid_size=32, velocity_levels=8)
+    if inf_log:
+        inf_log.info(f'[输入解析] 开始: {args.input}',
+                     component='chopinote_dataset.converter')
     all_tokens, metadata = musicxml_to_seed(args.input, tokenizer, model_vocab_size)
+    if inf_log:
+        inf_log.info(
+            f'[输入解析] 完成: {len(all_tokens)} tokens',
+            component='chopinote_dataset.converter',
+            data={'n_tokens': len(all_tokens), 'metadata': str(metadata)[:400]})
 
     # 移除首尾 BOS/EOS 以截取有效内容
     content_tokens = [t for t in all_tokens
@@ -1553,6 +1629,12 @@ def main():
     else:
         seed_tokens = content_tokens
         print(f'      [!] 输入曲谱不足 1 小节，使用全部内容作为种子')
+    if inf_log:
+        inf_log.info(
+            f'[种子] 截取 {seed_bars_count} 小节 / {len(seed_tokens)} tokens',
+            component='chopinote_cli',
+            data={'seed_bars': seed_bars_count, 'seed_tokens': len(seed_tokens),
+                  'content_tokens': len(content_tokens)})
 
     # ── 开关 CLI 转 bool（None=交互询问） ──────────────
     def _mode_bool(v: str | None) -> bool | None:
@@ -1606,6 +1688,8 @@ def main():
 
     # -- 第 3 步：参数设置 --------------------------------
     print('[3/4] 设置续写参数...')
+    if inf_log:
+        inf_log.info('[参数] 开始设置续写参数', component='chopinote_cli')
     params = prompt_params(
         max_bars_cli=args.max_bars,
         temperature_cli=_temp,
@@ -1653,6 +1737,14 @@ def main():
     params['max_retries'] = args.max_retries
     # ─────────────────────────────────────────────────────
 
+    if inf_log:
+        _safe_params = {k: v for k, v in params.items() if k != 'abc_switches'}
+        inf_log.info('[参数] 最终生成参数', component='chopinote_cli',
+                     data={k: v for k, v in _safe_params.items()
+                           if isinstance(v, (str, int, float, bool, type(None)))})
+        if params.get('abc_switches'):
+            inf_log.info('[参数] ABC 开关', component='chopinote_cli',
+                         data=params['abc_switches'])
     print()
     # 展示曲谱信息（含锁定状态）
     display_seed_info(args.input, all_tokens, tokenizer, metadata,
@@ -1777,6 +1869,16 @@ def main():
         print(f'               重试: {max_retries} | '
               f'模式: {"严格" if feedback_level == "strict" else "正常"}')
         print()
+        if inf_log:
+            inf_log.info(
+                f'[ABC Engine] 曲式={form} 目标={params["max_bars"]}bar '
+                f'T={params["temperature"]} top_k={params["top_k"]} '
+                f'retries={max_retries} level={feedback_level}',
+                component='chopinote_model.generate',
+                data={'form': form, 'max_bars': params['max_bars'],
+                      'temperature': params['temperature'],
+                      'top_k': params['top_k'], 'max_retries': max_retries,
+                      'feedback_level': feedback_level})
 
         # 一次调用完成全部 A→B→C 流程
         # Apply the seed here: params['seed'] was previously only read by the
@@ -1800,12 +1902,31 @@ def main():
             base_temperature=params.get('temperature', 1.0),
             top_k=params.get('top_k', 20),
             gen_params=_gp2,
+            # v0.4.5-fix10: 传入适配器 —— 此前全仓库没有任何调用点传
+            # abc_logger，A1/A2/A3/B1/B2/C 六层信息全部丢弃。
+            abc_logger=(inf_log.abc if inf_log else None),
         )
 
         # 保存 MusicXML
         save_to_musicxml(all_tokens, tokenizer, output_path, max_bars_total,
                          save_tokens=True)
         print(f'  [✓] 已保存: {output_path}')
+        if inf_log:
+            inf_log.info(
+                f'[生成完成] {len(all_tokens)} tokens → {output_path}',
+                component='chopinote_model.generate',
+                data={'n_tokens': len(all_tokens),
+                      'output': str(output_path),
+                      'abc_report_keys': (sorted(abc_report.keys())
+                                          if abc_report else None)})
+            if abc_report:
+                inf_log.info('[ABC 报告] 汇总',
+                             component='chopinote_model.generate',
+                             data={k: v for k, v in abc_report.items()
+                                   if k in ('novelty_score', 'diversity_score',
+                                            'total_bars_generated',
+                                            'avg_phrase_score',
+                                            'phrase_matching')})
 
         # ── C 层：进化评价 ──
         novelty = abc_report.get('novelty_score', 0.0) if abc_report else 0.0
@@ -1822,6 +1943,16 @@ def main():
                 structural_fixes=abc_report.get('structural_fixes', []) if abc_report else [],
                 archive_commands=abc_report.get('archive_commands', []) if abc_report else [],
             )
+            if inf_log:
+                inf_log.info(
+                    f'[C 层评价] 综合={eval_report.total_score:.4f} '
+                    f'合法性={"通过" if eval_report.legality_passed else "失败"} '
+                    f'内在={eval_report.intrinsic_score:.4f}',
+                    component='chopinote_abc.scoring',
+                    data={'total_score': round(eval_report.total_score, 4),
+                          'legality_passed': bool(eval_report.legality_passed),
+                          'intrinsic_score': round(eval_report.intrinsic_score, 4),
+                          'n_violations': eval_report.theory.get('n_violations', 0)})
             print(f'      | 综合评分: {eval_report.total_score:.4f} | '
                   f'合法性: {"通过" if eval_report.legality_passed else "失败"}')
             print(f'      | 内在分: {eval_report.intrinsic_score:.4f} | '
@@ -1847,16 +1978,34 @@ def main():
                     musicxml_path=output_path,
                     total_score=eval_report.total_score,
                 )
-            except Exception:
-                pass
+                if inf_log:
+                    inf_log.info('[reward_log] 已写入',
+                                 component='chopinote_abc.database',
+                                 data={'path': str(
+                                     os.environ.get('CHOPINOTE_REWARD_LOG',
+                                                    'rewards/reward_log.jsonl'))})
+            except Exception as e:
+                if inf_log:
+                    inf_log.warning(f'[reward_log] 写入失败: {e}',
+                                    component='chopinote_abc.database')
         except Exception as e:
             print(f'      | [!] Score 级评价失败: {e}')
+            if inf_log:
+                inf_log.error(f'[C 层评价] 失败: {type(e).__name__}: {e}',
+                              component='chopinote_abc.scoring')
             import traceback
             traceback.print_exc()
 
     else:
         # ── 无反馈模式：直接生成（兼容旧行为）──
         print('[4/4] 开始续写（无反馈模式）...')
+        if inf_log:
+            inf_log.info('[生成] 无反馈模式（--no-feedback）',
+                         component='chopinote_cli',
+                         data={'num_samples': args.num_samples,
+                               'max_bars': params['max_bars'],
+                               'temperature': params.get('temperature'),
+                               'top_k': params.get('top_k')})
         interactive_retry_loop(
             model, tokenizer, seed_tensor, device,
             params, output_path, max_bars_total, model_vocab_size,
@@ -1865,6 +2014,10 @@ def main():
             feedback_callback=None,
             gen_params=None,
         )
+    if inf_log:
+        inf_log.info('=== 推理会话结束 ===', component='chopinote_cli')
+        print(f'  推理日志: {inf_log.path}')
+        inf_log.close()
     # ─────────────────────────────────────────────────────
     print()
 
