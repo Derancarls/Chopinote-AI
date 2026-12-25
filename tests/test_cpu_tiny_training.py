@@ -158,3 +158,110 @@ def test_voice_weighted_loss_batch_two_distinct_voices(tk, tmp_path):
     logits = torch.randn(2, len(seq_a), tr.model_config.vocab_size)
     loss = tr._compute_weighted_loss(logits, labels, ids, '', seq_ids=seq_ids)
     assert math.isfinite(float(loss))
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  5. --train-override 的 eval_steps / save_steps 必须同步进 PhaseConfig
+# ═══════════════════════════════════════════════════════════════════
+
+def test_train_override_syncs_eval_save_steps_into_phases():
+    """多阶段训练读 PhaseConfig 的 eval_steps/save_steps，不是 TrainingConfig。
+
+    v0.4.5-fix9 之前：`--train-override '{"eval_steps": 100}'` 只改了
+    TrainingConfig，而 `_train_multiphase` 传进 `_run_training_loop` 的是
+    `phase.eval_steps`（默认 1000）—— 300 步训练里验证集 loss 一次都没打印。
+    """
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parent.parent / 'scripts' / 'train' /
+           'run_curriculum_training.py').read_text(encoding='utf-8')
+    assert '_PHASE_INHERITED' in src, '缺少 PhaseConfig 同步覆盖逻辑'
+    assert 'PhaseConfig 同步覆盖' in src, '缺少同步日志'
+    # 三个键都要同步（max_eval_batches 也是 phase 级字段）
+    for key in ('eval_steps', 'save_steps', 'max_eval_batches'):
+        assert f"'{key}'" in src
+
+
+def test_eval_steps_override_reaches_phase_config():
+    """真实构造 phase 并验证覆盖后值确实变化。"""
+    from chopinote_model.config import PhaseConfig
+
+    ph = PhaseConfig(name='p', total_steps=10, data_split_file='x.txt')
+    assert ph.eval_steps == 1000          # 默认值
+    assert ph.save_steps == 1000
+
+    # 模拟 run_curriculum_training.py 的同步逻辑
+    override = {'eval_steps': 20, 'save_steps': 20}
+    for k in ('eval_steps', 'save_steps', 'max_eval_batches'):
+        if k in override:
+            setattr(ph, k, override[k])
+    assert ph.eval_steps == 20
+    assert ph.save_steps == 20
+    assert ph.max_eval_batches == 50       # 未被覆盖，保持默认
+
+
+def test_val_eval_triggers_on_phase_eval_steps(tmp_path, caplog):
+    """_run_training_loop 必须按传进来的 eval_steps 调 evaluate（端到端）。"""
+    import logging
+
+    import torch
+    from torch.utils.data import DataLoader
+
+    from chopinote_model.dataset import TokenDataset, collate_fn
+    from chopinote_model.train import Trainer
+
+    tk = REMITokenizer()
+    # 造一个最小 token 文件（6 个小节，> max_seq_len）
+    toks = [tk.bos_token_id]
+    for bar in range(6):
+        toks += [tk.bar_token_id, tk.encode_token('<Tonic C>'),
+                 tk.encode_token('<TimeSig 4/4>')]
+        for pos in range(0, 16, 4):
+            toks += [tk.encode_token(f'<Position {pos}>'),
+                     tk.encode_token('<Voice 0>'),
+                     tk.encode_token('<Note_ON 0>'),
+                     tk.encode_token('<Velocity 4>'),
+                     tk.encode_token('<Duration 2>')]
+    toks.append(tk.eos_token_id)
+
+    tok_dir = tmp_path / 'toks'
+    tok_dir.mkdir()
+    path = tok_dir / 'a.tokens'
+    import json
+    path.write_text(json.dumps(toks), encoding='utf-8')
+    split = tmp_path / 'split.txt'
+    split.write_text('a.tokens\n', encoding='utf-8')
+
+    cfg = ModelConfig(vocab_size=tk.vocab_size, d_model=32, n_layers=1,
+                      n_heads=2, d_ff=64, max_seq_len=16, dropout=0.0)
+    tc = TrainingConfig(compile=False, use_fp8=False, ema_beta=0.0,
+                        output_dir=str(tmp_path / 'out'), batch_size=1,
+                        grad_accum_steps=1, logging_steps=1,
+                        save_steps=100, eval_steps=100)
+    torch.manual_seed(0)
+    model = MusicTransformer(cfg).eval()
+    trainer = Trainer(model, cfg, tc, torch.device('cpu'))
+
+    ds_tr = TokenDataset(str(split), str(tok_dir), 16, use_lmdb=False)
+    ds_va = TokenDataset(str(split), str(tok_dir), 16, use_lmdb=False)
+    tr_loader = DataLoader(ds_tr, batch_size=1, shuffle=False, num_workers=0,
+                           collate_fn=collate_fn, drop_last=True)
+    va_loader = DataLoader(ds_va, batch_size=1, shuffle=False, num_workers=0,
+                           collate_fn=collate_fn, drop_last=False)
+
+    seen = []
+    real_eval = trainer.evaluate
+
+    def _spy(loader, max_batches=0):
+        seen.append(True)
+        return real_eval(loader, 1)
+
+    trainer.evaluate = _spy
+
+    with caplog.at_level(logging.INFO):
+        trainer._run_training_loop(
+            tr_loader, total_steps=4, warmup_steps=1, lr=1e-4,
+            eval_steps=2, save_steps=100, val_dataloader=va_loader)
+
+    assert len(seen) >= 2, f'eval_steps=2 / 4 步应触发 2 次验证，实际 {len(seen)}'
+    trainer._join_save_thread()

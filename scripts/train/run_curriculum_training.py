@@ -302,9 +302,23 @@ def main():
         unknown = [k for k in t_override if not hasattr(train_config, k)]
         if unknown:
             parser.error(f'--train-override 含未知 TrainingConfig 字段: {unknown}')
+        # v0.4.5-fix9: 多阶段模式下 _train_multiphase 读的是 **PhaseConfig**
+        # 的 eval_steps / save_steps / max_eval_batches，不是 TrainingConfig
+        # 的同名字段。以前 `--train-override '{"eval_steps": 100}'` 只改了
+        # TrainingConfig，phase 仍用默认 1000 —— 实测 300 步训练里验证集
+        # loss 一次都没打印。这里把这三个键同步进每个 phase。
+        _PHASE_INHERITED = ('eval_steps', 'save_steps', 'max_eval_batches')
         for k, v in t_override.items():
             setattr(train_config, k, v)
+        for _ph in train_config.phases:
+            for _k in _PHASE_INHERITED:
+                if _k in t_override:
+                    setattr(_ph, _k, t_override[_k])
         logger.info(f'TrainingConfig 覆盖: {t_override}')
+        _phase_override = {k: v for k, v in t_override.items()
+                           if k in _PHASE_INHERITED}
+        if _phase_override:
+            logger.info(f'PhaseConfig 同步覆盖: {_phase_override}')
     if args.dpo_enabled:
         logger.info('DPO 自动微调: 启用 (间隔=%d步, 最少=%d条目)',
                     args.dpo_interval, args.dpo_min_entries)
