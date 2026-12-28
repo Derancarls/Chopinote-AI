@@ -82,9 +82,11 @@ trials:
   # ── 课程学习 ────────────────────────────────────────────────
   - id: single_phase
     tier: proxy-s
-    desc: 不分阶段，直接全量 token 训练（跳过 MIDI 预训练）
-    train: {total_steps: 40000}
-    expect: 与两阶段等步数对比，验证课程学习的价值
+    desc: 不分阶段，直接全量 token 训练（跳过 MIDI 预训练），总训练步数与 baseline 一致
+    # 必须显式声明 phase_mode: single —— 否则会继承 curriculum 的默认值，
+    # 40000 步被拆成 pretrain/finetune 两阶段，策略与预算同时变化（混淆）。
+    train: {phase_mode: single, total_steps: 20000}
+    expect: 与 baseline 等步数对比，在总预算相同的前提下验证课程学习的价值
     promote_to: proxy-l
 
   - id: longer_schedule

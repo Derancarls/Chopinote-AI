@@ -1,11 +1,15 @@
-"""Chopinote Bench L3 违规计数回归测试（v0.4.4-fix17）。
+"""Chopinote Bench L3 违规计数回归测试（v0.4.4-fix17 / v0.4.6）。
 
-修复前：``check_parallel_fifths_score`` / ``check_parallel_octaves_score``
-每对声部找到**第一处**违规就 ``break``，计数上限等于声部对数。再除以
-``total_bars`` 归一化成 ``per_100_bars`` 后，32 小节全平行五度与只有 1 处
-违规得到同样的分数 —— 评分无法区分「偶发违规」与「全程平行五度」。
+v0.4.4-fix17：旧实现每对声部找到**第一处**违规就 ``break``，计数上限等于
+声部对数。再除以 ``total_bars`` 归一化成 ``per_100_bars`` 后，32 小节全平行
+五度与只有 1 处违规得到同样的分数 —— 评分无法区分「偶发违规」与「全程平行
+五度」。修复后逐小节计数，违规数与实际违规小节数一致。
 
-修复后逐小节计数，违规数与实际违规小节数一致。
+v0.4.6：平行五度/八度的定义改为**事件级声部进行** —— 只有两个声部都移动
+且同向、前后音程都是纯五/八度才算平行。**持续保持**（两声部都不动）、
+斜向（一声部不动）、反向进行不再计入。下面的 ``_parallel_score`` fixture
+因此必须让两个声部真正移动（每小节同向上行），而不是保持固定音高 ——
+旧 fixture 是「静态持续五度」，在正确语义下应当 0 违规。
 """
 
 import pytest
@@ -24,11 +28,26 @@ def _note(pitch, voice, onset=0.0, duration=4.0):
                 is_tie_start=False, is_tie_stop=False)
 
 
-def _parallel_score(n_bars, interval=7):
-    """构造 n_bars 小节，每小节两个声部都保持固定音程（五度=7，八度=0）。
+def _parallel_score(n_bars, interval=7, step=1):
+    """构造 n_bars 小节真正做同向平行进行的乐谱。
 
-    voice 1 = 低音，voice 2 = 高音，音程恒定 → 相邻小节都是平行音程。
+    voice 1 = 低音，voice 2 = 高音，每小节两个声部都上行 ``step`` 半音，
+    音程保持恒定（五度=7，八度=0 mod 12）→ 相邻小节之间是真正的平行进行。
+    所有音符都是每小节持续整小节的长音（duration=4.0，拍容量 4.0）。
     """
+    measures = []
+    for i in range(n_bars):
+        low = 48 + i * step
+        high = low + interval + (12 if interval == 0 else 0)
+        measures.append(Measure(
+            number=i + 1, time_signature=(4, 4), key_signature='C_major',
+            key_fifths=0, mode='major',
+            notes=[_note(low, voice=1), _note(high, voice=2)]))
+    return Score(measures=measures)
+
+
+def _static_score(n_bars, interval=7):
+    """两声部整首都保持不动（持续五度/八度）→ 按正确语义 0 违规。"""
     measures = []
     for i in range(n_bars):
         low = 48

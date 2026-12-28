@@ -563,20 +563,20 @@ def main():
             "attention/voice-bias 语义运行，旧权重不匹配的参数会被跳过")
 
     # 策略模型 + 参考模型（初始同权重）
+    # v0.4.6: 与 Trainer / CLI 共用词表语义校验与迁移逻辑。
+    from chopinote_model.checkpoint import load_model_state_with_tokenizer
     model = MusicTransformer(config)
-    state_dict = ckpt['model_state_dict']
     model_state = model.state_dict()
-    loaded = 0
-    skipped = []
-    for k, v in state_dict.items():
-        if k in model_state and v.shape == model_state[k].shape:
-            model_state[k] = v
-            loaded += 1
-        else:
-            skipped.append(k)
+    try:
+        info = load_model_state_with_tokenizer(
+            model_state, ckpt, REMITokenizer(), log=logger)
+    except RuntimeError as e:
+        logger.error("checkpoint 拒绝加载: %s", e)
+        sys.exit(1)
     model.load_state_dict(model_state)
-    if skipped:
-        logger.warning("跳过了 %d 个 shape 不匹配的参数: %s", len(skipped), skipped[:5])
+    if info['skipped']:
+        logger.warning("跳过了 %d 个 shape 不匹配的参数: %s",
+                       len(info['skipped']), info['skipped'][:5])
     model = model.to(device, dtype=torch.bfloat16)
 
     ref_model = MusicTransformer(config)

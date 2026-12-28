@@ -197,14 +197,44 @@ def test_unknown_vocab_rejects_unsafe_migration(tmp_path):
         dst.load_checkpoint(str(path))
 
 
-def test_unknown_vocab_same_shape_allowed(tmp_path):
-    """无 token 映射但形状相同，仍允许按行加载（兼容旧 checkpoint）。"""
+def test_unknown_vocab_same_shape_requires_opt_in(tmp_path):
+    """v0.4.6: 无 token 映射即使形状相同也默认拒绝加载。
+
+    旧行为「形状相同就静默按行加载」无法验证 Token ID 语义（同一词表规模
+    但 token 顺序不同时完全静默错配）。现在必须显式 opt-in 危险兼容模式
+    （allow_legacy_tokenizer=True 或环境变量
+    CHOPINOTE_ALLOW_LEGACY_TOKENIZER_MISMATCH=1）才按行加载。
+    """
     src = _trainer(tmp_path / 'a', vocab_size=64)
     path = _save_ckpt(tmp_path / 'no_vocab_same.pt', src, vocab=None)
 
     dst = _trainer(tmp_path / 'b', vocab_size=64)
-    dst.load_checkpoint(str(path))       # 不得抛错
-    assert torch.allclose(dst.model.token_embedding.weight,
+    with pytest.raises(RuntimeError, match='拒绝加载'):
+        dst.load_checkpoint(str(path))
+
+    # 显式 opt-in：形状相同才允许按行兼容，权重与旧 checkpoint 一致
+    dst2 = _trainer(tmp_path / 'c', vocab_size=64)
+    dst2.load_checkpoint(str(path), allow_legacy_tokenizer=True)
+    assert dst2._tokenizer_migration_report['legacy_opt_in'] is True
+    assert torch.allclose(dst2.model.token_embedding.weight,
+                          src.model.token_embedding.weight)
+
+    # 环境变量 opt-in 同样生效
+    dst3 = _trainer(tmp_path / 'd', vocab_size=64)
+    old_env = __import__('os').environ.get(
+        'CHOPINOTE_ALLOW_LEGACY_TOKENIZER_MISMATCH')
+    __import__('os').environ['CHOPINOTE_ALLOW_LEGACY_TOKENIZER_MISMATCH'] = '1'
+    try:
+        dst3.load_checkpoint(str(path))
+    finally:
+        if old_env is None:
+            __import__('os').environ.pop(
+                'CHOPINOTE_ALLOW_LEGACY_TOKENIZER_MISMATCH', None)
+        else:
+            __import__('os').environ[
+                'CHOPINOTE_ALLOW_LEGACY_TOKENIZER_MISMATCH'] = old_env
+    assert dst3._tokenizer_migration_report['legacy_opt_in'] is True
+    assert torch.allclose(dst3.model.token_embedding.weight,
                           src.model.token_embedding.weight)
 
 

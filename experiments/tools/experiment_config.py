@@ -65,6 +65,9 @@ DEFAULT_DATA: dict[str, Any] = {
     'benchmark_synthetic_seeds': 4,
     'benchmark_seed': 'chopinote-exp',
     'eval_after_train': True,
+    # development: 开发/调试可用 synthetic、少量 seed，结果不能作为论文正式证据
+    # smoke: 冒烟验证；research: 正式研究，要求真实 benchmark 快照 + 参考语料
+    'run_mode': 'development',
 }
 
 DEFAULT_GEN: dict[str, Any] = {

@@ -376,6 +376,8 @@ def main():
                 'model_scale': args.model_scale,
                 'seed': args.seed,
                 'experiment_id': args.experiment_id or '',
+                # v0.4.6: 声明使用的 phase 模式（供归档核对「声明 vs 实际执行」）
+                'claimed_phase_mode': args.phase_mode,
                 'cli': {k: v for k, v in vars(args).items()},
             }
             _p = Path(args.effective_config_out)

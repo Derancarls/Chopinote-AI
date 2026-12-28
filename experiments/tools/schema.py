@@ -100,6 +100,9 @@ DATA_FIELDS = (
     'benchmark_use_judge', 'benchmark_reference_manifest', 'benchmark_reference_corpus',
     'benchmark_synthetic_seeds',  # synthetic 模式：合成 seed 数量
     'benchmark_seed',          # synthetic 模式的合成种子
+    # 运行模式：development（默认，允许 synthetic/少量 seed）/ smoke /
+    # research（正式研究：必须真实 benchmark 快照 + 参考语料）
+    'run_mode',
 )
 
 # 顶层 / baseline 可选的其他设置。
@@ -111,6 +114,7 @@ OPTION_FIELDS = (
 
 PHASE_MODES = ('curriculum', 'single')
 BENCHMARK_MODES = ('off', 'snapshot', 'synthetic')
+RUN_MODES = ('development', 'smoke', 'research')
 
 
 class SchemaError(ValueError):
@@ -232,6 +236,20 @@ def load_suite(path: str | Path) -> Suite:
         if bm == 'synthetic' and not d.get('benchmark_synthetic_seeds'):
             raise SchemaError(
                 f'{where}: benchmark_mode=synthetic 需要 benchmark_synthetic_seeds')
+        rm = d.get('run_mode')
+        if rm is not None and rm not in RUN_MODES:
+            raise SchemaError(
+                f'{where}: run_mode={rm!r} 不在 {RUN_MODES}')
+        if rm == 'research':
+            if bm == 'synthetic':
+                raise SchemaError(
+                    f'{where}: run_mode=research 不允许 benchmark_mode=synthetic'
+                    '（合成 benchmark 只能用于开发/冒烟）')
+            if not (d.get('benchmark_reference_manifest')
+                    or d.get('benchmark_reference_corpus')):
+                raise SchemaError(
+                    f'{where}: run_mode=research 需要指定参考语料'
+                    '（benchmark_reference_manifest 或 benchmark_reference_corpus）')
 
     if 'repeat_seeds' in baseline:
         _check_seeds(f'{path}: baseline', baseline['repeat_seeds'])

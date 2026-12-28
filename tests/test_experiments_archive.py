@@ -769,40 +769,116 @@ def test_evidence_supported_requires_real_artifacts(tmp_path):
     assert any('analysis' in e for e in errs)
 
 
+def _write_evidence_artifacts(run_dir: Path, exp_id: str,
+                              *, metric: str = 'eval_score_mean',
+                              score: float | None = 0.61) -> dict:
+    """在 run 目录内写入真实的证据链产物（v0.4.6 严格校验用）。
+
+    返回 claim 中应引用的路径（相对 run 目录名或绝对路径均可）。
+    """
+    (run_dir / 'checkpoints').mkdir(parents=True, exist_ok=True)
+    (run_dir / 'checkpoints' / 'best.pt').write_text('{"step": 1, "x": 1}',
+                                                     encoding='utf-8')
+    # evidence validator 要求 research 模式 + formal_research
+    mp = run_dir / 'manifest.json'
+    if mp.is_file():
+        m = json.loads(mp.read_text(encoding='utf-8'))
+        m['run_mode'] = 'research'
+        m['formal_research'] = True
+        m['checkpoint'] = 'checkpoints/best.pt'
+        m['benchmark_version'] = 'v1.1'
+        m['metrics_version'] = '6'
+        mp.write_text(json.dumps(m), encoding='utf-8')
+    # 真实 eval_metrics.jsonl（metric 的原始来源）
+    lines = [json.dumps({
+        'experiment_id': exp_id, 'seed': 42, 'seed_id': 's',
+        'sample_index': i, 'temperature': 1.0,
+        'score': score if score is not None else None,
+        'error': None, 'novelty': 0.1, 'diversity': 0.2,
+    }) for i in range(2)]
+    (run_dir / 'eval_metrics.jsonl').write_text('\n'.join(lines) + '\n',
+                                                encoding='utf-8')
+    # 有效 benchmark report（归属该实验）
+    report = {
+        'meta': {
+            'benchmark_version': 'v1.1',
+            'metrics_version': '6',
+            'seeds_snapshot': 'abc',
+            'selection_salt': f'{exp_id}-seed42',
+            'submission': {'model': f'chopinote proxy-s {exp_id}',
+                           'checkpoint': 'checkpoints/best.pt',
+                           'code_commit': None, 'sample_config': {}},
+        },
+        'counts': {'n_expected': 4, 'n_legal': 4, 'failure_rate': 0.0},
+        'L1_legality': {'available': True, 'pass_rate': 1.0},
+        'L2_distribution': {}, 'L3_theory': {}, 'L4_continuation': {},
+        'L5_judge': {},
+    }
+    rep_path = run_dir / 'benchmark_report.json'
+    rep_path.write_text(json.dumps(report, ensure_ascii=False), encoding='utf-8')
+    # 有效 MusicXML（score-partwise + part + measure + note）
+    xml = ('<?xml version="1.0"?><score-partwise version="4.0">'
+           '<part id="P1"><measure number="1">'
+           '<note><pitch><step>C</step><octave>4</octave></pitch>'
+           '<duration>4</duration></note>'
+           '<note><pitch><step>D</step><octave>4</octave></pitch>'
+           '<duration>4</duration></note></measure></part></score-partwise>')
+    (run_dir / 'generated_scores').mkdir(parents=True, exist_ok=True)
+    work_path = run_dir / 'generated_scores' / 's0.musicxml'
+    work_path.write_text(xml, encoding='utf-8')
+    an_path = run_dir / 'analysis' / 'analysis.json'
+    an_path.parent.mkdir(parents=True, exist_ok=True)
+    an_path.write_text(json.dumps({
+        'experiment_id': exp_id,
+        'voice_independence': {'available': True,
+                               'mean_by_voice': {'0': 0.5}},
+        'theory': {'available': True, 'mean_score': 0.4},
+    }), encoding='utf-8')
+    return {'report': rep_path, 'work': work_path, 'analysis': an_path}
+
+
+def _supported_claim(exp_id: str, artifacts: dict, *,
+                     metric: str = 'eval_score_mean',
+                     exp_ids: list[str] | None = None,
+                     reports: list[str] | None = None,
+                     works: list[str] | None = None,
+                     analysis: str | None = None,
+                     support: str = 'supported',
+                     hashes: dict | None = None) -> dict:
+    claim = {
+        'claim_id': 'RQ1-C1', 'claim': 'c', 'rq': 'RQ1',
+        'experiment_ids': exp_ids if exp_ids is not None else [exp_id],
+        'metric': metric,
+        'analysis': analysis if analysis is not None else str(artifacts['analysis']),
+        'benchmark_reports': (reports if reports is not None
+                              else [str(artifacts['report'])]),
+        'generated_works': (works if works is not None
+                            else [str(artifacts['work'])]),
+        'support': support,
+    }
+    if hashes:
+        claim['evidence_hashes'] = hashes
+    return claim
+
+
 def test_evidence_supported_with_completed_run_and_files(tmp_path):
     import evidence
     runs = tmp_path / 'runs'
-    _make_run(runs, 'exp1', suite='s', trial='t', seed=42, status='completed')
-    (tmp_path / 'rep.json').write_text('{}')
-    (tmp_path / 'w.musicxml').write_text('<score/>')
-    (tmp_path / 'an.json').write_text('{}')
-    reg = _reg([{
-        'claim_id': 'RQ1-C1', 'claim': 'c', 'rq': 'RQ1',
-        'experiment_ids': ['exp1'], 'metric': 'eval_score_mean',
-        'analysis': str(tmp_path / 'an.json'),
-        'benchmark_reports': [str(tmp_path / 'rep.json')],
-        'generated_works': [str(tmp_path / 'w.musicxml')],
-        'support': 'supported',
-    }])
-    assert evidence.validate_registry(reg, runs_dir=runs) == []
+    run = _make_run(runs, 'exp1', suite='s', trial='t', seed=42,
+                    status='completed', eval_scores=[0.61, 0.62])
+    art = _write_evidence_artifacts(run, 'exp1')
+    claim = _supported_claim('exp1', art)
+    assert evidence.validate_registry(_reg([claim]), runs_dir=runs) == []
 
 
 def test_evidence_failed_run_cannot_support_claim(tmp_path):
     import evidence
     runs = tmp_path / 'runs'
-    _make_run(runs, 'exp1', suite='s', trial='t', seed=42, status='failed')
-    (tmp_path / 'rep.json').write_text('{}')
-    (tmp_path / 'w.musicxml').write_text('<score/>')
-    (tmp_path / 'an.json').write_text('{}')
-    reg = _reg([{
-        'claim_id': 'RQ1-C1', 'claim': 'c', 'rq': 'RQ1',
-        'experiment_ids': ['exp1'], 'metric': 'eval_score_mean',
-        'analysis': str(tmp_path / 'an.json'),
-        'benchmark_reports': [str(tmp_path / 'rep.json')],
-        'generated_works': [str(tmp_path / 'w.musicxml')],
-        'support': 'supported',
-    }])
-    errs = evidence.validate_registry(reg, runs_dir=runs)
+    run = _make_run(runs, 'exp1', suite='s', trial='t', seed=42,
+                    status='failed', eval_scores=[0.61, 0.62])
+    art = _write_evidence_artifacts(run, 'exp1')
+    claim = _supported_claim('exp1', art)
+    errs = evidence.validate_registry(_reg([claim]), runs_dir=runs)
     assert any('不是 completed' in e for e in errs)
 
 

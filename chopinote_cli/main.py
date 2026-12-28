@@ -25,7 +25,10 @@ if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
 from chopinote_model.config import ModelConfig
-from chopinote_model.checkpoint import load_checkpoint
+from chopinote_model.checkpoint import (
+    load_checkpoint,
+    load_model_state_with_tokenizer,
+)
 from chopinote_model.model import MusicTransformer
 from chopinote_model.generate import GenerationParams
 from chopinote_dataset.tokenizer import (
@@ -106,40 +109,37 @@ def load_model(checkpoint_path: str, device: torch.device, infer_cfg=None):
     else:
         config = ModelConfig()
 
-    # v0.4.5-fix8: 词表语义校验 —— checkpoint 记录的 id→token 映射若与当前
-    # tokenizer 不一致，推理时生成的 token 会按错误语义解码（shape 恰好相同
-    # 时完全静默）。这里显式告警；只有哈希不一致才提示。
-    _ckpt_fp = ckpt.get('tokenizer_fingerprint')
-    if isinstance(_ckpt_fp, dict) and _ckpt_fp.get('vocab_hash'):
-        try:
-            _cur_hash = REMITokenizer().vocab_hash()
-        except Exception:  # noqa: BLE001
-            _cur_hash = None
-        if _cur_hash and _ckpt_fp['vocab_hash'] != _cur_hash:
-            print('      [!] checkpoint 的 tokenizer 词表与当前不一致 '
-                  f"(ckpt {_ckpt_fp['vocab_hash']} vs 当前 {_cur_hash})，"
-                  '推理结果的 token 语义可能错位')
-
+    # v0.4.6: 词表语义校验与迁移 —— 推理必须用与训练一致的 token 语义。
+    # embedding / lm_head / mtp_heads 按 token 名迁移；checkpoint 缺少可验证
+    # 的 tokenizer 映射（legacy）时默认拒绝加载，不再只打印告警后继续。
+    tokenizer_for_load = REMITokenizer()
     model = MusicTransformer(config)
-    state_dict = ckpt['model_state_dict']
     model_state = model.state_dict()
 
-    # 只加载 shape 完全匹配的参数
-    loaded = 0
-    skipped = []
-    missing = sorted(set(model_state) - set(state_dict))
-    for k, v in state_dict.items():
-        if k in model_state and v.shape == model_state[k].shape:
-            model_state[k] = v
-            loaded += 1
-        else:
-            skipped.append(
-                f'{k}: ckpt {tuple(v.shape)} vs model '
-                f'{tuple(model_state[k].shape) if k in model_state else "N/A"}'
-            )
-
+    try:
+        loaded_state = load_model_state_with_tokenizer(
+            model_state, ckpt, tokenizer_for_load, log=None)
+    except RuntimeError as e:
+        print(f'  [X] checkpoint 拒绝加载: {e}')
+        sys.exit(1)
+    tok_rep = loaded_state['tokenizer']
     model.load_state_dict(model_state)
 
+    if tok_rep.get('status') in ('new', 'old'):
+        if tok_rep.get('kind') == 'reorder':
+            print('      [i] checkpoint 的 tokenizer 词表顺序与当前不同，'
+                  '已按 token 名迁移词表权重（embedding / lm_head / mtp）')
+        elif tok_rep.get('kind') == 'append':
+            print('      [i] checkpoint 的 tokenizer 词表是当前词表的前缀，'
+                  '已按 ID 语义迁移旧行；新增 token 行保持新初始化')
+    elif tok_rep.get('status') == 'legacy' and tok_rep.get('legacy_opt_in'):
+        print(f'      [!] 危险兼容模式: checkpoint 无可验证 tokenizer 语义，'
+              f'已按行号直接复制词表权重（{tok_rep.get("detail")}）。'
+              '若该 checkpoint 与当前 tokenizer 的 ID 映射不一致，'
+              '推理结果的 token 语义会错位。')
+
+    skipped = loaded_state['skipped']
+    missing = loaded_state['missing']
     if skipped:
         print(f'      [!] 跳过了 {len(skipped)} 个 shape 不匹配的参数:')
         for s in skipped[:5]:

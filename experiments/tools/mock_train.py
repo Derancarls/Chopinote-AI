@@ -67,57 +67,70 @@ def main() -> int:
           f'experiment_id={args.experiment_id} resume_from={start_step}',
           flush=True)
 
-    phase = 'pretrain' if args.phase_mode != 'single' else 'finetune'
+    if args.phase_mode == 'single':
+        phase_plan = [('finetune', int(args.phase1_steps))]
+    else:
+        phase_plan = [('pretrain', int(args.phase1_steps)),
+                      ('finetune', int(args.phase2_steps))]
     written = 0
-    for i in range(1, steps + 1):
-        gstep = start_step + i
-        if sleep_s:
-            time.sleep(sleep_s)
-        metrics = {
-            'train_loss': round(3.0 - 0.01 * gstep, 6),
-            'token_loss': round(2.95 - 0.01 * gstep, 6),
-            'validation_loss': 'not_applicable',
-            'section_loss': 'not_applicable',
-            'key_loss': 'not_applicable',
-            'ssf_reconstruction_loss': 'not_applicable',
-            'mtp_loss': 'not_applicable',
-            'cadence_contrastive_loss': 'not_applicable',
-            'z_loss': 'not_applicable',
-            'learning_rate': 3e-4,
-            'grad_norm': 1.25,
-            'throughput_tokens_per_sec': 1234.5,
-            'gpu_memory_allocated_mb': 'not_applicable',
-            'gpu_memory_reserved_mb': 'not_applicable',
-            'step_time_sec': 0.05,
-            'effective_batch_size': 16,
-        }
-        if metrics_path:
-            rec = {
-                'experiment_id': args.experiment_id,
-                'global_step': gstep,
-                'phase': phase,
-                'timestamp': _now(),
-                'record_type': 'train',
-                'metrics': metrics,
+    phase_steps_this_run: dict[str, int] = {}
+    executed_phases: list[str] = []
+    phase = phase_plan[-1][0]
+    for phase, phase_steps in phase_plan:
+        executed_phases.append(phase)
+        phase_steps_this_run[phase] = 0
+        for j in range(1, phase_steps + 1):
+            written += 1
+            gstep = start_step + written
+            if sleep_s:
+                time.sleep(sleep_s)
+            metrics = {
+                'train_loss': round(3.0 - 0.01 * gstep, 6),
+                'token_loss': round(2.95 - 0.01 * gstep, 6),
+                'validation_loss': 'not_applicable',
+                'section_loss': 'not_applicable',
+                'key_loss': 'not_applicable',
+                'ssf_reconstruction_loss': 'not_applicable',
+                'mtp_loss': 'not_applicable',
+                'cadence_contrastive_loss': 'not_applicable',
+                'z_loss': 'not_applicable',
+                'learning_rate': 3e-4,
+                'grad_norm': 1.25,
+                'throughput_tokens_per_sec': 1234.5,
+                'gpu_memory_allocated_mb': 'not_applicable',
+                'gpu_memory_reserved_mb': 'not_applicable',
+                'step_time_sec': 0.05,
+                'effective_batch_size': 16,
             }
-            with open(metrics_path, 'a', encoding='utf-8') as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + '\n')
-        if i % 2 == 0:
-            with open(metrics_path, 'a', encoding='utf-8') as f:
-                f.write(json.dumps({
+            phase_steps_this_run[phase] = j
+            if metrics_path:
+                rec = {
                     'experiment_id': args.experiment_id,
                     'global_step': gstep,
                     'phase': phase,
                     'timestamp': _now(),
-                    'record_type': 'validation',
-                    'metrics': {'validation_loss': round(2.8 - 0.01 * gstep, 6)},
-                }, ensure_ascii=False) + '\n')
-        written += 1
-        print(f'[mock_train] step {gstep}/{steps} loss={metrics["train_loss"]}',
-              flush=True)
-        if fail_after and written >= fail_after:
-            print('[mock_train] simulated crash', file=sys.stderr, flush=True)
-            return fail_exit or 3
+                    'record_type': 'train',
+                    'phase_local_step': j,
+                    'metrics': metrics,
+                }
+                with open(metrics_path, 'a', encoding='utf-8') as f:
+                    f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+            if j % 2 == 0:
+                with open(metrics_path, 'a', encoding='utf-8') as f:
+                    f.write(json.dumps({
+                        'experiment_id': args.experiment_id,
+                        'global_step': gstep,
+                        'phase': phase,
+                        'timestamp': _now(),
+                        'record_type': 'validation',
+                        'phase_local_step': j,
+                        'metrics': {'validation_loss': round(2.8 - 0.01 * gstep, 6)},
+                    }, ensure_ascii=False) + '\n')
+            print(f'[mock_train] [{phase}] step {gstep}/{steps} '
+                  f'loss={metrics["train_loss"]}', flush=True)
+            if fail_after and written >= fail_after:
+                print('[mock_train] simulated crash', file=sys.stderr, flush=True)
+                return fail_exit or 3
 
     ckpt = {
         'step': start_step + steps,
@@ -127,8 +140,11 @@ def main() -> int:
         'loss': 2.5,
         'config': {'d_model': 64},
         'phase_name': phase,
-        'phase_local_step': steps,
-        'completed_phases': [phase],
+        'phase_local_step': phase_steps_this_run.get(phase, 0),
+        'completed_phases': list(executed_phases),
+        'executed_phases': list(executed_phases),
+        'phase_steps_executed': dict(phase_steps_this_run),
+        'phase_steps_this_run': dict(phase_steps_this_run),
         'experiment_id': args.experiment_id,
         'rng_state': None,
     }
@@ -151,6 +167,13 @@ def main() -> int:
         p.write_text(json.dumps({
             'model': {'d_model': 64},
             'train': {'total_steps': steps},
+            'phases': [
+                {'name': name, 'total_steps': n}
+                for name, n in phase_plan
+            ],
+            'claimed_phase_mode': args.phase_mode,
+            'executed_phases': list(executed_phases),
+            'phase_steps_executed': dict(phase_steps_this_run),
             'seed': args.seed,
             'experiment_id': args.experiment_id,
             'mock': True,

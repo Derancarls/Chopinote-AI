@@ -35,7 +35,10 @@ jobs:
       # in experiments/tools/mock_train.py), no torch / music21 needed.
       - name: Experiment infrastructure tests (pure Python)
         run: |
-          python -m pytest tests/test_experiments_archive.py tests/test_experiments_run.py -q
+          python -m pytest tests/test_experiments_archive.py tests/test_experiments_run.py \
+            tests/test_v046_evidence_chain.py tests/test_v046_dataset_fingerprint.py \
+            tests/test_v046_phase_provenance.py tests/test_v046_run_status_modes.py \
+            tests/test_v046_summarize_paired.py tests/test_v046_paper_figures_metrics.py -q
       # Chopinote Bench pure-Python tests: no music21 / numpy needed, so they
       # also run on the bare-Python contracts job (seeds/protocol/report/judge
       # logic is where silent scoring bugs would hide).
@@ -45,7 +48,8 @@ jobs:
             tests/test_bench_report.py tests/test_bench_judge.py \
             tests/test_bench_selfcontained.py tests/test_bench_metrics.py \
             tests/test_bench_theory_layer.py tests/test_bench_theory_anchors.py \
-            tests/test_bench_judge_debate.py tests/test_bench_audit.py -q
+            tests/test_bench_judge_debate.py tests/test_bench_audit.py \
+            tests/test_bench_violation_counting.py tests/test_v046_legality.py -q
 
   # Full suite. CUDA-gated tests skip themselves; nothing here needs a GPU.
   full:

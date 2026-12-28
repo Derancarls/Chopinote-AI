@@ -473,13 +473,29 @@ def main():
         cfg.use_voice_bias = False
         logger.warning(
             'legacy checkpoint: disable new attention/voice-bias inference semantics')
+    # v0.4.6: 词表语义校验/迁移与 Trainer 共用同一口径（按 token 名迁移；
+    # 缺少可验证 tokenizer 映射的 legacy checkpoint 默认拒绝加载）。
+    from chopinote_model.checkpoint import load_model_state_with_tokenizer
+    _tk = REMITokenizer()
+
+    def _load_state(model_obj):
+        model_state = model_obj.state_dict()
+        try:
+            info = load_model_state_with_tokenizer(
+                model_state, ckpt, _tk, log=logger)
+        except RuntimeError as e:
+            parser.error(f'checkpoint 拒绝加载: {e}')
+        model_obj.load_state_dict(model_state)
+        if info['skipped']:
+            logger.warning('checkpoint 跳过 %d 个 shape 不匹配参数: %s',
+                           len(info['skipped']), info['skipped'][:8])
+        if info['missing']:
+            logger.warning('checkpoint 缺失 %d 个参数: %s',
+                           len(info['missing']), info['missing'][:8])
+        return info
+
     model = MusicTransformer(cfg)
-    missing, unexpected = model.load_state_dict(
-        ckpt['model_state_dict'], strict=False)
-    if missing:
-        logger.warning('checkpoint 缺失 %d 个参数: %s', len(missing), missing[:8])
-    if unexpected:
-        logger.warning('checkpoint 多出 %d 个参数: %s', len(unexpected), unexpected[:8])
+    _load_state(model)
 
     if config_override:
         unknown = [k for k in config_override if not hasattr(cfg, k)]
@@ -492,13 +508,12 @@ def main():
         # 只改 cfg 再 load_state_dict(strict=False) 会静默留下随机初始化的
         # embedding，消融结果变成噪声。
         model = MusicTransformer(cfg)
-        missing, unexpected = model.load_state_dict(
-            ckpt['model_state_dict'], strict=False)
-        if missing:
+        info = _load_state(model)
+        if info['missing']:
             logger.error(
                 '覆盖后 checkpoint 缺失 %d 个参数（如 %s）：这些参数保持随机'
                 '初始化，消融结果不可信。架构 flag 的消融必须重训。',
-                len(missing), missing[:5])
+                len(info['missing']), info['missing'][:5])
             if any(k in config_override for k in (
                     'use_ssf', 'use_section_attention', 'use_voice_identity',
                     'use_voice_bias', 'use_voice_count', 'use_figuration',

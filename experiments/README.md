@@ -93,8 +93,11 @@ end_time, gpu_model, cuda_version, pytorch_version, python_version`。
 不是仅 CLI 参数。
 
 `status.json` 支持 `created / pending / running / completed / failed /
-interrupted / cancelled`；失败训练绝不会记成 completed，退出 0 但没产出
-checkpoint 也算失败。
+interrupted / cancelled / completed_with_warnings / incomplete`（v0.4.6）。
+失败训练绝不会记成 completed；退出 0 但没产出 checkpoint 记为 `incomplete`；
+训练成功但 eval/analysis/benchmark 次要阶段失败记为 `completed_with_warnings`
+（默认退出码 1，`--accept-partial` 才接受为 0，状态不伪装）；每个阶段的
+`status / reason / exit_code` 保留在 `status.json["stages"]`。
 
 ## 三档成本（+ cpu-tiny）
 
@@ -156,16 +159,46 @@ model override。
 - **失败/中断的 run 不计入均值，绝不当 0 分**；缺失指标单独计数。
 - 样本量不足（n<2）标 `exploratory=true`，`significance_claim=none`，
   只给方向，不宣称统计显著。
+- **配对统计（v0.4.6）**：baseline 与 trial 共享 repeat_seeds 时按 seed 配对
+  （`analysis_mode='paired'`），delta 为配对均值差，CI 为 paired bootstrap，
+  p 值为配对 sign-flip 置换检验；seed 集合不相交时退回非配对分析并明文标注
+  `analysis_mode='unpaired'`。输出每个 seed 的 baseline/trial/delta、效应量
+  （Hedges' g / Cohen's dz）、`low_power`（n<5）、`statistical_limitations`。
+- 重复 seed（同一 seed 多个有效 run）会从配对中剔除并记录；缺失 seed 只在
+  交集上计算；失败/非 completed 记 `n_failed`，不当 0。
+- `formal_research` 仅在全部 run 为 `run_mode=research` 且无 partial run 时为
+  True；否则报告给出「不能作为论文正式证据」警告。
+- `--accept-partial` 显式接受 `completed_with_warnings` 的 run（`includes_partial`）。
 
 ## Benchmark 接入
 
-训练完成后 `run.py` 自动接 Chopinote Bench（不改任何指标定义）：
+训练完成后 `run.py` 自动接 Chopinote Bench（v0.4.6 指标版本 `METRICS_VERSION="6"`，
+L1 新增 note_density / valid_bar_ratio / empty_span 判据，L3 平行五/八度改为
+事件级声部运动判定；历史 `metrics_version="5"` 的报告与新版本不可直接比较，
+需要跨版本比较时应以新版本对同一 checkpoint 重新评测）：
 
 - `benchmark_mode: synthetic`：用规则合成 seed 库 + 快照（无公开资产时可用）
 - `benchmark_mode: snapshot`：用 `benchmark_snapshot` 指向的已有快照
 - `benchmark_mode: 'off'` 或 `--no-benchmark`：跳过
 - 缺资产（快照缺失/合成失败/生成失败）→ `benchmark_status.json` 记
-  `unavailable` / `failed` + 原因，**不生成虚构报告**。
+  `unavailable` / `failed` + 原因，**不生成虚构报告**；此时 overall status
+  为 `completed_with_warnings`（research 模式下为 `incomplete`）。
+
+## 运行模式与数据指纹（v0.4.6）
+
+`data.run_mode` ∈ `development`（默认）/ `smoke` / `research`：
+- development/smoke 可用 synthetic benchmark 与少量 seed，但 manifest 标
+  `formal_research=false`，**不能作为论文证据**；
+- research 拒绝 synthetic benchmark、必须指定参考语料
+  （`benchmark_reference_manifest` / `benchmark_reference_corpus`），执行前
+  检查 snapshot 真实可用；缺任一条件 → 退出码 2，不创建 run 目录。
+
+`dataset_fingerprint` 不再只看目录元数据（v0.4.6）：
+- split 列表按内容 sha256；列表引用仓库外数据时记录其 sha256/size；
+- LMDB 按**逻辑条目内容**哈希（`lmdb_entries_sha256`）；lmdb 不可用时退化
+  为 stat 并标 `authoritative=False`；
+- `dataset_version`（LMDB VERSION）/ `preprocessing_version`（tokens_v0.3.4 +
+  tokenizer 指纹）/ `schema_version` 分开记录。
 
 生成的续写乐谱按 bench 协议切成 32 小节（`SEED_BARS` 之后），带调号/拍号，
 再构造提交包评测。
@@ -194,6 +227,17 @@ step_time_sec, effective_batch_size`。
   `final.pt` 始终保留）
 - 中断后 `--resume` 从最近 checkpoint 续训，checkpoint 里记录 phase 进度
   （已完成 phase 跳过，当前 phase 从断点继续，预算不翻倍）
+- v0.4.6：checkpoint 还记录**实际执行**的 `executed_phases` /
+  `phase_steps_executed` / `phase_steps_this_run`；`run.py` 从
+  `train_metrics.jsonl` 推导实际执行 phase 并与 `effective_config.json` 的
+  声明比对，不一致写入 `train_phase_mismatch`
+- v0.4.6：`verify_checkpoint` 走安全加载（`weights_only=True`）；含未信任
+  pickle 对象的 checkpoint 默认拒绝，仅在确认来源可信时显式设置
+  `CHOPINOTE_ALLOW_INSECURE_CHECKPOINT=1`
+- v0.4.6：词表语义 —— checkpoint 记录 tokenizer 词表映射与指纹；加载时
+  按 token 名迁移 `token_embedding` / `lm_head`（tied）/ `mtp_heads`；
+  legacy（无映射）默认拒绝，显式 `CHOPINOTE_ALLOW_LEGACY_TOKENIZER_MISMATCH=1`
+  或 `allow_legacy_tokenizer=True` 才按行兼容（形状不同一律拒绝）
 
 ## 端到端演示
 

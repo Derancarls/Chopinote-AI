@@ -37,17 +37,39 @@ Each claim in `registry.json` has the following fields:
 | `generated_works` | Archived generated samples backing the claim |
 | `support` | One of `supported` / `partially_supported` / `unsupported` / `not_tested` |
 
-## Validator
+## Validator (v0.4.6 — strict evidence chain)
 
 Run the validator from the repository root:
 
 ```bash
 python experiments/tools/evidence.py validate
+python experiments/tools/evidence.py hash      # print SHA-256 of evidence files
 ```
 
-The validator checks the registry for schema errors and for claims that are not
-backed by their referenced experiments and artifacts. Run it before any result
-is written into the paper.
+The validator checks the chain Claim → Experiment ID → Run Manifest →
+Checkpoint → Metric Source → Raw Benchmark Report → Generated MusicXML:
+
+- run directory exists, `manifest.json` parses and has required fields,
+  `manifest.experiment_id` matches the directory, status is `completed`
+  (`completed_with_warnings` / `incomplete` / failed are rejected);
+- the run must be `run_mode: research` with `formal_research: true`
+  (development/smoke/synthetic runs cannot support paper claims);
+- benchmark report, generated MusicXML and analysis must live **inside the
+  listed experiment's run directory** (external paths, `..` escapes and
+  symlinks pointing outside are rejected);
+- benchmark report must be a valid report (meta/counts/L1_legality, matching
+  benchmark_version/metrics_version/seeds_snapshot) and belong to the
+  experiment (`meta.submission.model` / `meta.selection_salt` carry the
+  experiment ID);
+- generated works must be real MusicXML (`score-partwise` + `part` + notes),
+  not empty files or arbitrary XML;
+- the claimed `metric` must actually exist in the raw artifacts
+  (`eval_metrics.jsonl` / `train_metrics.jsonl` / `benchmark_report.json` /
+  `analysis/analysis.json`);
+- `evidence_hashes` (optional per claim: path → sha256) is verified; a modified
+  evidence file is reported as a hash mismatch. Use `hash` to generate the map.
+
+Run it before any result is written into the paper.
 
 ## Current status
 

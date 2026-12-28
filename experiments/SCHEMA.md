@@ -121,9 +121,26 @@ samples_per_seed  temperatures
 | `benchmark_seed` | `chopinote-exp` | synthetic 模式的合成种子 |
 | `benchmark_use_judge` | `false` | 是否调 LLM 裁判（需 API key） |
 | `benchmark_reference_manifest` / `benchmark_reference_corpus` | — | 参考续写（L2/L5） |
+| `run_mode` | `development` | `development` / `smoke` / `research`（v0.4.6，见下） |
 
 > YAML 1.1 会把裸 `off` 解析成 bool；schema 会把 `false` 归一化回 `'off'`，
 > 写 `on`/`true` 会报错（请用 `synthetic`/`snapshot`）。
+
+### run_mode（v0.4.6）
+
+| 值 | 含义 | 约束 |
+|---|---|---|
+| `development`（默认） | 开发/调试；允许 synthetic、少量 seed | 不能作为论文正式证据 |
+| `smoke` | 冒烟验证；少量 seed | 不能作为论文正式证据 |
+| `research` | 正式研究 | **拒绝** `benchmark_mode: synthetic`；必须设置 `benchmark_reference_manifest` 或 `benchmark_reference_corpus`；执行前还要求 `benchmark_snapshot` 真实存在且可用 |
+
+- manifest 记录 `run_mode`、`formal_research`（仅 research + 真实快照可用 +
+  参考语料存在时为 True）、`benchmark_dataset`（版本/指纹/参考语料指纹；
+  synthetic 模式显式标 `is_synthetic=True`、`distribution_similarity_supported=False`）。
+- 没有参考语料时**不能**宣称「与完整真实数据分布相似」。
+- `evidence.py` 只接受 `run_mode=research` 且 `formal_research=True` 的 run；
+  `summarize.py` / `paper_figures.py` 对非 research run 标 `formal_research=False`
+  并给出警告。
 
 ## 校验规则
 
@@ -137,6 +154,11 @@ samples_per_seed  temperatures
    `total_steps` 必须是正整数
 8. `benchmark_mode` ∈ {`off`, `snapshot`, `synthetic`}；`snapshot` 需
    `benchmark_snapshot`，`synthetic` 需 `benchmark_synthetic_seeds`
+9. `run_mode` ∈ {`development`, `smoke`, `research`}；`research` 拒绝
+   synthetic benchmark 且必须指定参考语料（`benchmark_reference_manifest`
+   或 `benchmark_reference_corpus`）
+10. `research` 模式在 `run.py` 执行前还会检查 snapshot 真实可用；不满足时
+    退出码 2，不创建 run 目录
 
 ## 示例
 
@@ -180,6 +202,37 @@ trials:
 ## record 格式（`records/<suite>/<experiment_id>.md`）
 
 由 `run.py` 生成，每个实验一个文件（不覆盖历史）。状态图标：
-✅ completed / ❌ failed / ⚠️ interrupted / ⏳ running / ⏸ pending /
-🆕 created / 🚫 cancelled / 🔍 dry-run。示例见
-`experiments/records/<suite>/<experiment_id>.md`（运行后生成）。
+✅ completed / ⚠️ completed_with_warnings / 🟠 incomplete / ❌ failed /
+⚠️ interrupted / ⏳ running / ⏸ pending / 🆕 created / 🚫 cancelled /
+🔍 dry-run。示例见 `experiments/records/<suite>/<experiment_id>.md`（运行后生成）。
+
+### 状态语义（v0.4.6）
+
+| 状态 | 含义 | 是否有效结果 |
+|---|---|---|
+| `completed` | 全部必需阶段成功 | ✅ 默认统计采纳 |
+| `completed_with_warnings` | 训练成功，但 eval / analysis / benchmark 等次要阶段失败或不可用 | ⚠️ 需 `--accept-partial` 显式接受；状态不会伪装为 completed |
+| `incomplete` | 训练退出 0 但没有 checkpoint，或 research 模式 benchmark 未完成 | ❌ 产物不足 |
+| `failed` | 训练/评估主流程失败 | ❌ |
+| `interrupted` | 收到中断信号（SIGINT） | ❌ |
+| `cancelled` | 用户主动取消 | ❌ |
+
+- `run.py` 退出码：`completed`（或 `--dry-run`）→ 0；`completed_with_warnings`
+  默认 1，显式 `--accept-partial` 后 0（状态仍如实记录）；其他状态 1。
+- `status.json` 保留每个阶段的 `status / reason / exit_code`（`stages`）。
+- `summarize.py` 默认只统计 `completed`；`--accept-partial` 才纳入
+  `completed_with_warnings`（并标 `includes_partial`）。
+- `evidence.py` 只接受 `completed` 且 `run_mode=research` 的 run。
+
+### phase 来源追踪（v0.4.6）
+
+- `effective_config.json` 记录 `claimed_phase_mode`、`phases` 声明。
+- 归档从 `train_metrics.jsonl` 的真实记录推导 `train_phases_executed` /
+  `train_phase_steps`，并与声明对比（`train_phase_mismatch`：缺失 phase、
+  多出 phase、步数不一致）。
+- `manifest.json` 记录 `phases_declared`、`phase_mode_declared`、
+  `executed_phases`、`phase_steps_executed`、`completed_phases`。
+- `checkpoints/*.pt` 记录 `executed_phases`、`phase_steps_executed`、
+  `phase_steps_this_run`。
+- 强制要求：`single_phase` 等单阶段试验必须显式写 `phase_mode: single`，
+  否则会继承 curriculum 默认值而被拆成两阶段（策略与预算同时变化）。

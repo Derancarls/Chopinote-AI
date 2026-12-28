@@ -226,3 +226,37 @@ schema 校验、命令组装、统计逻辑都没有回归保护。
 | P1-9 | summarize 统计不成立 | 已修 | bootstrap CI / Hedges' g / 置换检验 + Holm / exploratory 标记 |
 | P1-10 | 无 experiments 测试 | 已修 | `tests/test_experiments_archive.py`、`tests/test_experiments_run.py` |
 | P2 | checkpoint 保留数硬编码、记录覆盖、AutoDL 路径、无 manifest/status | 已修 | `--keep-checkpoints`（-1=全留，best/final 始终保留）；record 按 experiment_id 命名；`final.pt`；manifest/status/environment |
+
+---
+
+## v0.4.6 专项修复记录（Research Integrity & Cross-Module Consistency）
+
+v0.4.6 修复了以下研究诚信与跨模块一致性问题（详见各源文件注释与
+`tests/test_v046_*.py`）：
+
+| # | 问题 | 修复 |
+|---|---|---|
+| 1 | `single_phase` 未声明 `phase_mode: single`，继承 curriculum 默认值被拆成两阶段（20000 步 → 两阶段，策略与预算同时变化） | `loss.yaml` 显式 `phase_mode: single` + `total_steps: 20000`；`mock_train` 正确命名 phase；trainer 记录实际执行 phase/步数；`run.py` 从 JSONL 推导并与声明比对 |
+| 2 | 旧 checkpoint 无 tokenizer 元数据时同形状静默按行加载 | `checkpoint.py` 新增语义分级（new/old/legacy/inconsistent）与 `migrate_tokenizer_state`；legacy 默认拒绝加载，显式 opt-in 才按行兼容（形状不同仍拒绝） |
+| 3 | fig/cadence 覆盖率只检查 `valid_indices[:8]` | `dataset.py` 新增 `validate_condition_coverage` / `validate_dataset_splits`（全量 strict 扫描 + 可复现分层抽样）；`train.py` 启动前强制校验 |
+| 4 | L1 `has_notes` 只看 `n_notes>0` | 新增 `note_density` / `valid_bar_ratio` / `empty_span` 判据，区分硬失败与软警告，保留稀疏音乐通过 |
+| 5 | L3 平行五/八度按相邻小节代表音比较，把持续/斜向/反向也当平行 | 改为事件级声部运动判定（`chopinote_bench/theory_rules.py` 与 `chopinote_abc/constraints.py`、`scoring.py` 同源）；`METRICS_VERSION` 5→6 |
+| 6 | bootstrap CI / 置换检验假设独立，但 baseline/trial 共享 repeat seeds | `summarize.py` 按 seed 配对（paired bootstrap / sign-flip），记录每 seed delta、效应量、样本量与局限；非配对时明确标注 |
+| 7 | 证据注册表只检查文件存在，空 JSON/任意 XML 也算有效证据 | `evidence.py` 严格证据链校验：manifest 完整性、报告归属/版本/快照、MusicXML 内容、metric 来源、路径 containment、SHA-256 |
+| 8 | 数据集指纹只哈希路径/目录元数据 | `archive.py` 内容哈希：split 列表 sha256、LMDB 逻辑条目 sha256、外部数据引用、三类版本号分开记录 |
+| 9 | 论文图表混用不同 y 轴指标 | `paper_figures.py` 每图单一指标、单一单位，记录 excluded_runs / missing_data / formal_research |
+| 10 | run 状态只有 completed/failed，训练成功+eval 失败仍记 completed | 新增 `completed_with_warnings` / `incomplete`；阶段级原因保留；`--accept-partial` 显式接受部分结果 |
+| 11 | 无运行模式区分，synthetic benchmark 可被当作正式研究 | `run_mode`（development/smoke/research）写入 schema、manifest 与校验；research 强制真实快照 + 参考语料 |
+| 12 | `run.py` 用 `torch.load(weights_only=False)` 读 checkpoint | 统一走 `chopinote_model.checkpoint.load_checkpoint`（weights_only=True），不可信 pickle 默认拒绝，显式 env 才兼容 |
+
+### 指标定义变更与历史结果
+
+- **L1 合法性**（`METRICS_VERSION` 5 → 6）：新增 `note_density`、`valid_bar_ratio`、
+  `empty_span` 判据；`has_notes` 语义收紧为「存在音符」。同一份谱面的 L1 结果
+  可能从 pass 变为 fail（例如大量空小节）。
+- **L3 平行五/八度**（`METRICS_VERSION` 5 → 6）：改为事件级声部运动判定；
+  旧实现把静态持续、斜向、反向音程保持都误记为平行，属于错误的指标定义。
+  旧的计算结果（`metrics_version="5"`）在新口径下不可直接比较。
+- 历史报告（`experiments/runs/infer_demo*` 等，`metrics_version="5"`）**保留不改**；
+  若需与 `metrics_version="6"` 结果比较，需对同一 checkpoint 重新跑 benchmark
+  （无需重新训练模型）。所有新 run 的 manifest 会记录 `metrics_version="6"`。

@@ -132,6 +132,312 @@ def _compute_dur_sat_ids(tokens: list[int], bar_token_id: int = 4) -> list[int]:
 
 _CADENCE_NAME_TO_ID = {'PAC': 1, 'IAC': 2, 'HC': 3, 'DC': 4, 'PC': 5}
 
+# ── 条件标注覆盖率正式校验（v0.4.6）─────────────────────────────
+# 背景：`describe_condition_sources(n_probe=8)` 只探测前 8 个文件，是快速
+# 诊断；前 8 个文件有标注、后续大量文件缺失时它仍显示 available>0。
+# 训练启动的正式校验必须是**全量扫描**（或可复现分层抽样），按 split 与
+# condition 分别统计覆盖率、缺失数量与缺失样本。
+#
+# 覆盖率 = 有标注记录的文件数 / 被探测的有效文件数（`valid_indices`）。
+# 注意：标注存在但内容为 none 是合法的音乐内容（见 condition_quality_report
+# 的 missing/unknown/none 区分），不算缺失。
+CONDITION_COVERAGE_MIN_RATIO = 0.95   # 默认阈值：≥95% 有效文件有标注
+CONDITION_MISSING_SAMPLE_LIMIT = 10   # 报告里最多列出多少个缺失样本
+CONDITION_MODES = ('strict', 'sample')
+_CONDITION_LOADERS = {
+    'fig': '_load_fig_data',
+    'cadence': '_load_cadence_data',
+}
+_CONDITION_LABELS = {'fig': 'Figuration', 'cadence': 'Cadence'}
+
+
+def normalize_split_name(name: str | None) -> str:
+    """把 split 文件名/标识归一化为 train / validation / test / other。
+
+    例：``chopinote_sample200.train`` → ``train``；``val``/``valid`` →
+    ``validation``；``test``/``eval`` → ``test``；无法识别时原样返回。
+    """
+    if not name:
+        return 'train'
+    low = str(name).lower()
+    for ext in ('.txt', '.json', '.list'):
+        if low.endswith(ext):
+            low = low[: -len(ext)]
+            break
+    tokens = [t for t in low.replace('-', '_').replace('.', '_').split('_') if t]
+    last = tokens[-1] if tokens else ''
+    if last in ('train', 'training'):
+        return 'train'
+    if last in ('val', 'valid', 'validation', 'dev'):
+        return 'validation'
+    if last in ('test', 'eval', 'evaluation'):
+        return 'test'
+    return str(name)
+
+
+def _condition_record_present(condition: str, data) -> bool:
+    """标注记录是否可用（存在且结构可读）。不要求非零 —— none 是合法内容。"""
+    if data is None:
+        return False
+    if condition == 'fig':
+        return isinstance(data.get('bar_figs'), dict)
+    return isinstance(data.get('cadences'), list)
+
+
+def _condition_record_nonzero(condition: str, data) -> bool:
+    if data is None:
+        return False
+    if condition == 'fig':
+        figs = (data.get('bar_figs') or {})
+        return any(int(f) > 0 for vf in figs.values()
+                   for f in vf.values() if isinstance(f, (int, float)))
+    return any(_CADENCE_NAME_TO_ID.get(c.get('type', ''), 0) > 0
+               for c in (data.get('cadences') or []))
+
+
+def _stratified_probe_indices(valid_indices: list[int], n_samples: int,
+                               seed: int) -> list[int]:
+    """可复现分层抽样：把 valid_indices 按位置等分为 k 个连续层，每层用
+    `random.Random(seed)` 抽 1 个索引。覆盖整个列表范围（不会只看开头）。
+
+    同一 (valid_indices, n_samples, seed) → 同一结果。
+    """
+    n = len(valid_indices)
+    if n == 0:
+        return []
+    k = min(max(1, int(n_samples)), n)
+    rng = random.Random(seed)
+    out: list[int] = []
+    for i in range(k):
+        start = (i * n) // k
+        end = ((i + 1) * n) // k
+        if end <= start:
+            continue
+        out.append(valid_indices[rng.randrange(start, end)])
+    return out
+
+
+def _resolve_threshold(thresholds: dict | None, condition: str) -> dict:
+    """合并默认阈值：支持整体 dict 或按 condition 覆盖。"""
+    base = {'min_coverage_ratio': CONDITION_COVERAGE_MIN_RATIO}
+    if not thresholds:
+        return base
+    sub = thresholds.get(condition)
+    if isinstance(sub, dict):
+        base.update(sub)
+        return base
+    base.update(thresholds)
+    return base
+
+
+def validate_condition_coverage(dataset, conditions=('fig', 'cadence'), *,
+                                mode: str = 'strict', n_samples: int = 64,
+                                seed: int = 0, split: str | None = None,
+                                thresholds: dict | None = None,
+                                strict: bool = True) -> dict:
+    """正式的条件标注覆盖率校验（v0.4.6）。
+
+    Args:
+        dataset: ``TokenDataset`` 或兼容替身（需有 ``valid_indices``、
+            ``use_lmdb``、``_load_fig_data`` / ``_load_cadence_data``、
+            可选 ``file_ids`` / ``split_name``）。
+        conditions: 要校验的 condition 名（``'fig'`` / ``'cadence'``）。
+        mode: ``'strict'`` = 全量扫描 ``valid_indices``（不是只查前 8 个）；
+            ``'sample'`` = 可复现分层抽样（``n_samples`` / ``seed`` 决定），
+            记录 ``coverage_scope='sample'``，不能当作全量覆盖率。
+        n_samples: sample 模式的抽样数量。
+        seed: sample 模式的随机种子（可复现）。
+        split: split 名（默认取 ``dataset.split_name`` 或 ``'train'``）。
+        thresholds: 覆盖率阈值覆盖，如 ``{'min_coverage_ratio': 0.95}`` 或
+            ``{'fig': {'min_coverage_ratio': 0.9}}``。
+        strict: 不满足阈值时是否抛 ``RuntimeError``；False 时只返回
+            ``passed=False`` 并记录原因。
+
+    Returns:
+        dict：``split, mode, coverage_scope, strategy, seed, n_total, n_probed,
+        n_available, missing_count, missing_ratio, coverage_ratio,
+        missing_samples, nonzero, nonzero_ratio, thresholds, passed,
+        conditions: {name: {...per-condition...}}``。
+    """
+    if mode not in CONDITION_MODES:
+        raise ValueError(f'mode 必须是 {CONDITION_MODES} 之一，实际 {mode!r}')
+    split_name = normalize_split_name(
+        split or getattr(dataset, 'split_name', None) or 'train')
+    valid = list(getattr(dataset, 'valid_indices', []) or [])
+    use_lmdb = bool(getattr(dataset, 'use_lmdb', False))
+    source = 'lmdb' if use_lmdb else 'none'
+    file_ids = getattr(dataset, 'file_ids', None)
+
+    def _label(idx: int) -> str:
+        try:
+            if file_ids is not None and idx < len(file_ids):
+                return str(file_ids[idx])
+        except Exception:  # noqa: BLE001
+            pass
+        return f'index:{idx}'
+
+    if mode == 'strict':
+        probed = valid
+        strategy = 'full_scan'
+        scope = 'full'
+    else:
+        probed = _stratified_probe_indices(valid, n_samples, seed)
+        strategy = 'stratified_contiguous'
+        scope = 'sample'
+
+    out_conditions: dict[str, dict] = {}
+    for cond in conditions:
+        if cond not in _CONDITION_LOADERS:
+            raise ValueError(f'未知 condition {cond!r}；允许 {sorted(_CONDITION_LOADERS)}')
+        th = _resolve_threshold(thresholds, cond)
+        loader = getattr(dataset, _CONDITION_LOADERS[cond], None)
+        n_total = len(valid)
+        n_probed = len(probed)
+        available = nonzero = 0
+        missing_samples: list[str] = []
+        missing_count = 0
+        for idx in probed:
+            try:
+                data = loader(idx) if loader is not None else None
+            except Exception:  # noqa: BLE001
+                data = None
+            if not _condition_record_present(cond, data):
+                missing_count += 1
+                if len(missing_samples) < CONDITION_MISSING_SAMPLE_LIMIT:
+                    missing_samples.append(_label(idx))
+                continue
+            available += 1
+            if _condition_record_nonzero(cond, data):
+                nonzero += 1
+        missing_ratio = (missing_count / n_probed) if n_probed else 1.0
+        coverage_ratio = (available / n_probed) if n_probed else 0.0
+        nonzero_ratio = (nonzero / n_probed) if n_probed else 0.0
+        if not use_lmdb:
+            passed = False
+            reason = ('数据源不可用（use_lmdb=False）：标注管线只写 LMDB，'
+                      '没有任何可用标注')
+        elif n_probed == 0:
+            passed = False
+            reason = '没有可探测的有效文件（valid_indices 为空）'
+        else:
+            passed = coverage_ratio >= float(th['min_coverage_ratio'])
+            reason = None if passed else (
+                f'覆盖率 {coverage_ratio:.4f} < 阈值 '
+                f'{float(th["min_coverage_ratio"])}'
+                f'（缺失 {missing_count}/{n_probed}）')
+        out_conditions[cond] = {
+            'source': source,
+            'split': split_name,
+            'mode': mode,
+            'n_total': n_total,
+            'n_probed': n_probed,
+            'available': available,
+            'missing_count': missing_count,
+            'missing_ratio': round(missing_ratio, 6),
+            'coverage_ratio': round(coverage_ratio, 6),
+            'nonzero': nonzero,
+            'nonzero_ratio': round(nonzero_ratio, 6),
+            'missing_samples': missing_samples,
+            'thresholds': th,
+            'passed': passed,
+            'reason': reason,
+        }
+
+    passed_all = all(c['passed'] for c in out_conditions.values())
+    overall = {
+        'split': split_name,
+        'mode': mode,
+        'coverage_scope': scope,
+        'strategy': strategy,
+        'seed': seed if mode == 'sample' else None,
+        'n_total': len(valid),
+        'n_probed': len(probed),
+        'missing_count': sum(c['missing_count'] for c in out_conditions.values()),
+        'missing_ratio': round(
+            (sum(c['missing_count'] for c in out_conditions.values())
+             / (len(probed) * len(out_conditions))) if probed and out_conditions else 1.0,
+            6),
+        'thresholds': {c: out_conditions[c]['thresholds'] for c in out_conditions},
+        'passed': passed_all,
+        'conditions': out_conditions,
+    }
+    if strict and not passed_all:
+        parts = []
+        for cond, c in out_conditions.items():
+            if c['passed']:
+                continue
+            parts.append(
+                f'{_CONDITION_LABELS[cond]}({cond}) split={split_name} '
+                f'missing={c["missing_count"]}/{c["n_probed"]} '
+                f'({c["missing_ratio"]:.2%}) 样本={c["missing_samples"]} '
+                f'原因={c["reason"]}')
+        raise RuntimeError(
+            f'条件标注覆盖率校验失败（mode={mode}）:\n  - ' + '\n  - '.join(parts))
+    return overall
+
+
+def validate_dataset_splits(split_datasets: dict, model_config, *,
+                            mode: str = 'strict',
+                            n_samples: int = 64, seed: int = 0,
+                            thresholds: dict | None = None,
+                            strict: bool = True) -> dict:
+    """按 split（train / validation / test）校验已启用的条件覆盖率。
+
+    只校验 ``model_config.use_figuration`` / ``model_config.use_cadence``
+    启用的 condition；未启用的一律跳过（不因无关条件阻断训练）。
+
+    Args:
+        split_datasets: ``{split_name: dataset}``，如
+            ``{'train': train_ds, 'validation': val_ds}``。也接受
+            ``{'train': train_ds}`` 或单个 dataset（自动包装为
+            ``{dataset.split_name or 'train': dataset}``）。
+        model_config: ``ModelConfig``（读 ``use_figuration`` / ``use_cadence``）。
+        mode / n_samples / seed / thresholds / strict: 同
+            ``validate_condition_coverage``。
+
+    Returns:
+        ``{'mode', 'enabled_conditions', 'splits': {split: result},
+        'passed': bool}``。strict=True 且任一 split/条件不达标 → RuntimeError。
+    """
+    if hasattr(split_datasets, 'valid_indices'):
+        split_datasets = {
+            getattr(split_datasets, 'split_name', None) or 'train': split_datasets
+        }
+    if not isinstance(split_datasets, dict) or not split_datasets:
+        raise ValueError('split_datasets 必须是非空的 {split: dataset} 映射')
+    conditions = []
+    if bool(getattr(model_config, 'use_figuration', False)):
+        conditions.append('fig')
+    if bool(getattr(model_config, 'use_cadence', False)):
+        conditions.append('cadence')
+    if not conditions:
+        return {'mode': mode, 'enabled_conditions': [], 'splits': {},
+                'passed': True}
+
+    per_split: dict[str, dict] = {}
+    for split_name, dataset in split_datasets.items():
+        per_split[split_name] = validate_condition_coverage(
+            dataset, conditions=conditions, mode=mode, n_samples=n_samples,
+            seed=seed, split=split_name, thresholds=thresholds, strict=False)
+    failed = {s: r for s, r in per_split.items() if not r['passed']}
+    if strict and failed:
+        parts = []
+        for split_name, r in failed.items():
+            for cond in conditions:
+                c = r['conditions'][cond]
+                if c['passed']:
+                    continue
+                parts.append(
+                    f'{_CONDITION_LABELS[cond]}({cond}) split={split_name} '
+                    f'missing={c["missing_count"]}/{c["n_probed"]} '
+                    f'({c["missing_ratio"]:.2%}) 样本={c["missing_samples"]} '
+                    f'原因={c["reason"]}')
+        raise RuntimeError(
+            f'条件标注覆盖率校验失败（mode={mode}，enabled={conditions}）:\n  - '
+            + '\n  - '.join(parts))
+    return {'mode': mode, 'enabled_conditions': conditions,
+            'splits': per_split, 'passed': not failed}
+
 # ── 数据质量统计（v0.4.4-fix13）────────────────────────────────
 # 训练启动时报告 fig / cadence 侧信道的真实分布。关键是把四种「0」区分开：
 #   missing  —— 该文件根本没有标注（数据源缺失 / 标注未跑）
@@ -156,7 +462,12 @@ def _class_histogram(counts: dict[int, int], names: list[str]) -> dict:
 
 def condition_quality_report(dataset, n_samples: int = 64,
                              seed: int = 0) -> dict:
-    """抽样统计 fig / cadence 侧信道的分布（训练启动时调用）。
+    """抽样统计 fig / cadence 侧信道的分布（**快速诊断**，不是覆盖率证明）。
+
+    ⚠️ 这是随机抽样诊断（默认 64 个样本），只用于看类别分布与
+    missing/unknown/none 区分；它**不保证覆盖全量文件**。正式覆盖率校验
+    请用模块级 ``validate_condition_coverage(..., mode='strict')`` 或
+    ``validate_dataset_splits(splits, model_config, mode='strict')``。
 
     Args:
         dataset: ``TokenDataset`` 实例。
@@ -569,6 +880,9 @@ class TokenDataset(Dataset):
         if not self.file_paths:
             raise ValueError(f'文件列表为空: {split_file}')
 
+        # split 标识（train / validation / test ...），供覆盖率校验按 split 报告
+        self.split_name = normalize_split_name(Path(split_file).stem)
+
         # ── LMDB 模式 ──
         if use_lmdb:
             from chopinote_dataset.lmdb_store import LMDBStore
@@ -795,7 +1109,13 @@ class TokenDataset(Dataset):
         return data
 
     def describe_condition_sources(self, n_probe: int = 8) -> dict:
-        """探测 fig / cadence 标注的实际可用性（训练启动时调用）。
+        """**快速抽样诊断** fig / cadence 标注的实际可用性（训练启动时调用）。
+
+        ⚠️ 只探测 `valid_indices[:n_probe]`（默认前 8 个文件）—— 这是**快速诊断**，
+        **不能**证明全量数据覆盖率：前 8 个文件有标注、后续大量文件缺失标注时
+        本函数仍会报告 available>0。正式覆盖率校验请用模块级
+        ``validate_condition_coverage(dataset, mode='strict')``（全量扫描）或
+        ``validate_dataset_splits(splits, model_config, mode='strict')``。
 
         抽样 `n_probe` 个文件读取标注，报告数据源与命中率。用于区分
         「标注缺失」与「标注存在但内容全为 none」—— 两者在侧信道数值上

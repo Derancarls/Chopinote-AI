@@ -56,8 +56,14 @@ RECORDS_ROOT = RECORDS
 STATUS_ICON = {
     'completed': '✅', 'done': '✅', 'failed': '❌', 'pending': '⏸',
     'running': '⏳', 'created': '🆕', 'interrupted': '⚠️', 'cancelled': '🚫',
+    'completed_with_warnings': '⚠️', 'incomplete': '🟠',
     'dry-run': '🔍',
 }
+
+# 只有 completed 是「完全成功」；completed_with_warnings 可由用户显式
+# --accept-partial 接受；incomplete/failed/interrupted/cancelled 均非有效结果。
+VALID_COMPLETE_STATUSES = ('completed',)
+PARTIAL_ACCEPTABLE_STATUSES = ('completed_with_warnings',)
 
 
 def _env() -> dict[str, str]:
@@ -125,10 +131,13 @@ def find_checkpoints(run_dir: Path) -> dict[str, Any]:
 
 
 def verify_checkpoint(path: str | Path) -> dict[str, Any]:
-    """轻量加载 checkpoint，确认可读且含关键键。
+    """轻量校验 checkpoint：确认可读、含关键键、记录实际执行 phase。
 
-    torch 格式（zip/pickle）用 torch.load 读；测试用 mock 产出的 JSON
-    检查点直接按 JSON 读 —— 两种情况都真正校验了内容，而不是只看文件存在。
+    - torch 格式（zip/pickle）统一走 `chopinote_model.checkpoint.load_checkpoint`：
+      默认 `weights_only=True`，不会静默反序列化任意 pickle；遇到未信任对象
+      时拒绝加载并提示「只在确认文件来源可信时」显式设置
+      CHOPINOTE_ALLOW_INSECURE_CHECKPOINT=1（或 allow_unsafe=True）。
+    - 测试用 mock 产出的 JSON 检查点按 JSON 解析。
     """
     path = Path(path)
     if not path.is_file():
@@ -137,16 +146,37 @@ def verify_checkpoint(path: str | Path) -> dict[str, Any]:
         return {'ok': False, 'reason': '文件为空'}
     head = path.read_bytes()[:16]
     is_torch = head[:4] == b'PK\x03\x04' or head[:1] == b'\x80'
+    safe_mode = True
     if is_torch:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
         try:
-            import torch
+            from chopinote_model.checkpoint import load_checkpoint as _safe_load
         except Exception as e:  # noqa: BLE001
             return {'ok': None, 'reason': f'torch 不可用: {e}'}
         try:
-            ckpt = torch.load(str(path), map_location='cpu', weights_only=False)
+            ckpt = _safe_load(path, map_location='cpu')
+        except RuntimeError as e:
+            msg = str(e)
+            if '未信任' in msg or '拒绝加载' in msg:
+                return {
+                    'ok': False,
+                    'safe_load_refused': True,
+                    'reason': (
+                        'checkpoint 含未信任的 pickle 对象，已拒绝静默反序列化。'
+                        '仅当确认文件来源可信时，显式设置 '
+                        'CHOPINOTE_ALLOW_INSECURE_CHECKPOINT=1 后重试'
+                        f'（原始错误: {msg}）'),
+                }
+            return {'ok': False,
+                    'reason': f'checkpoint 无法加载: {type(e).__name__}: {e}'}
         except Exception as e:  # noqa: BLE001
             return {'ok': False,
                     'reason': f'checkpoint 无法加载: {type(e).__name__}: {e}'}
+        import os as _os
+        safe_mode = _os.environ.get(
+            'CHOPINOTE_ALLOW_INSECURE_CHECKPOINT', '').strip().lower() not in {
+                '1', 'true', 'yes'}
     else:
         try:
             ckpt = json.loads(path.read_text(encoding='utf-8'))
@@ -161,6 +191,7 @@ def verify_checkpoint(path: str | Path) -> dict[str, Any]:
         return {'ok': False, 'reason': f'checkpoint 缺少键 {missing}'}
     return {
         'ok': True,
+        'safe_load': bool(safe_mode),
         'step': ckpt.get('step'),
         'loss': ckpt.get('loss'),
         'has_config': 'config' in ckpt,
@@ -169,6 +200,13 @@ def verify_checkpoint(path: str | Path) -> dict[str, Any]:
         'phase_name': ckpt.get('phase_name'),
         'phase_local_step': ckpt.get('phase_local_step'),
         'completed_phases': ckpt.get('completed_phases'),
+        # v0.4.6: 实际执行过的 phase / 各 phase 步数（区分声明与执行）
+        'executed_phases': ckpt.get('executed_phases'),
+        'phase_steps_executed': ckpt.get('phase_steps_executed'),
+        'has_tokenizer_vocab': 'tokenizer_vocab' in ckpt,
+        'tokenizer_fingerprint': (ckpt.get('tokenizer_fingerprint') or {}
+                                  if isinstance(ckpt.get('tokenizer_fingerprint'), dict)
+                                  else None),
         'experiment_id': ckpt.get('experiment_id'),
     }
 
@@ -419,7 +457,9 @@ def _parse_train_metrics(run_dir: Path) -> dict[str, Any]:
     if not p.is_file():
         return {}
     rows = read_jsonl(p)
-    rows = [r for r in rows if r.get('record_type') == 'train'
+    all_rows = [r for r in rows if isinstance(r, dict)
+                and '_bad_lines' not in r]
+    rows = [r for r in all_rows if r.get('record_type') == 'train'
             and isinstance(r.get('metrics'), dict)]
     if not rows:
         return {}
@@ -431,6 +471,66 @@ def _parse_train_metrics(run_dir: Path) -> dict[str, Any]:
         if key in last:
             out[key] = last[key]
     out['train_steps_logged'] = len(rows)
+    # ── v0.4.6: 实际执行过的 phase 与各 phase 实际步数（从 JSONL 真实记录推导）
+    executed: list[str] = []
+    phase_steps: dict[str, int] = {}
+    for r in all_rows:
+        ph = r.get('phase')
+        if not ph:
+            continue
+        if ph not in executed:
+            executed.append(ph)
+        ls = r.get('phase_local_step')
+        if isinstance(ls, int):
+            phase_steps[ph] = max(phase_steps.get(ph, 0), ls)
+        else:
+            phase_steps[ph] = max(phase_steps.get(ph, 0) + 1, 1)
+    if executed:
+        out['train_phases_executed'] = executed
+        out['train_phase_steps'] = phase_steps
+    # 与配置声明比对（effective_config.json 的 phases / phase_mode）
+    eff = Path(run_dir) / 'effective_config.json'
+    declared: list[dict[str, Any]] = []
+    declared_mode = None
+    if eff.is_file():
+        try:
+            ec = read_json(eff)
+            declared = ec.get('phases') or []
+            declared_mode = ec.get('claimed_phase_mode') or (
+                ec.get('train', {}) if isinstance(ec.get('train'), dict)
+                else {}).get('phase_mode')
+        except Exception:  # noqa: BLE001
+            pass
+    if declared:
+        out['train_phases_declared'] = [
+            {'name': ph.get('name'), 'total_steps': ph.get('total_steps')}
+            for ph in declared if isinstance(ph, dict)]
+    if declared_mode:
+        out['train_phase_mode'] = declared_mode
+    if declared and executed:
+        # 声明 vs 实际：缺失的 phase、步数不一致，都明确记录
+        declared_names = [ph.get('name') for ph in declared
+                          if isinstance(ph, dict)]
+        skipped = [n for n in declared_names if n not in executed]
+        unexpected = [n for n in executed if n not in declared_names]
+        mismatched = {}
+        for ph in declared:
+            if not isinstance(ph, dict):
+                continue
+            name = ph.get('name')
+            if name in phase_steps and ph.get('total_steps') is not None:
+                if int(phase_steps[name]) != int(ph['total_steps']):
+                    mismatched[name] = {
+                        'declared': ph.get('total_steps'),
+                        'executed': phase_steps[name],
+                    }
+        out['train_phase_mismatch'] = {
+            'declared': declared_names,
+            'executed': executed,
+            'skipped_phases': skipped,
+            'unexpected_phases': unexpected,
+            'step_mismatch': mismatched,
+        }
     return out
 
 
@@ -474,6 +574,51 @@ def _parse_bench_metrics(run_dir: Path) -> dict[str, Any]:
             if isinstance(l3.get(k), (int, float)):
                 out['bench_l3_' + k] = l3[k]
     return out
+
+
+def _compute_overall_status(status: StatusStore,
+                            cfg: dict[str, Any]) -> tuple[str, str | None, list[str]]:
+    """根据各阶段状态计算实验的 overall status（v0.4.6）。
+
+    语义：
+      * 训练/评估主进程失败已在 run_one 里提前返回 failed；
+      * 训练成功但次要阶段失败（eval / analysis / benchmark）→
+        ``completed_with_warnings``，并保留每个阶段的失败原因；
+      * research 模式下 benchmark 未完成（failed/unavailable）→
+        ``incomplete``（正式研究证据链不完整，不能作为有效结果）；
+      * 全部阶段成功 → ``completed``。
+    ``benchmark skipped``（benchmark_mode=off / --no-benchmark）不算失败。
+    """
+    stages = status.data.get('stages') or {}
+    warnings: list[str] = []
+    for name, info in stages.items():
+        if not isinstance(info, dict):
+            continue
+        st = info.get('status')
+        reason = info.get('reason') or ''
+        if name == 'eval' and st == 'failed':
+            warnings.append(f'eval 阶段失败: {reason or "无原因记录"}')
+        elif name == 'analysis' and st == 'failed':
+            warnings.append(f'analysis 阶段失败: {reason or "无原因记录"}')
+        elif name == 'benchmark' and st in ('failed', 'unavailable', 'error'):
+            warnings.append(f'benchmark 阶段 {st}: {reason or "无原因记录"}')
+        elif name == 'eval_metrics' and info.get('count') in (0, None) and \
+                any(isinstance(v, dict) and v.get('status') == 'failed'
+                    for v in stages.values()):
+            pass
+    run_mode = ((cfg.get('data') or {}).get('run_mode')
+                or cfg.get('run_mode') or 'development')
+    bench_stage = stages.get('benchmark') or {}
+    bench_ok = bench_stage.get('status') in ('completed', 'skipped', None)
+    if run_mode == 'research' and not bench_ok:
+        reason = (f'run_mode=research 但 benchmark 未完成'
+                  f'（status={bench_stage.get("status")}: '
+                  f'{bench_stage.get("reason")}）')
+        warnings.append(reason)
+        return 'incomplete', reason, warnings
+    if warnings:
+        return 'completed_with_warnings', '; '.join(warnings), warnings
+    return 'completed', None, []
 
 
 def run_one(*, suite: Suite, trial: Trial | None, seed: int, tier: str,
@@ -543,10 +688,16 @@ def run_one(*, suite: Suite, trial: Trial | None, seed: int, tier: str,
             ckpts = find_checkpoints(run_dir)
             status.set_stage('checkpoints', **ckpts)
             if not ckpts.get('latest'):
+                # v0.4.6: 训练进程退出 0 却没有产物 → 不是「失败」也不是成功，
+                # 而是 incomplete（产物不足以构成有效结果）。
                 status.transition(
-                    'failed', note='训练进程退出 0 但没有产出任何 checkpoint',
+                    'incomplete', note='训练进程退出 0 但没有产出任何 checkpoint',
                     failure_reason='未产出 checkpoint（best.pt/final.pt/step_*.pt 均缺失）')
+                status.set_stage('checkpoints', status='missing',
+                                 reason='未产出 checkpoint')
                 result['failure_reason'] = '未产出 checkpoint'
+                result['status'] = 'incomplete'
+                result['overall_status'] = 'incomplete'
                 return result
             v = verify_checkpoint(ckpts['latest'])
             status.set_stage('checkpoints', verify=v)
@@ -615,8 +766,20 @@ def run_one(*, suite: Suite, trial: Trial | None, seed: int, tier: str,
                 'updated_at': utcnow()})
             status.set_stage('benchmark', status='skipped')
 
-        status.transition('completed', note='实验完成')
-        result['status'] = 'completed'
+        # v0.4.6: 根据各阶段真实状态汇总 overall status，而不是无条件 completed。
+        overall, overall_reason, warnings = _compute_overall_status(status, cfg)
+        result['overall_status'] = overall
+        result['warnings'] = warnings
+        result['status'] = overall
+        if overall == 'completed':
+            status.transition('completed', note='实验完成')
+        else:
+            status.transition(
+                overall, note=overall_reason or '存在未完成的次要阶段',
+                failure_reason=overall_reason,
+                warnings=warnings)
+            if overall == 'incomplete':
+                result['failure_reason'] = overall_reason
     except KeyboardInterrupt:
         status.transition('interrupted', note='收到中断信号')
         result['status'] = 'interrupted'
@@ -672,6 +835,58 @@ def _finalize_manifest(run_dir: Path, experiment_id: str, status: str,
             manifest['benchmark_status'] = read_json(bench_status_path)
         except Exception:  # noqa: BLE001
             pass
+    # v0.4.6: manifest 记录实际执行 phase 与阶段状态（可从归档独立验证）
+    if paths.status.is_file():
+        try:
+            st_data = read_json(paths.status)
+            stages = st_data.get('stages') or {}
+            manifest['stages'] = {
+                k: {'status': (v or {}).get('status'),
+                    'reason': (v or {}).get('reason'),
+                    'exit_code': (v or {}).get('exit_code')}
+                for k, v in stages.items()
+            }
+            if st_data.get('warnings'):
+                manifest['warnings'] = st_data['warnings']
+            if st_data.get('failure_reason'):
+                manifest['failure_reason'] = st_data['failure_reason']
+        except Exception:  # noqa: BLE001
+            pass
+    if effective_config is None and paths.effective_config.is_file():
+        try:
+            effective_config = read_json(paths.effective_config)
+        except Exception:  # noqa: BLE001
+            effective_config = None
+    # 真实训练（非 mock）的 executed_phases 记录在 checkpoint 校验结果里
+    if paths.status.is_file():
+        try:
+            st_data = read_json(paths.status)
+            verify = ((st_data.get('stages') or {}).get('checkpoints') or {}).get('verify') or {}
+            if verify.get('executed_phases') and not manifest.get('executed_phases'):
+                manifest['executed_phases'] = list(verify['executed_phases'])
+            if verify.get('phase_steps_executed') and not manifest.get('phase_steps_executed'):
+                manifest['phase_steps_executed'] = dict(verify['phase_steps_executed'])
+            if verify.get('completed_phases') and not manifest.get('completed_phases'):
+                manifest['completed_phases'] = list(verify['completed_phases'])
+        except Exception:  # noqa: BLE001
+            pass
+    if isinstance(effective_config, dict):
+        phases_declared = effective_config.get('phases') or []
+        if phases_declared:
+            manifest['phases_declared'] = [
+                {'name': ph.get('name'),
+                 'total_steps': ph.get('total_steps'),
+                 'data_split_file': ph.get('data_split_file'),
+                 'lr': ph.get('lr'),
+                 'warmup_steps': ph.get('warmup_steps')}
+                for ph in phases_declared if isinstance(ph, dict)]
+        if effective_config.get('claimed_phase_mode'):
+            manifest['phase_mode_declared'] = effective_config['claimed_phase_mode']
+        if effective_config.get('executed_phases'):
+            manifest['executed_phases'] = list(effective_config['executed_phases'])
+        if effective_config.get('phase_steps_executed'):
+            manifest['phase_steps_executed'] = dict(
+                effective_config['phase_steps_executed'])
     if manifest_extra:
         manifest.update(manifest_extra)
     atomic_write_json(paths.manifest, manifest)
@@ -698,6 +913,10 @@ def main() -> int:
                     help='跳过 Benchmark 阶段')
     ap.add_argument('--echo', action='store_true',
                     help='把子进程输出同时回显到终端')
+    ap.add_argument('--accept-partial', action='store_true',
+                    help='显式接受 completed_with_warnings（次要阶段失败）的实验，'
+                         '退出码视为 0；状态仍如实记为 completed_with_warnings，'
+                         '不会伪装成 completed')
     ap.add_argument('--json', action='store_true', help='以 JSON 输出结果摘要')
     ap.add_argument('--runs-dir', default=None,
                     help='实验运行根目录（默认 experiments/runs；测试可指向临时目录）')
@@ -747,6 +966,31 @@ def main() -> int:
     for seed in seeds:
         cfg = resolve_experiment(suite, trial, tier=tier,
                                  checkpoint=args.checkpoint)
+        # v0.4.6: run_mode=research 是正式研究路径 —— 必须在执行前确认
+        # 真实 benchmark 快照与参考语料都存在；不满足时拒绝执行，而不是
+        # 跑完再宣称是研究结果。
+        _run_mode = (cfg.get('data') or {}).get('run_mode', 'development')
+        if _run_mode == 'research':
+            from archive import benchmark_dataset_fingerprint
+            _bd = benchmark_dataset_fingerprint(cfg.get('data') or {})
+            if not _bd.get('research_ready'):
+                reasons = []
+                if _bd.get('mode') != 'snapshot':
+                    reasons.append(f'benchmark_mode={_bd.get("mode")!r} 不是 snapshot')
+                snap = _bd.get('snapshot') or {}
+                if not snap.get('available'):
+                    reasons.append(f'benchmark snapshot 不可用: {snap.get("reason")}')
+                if not _bd.get('reference_present'):
+                    reasons.append('参考语料未配置或不存在'
+                                   '（benchmark_reference_manifest/corpus）')
+                msg = ('run_mode=research 需要真实 benchmark 数据与参考语料: '
+                       + '; '.join(reasons))
+                print(f'[schema] {msg}', file=sys.stderr)
+                return 2
+            if _bd.get('is_synthetic'):
+                print('[schema] run_mode=research 不允许 synthetic benchmark',
+                      file=sys.stderr)
+                return 2
         exp_id = make_experiment_id(suite.suite, trial.id if trial else 'baseline',
                                     seed, runs_dir=RUNS_ROOT)
         run_dir = RUNS_ROOT / exp_id
@@ -754,7 +998,6 @@ def main() -> int:
         paths.ensure()
         cfg['experiment_id'] = exp_id
         cfg['keep_checkpoints'] = keep
-
         # config.json: 解析后的配置 + 每层来源
         atomic_write_json(paths.config, cfg)
         atomic_write_json(paths.environment, runtime_fingerprint())
@@ -817,7 +1060,10 @@ def main() -> int:
 
     if args.json:
         print(json.dumps(results, ensure_ascii=False, indent=2))
-    ok = all(r['status'] in ('completed', 'dry-run') for r in results)
+    accepted = ('completed', 'dry-run')
+    if args.accept_partial:
+        accepted = accepted + PARTIAL_ACCEPTABLE_STATUSES
+    ok = all(r['status'] in accepted for r in results)
     return 0 if ok else 1
 
 
@@ -866,7 +1112,10 @@ def _resume(args) -> int:
                        effective_config=effective)
     write_record_from_manifest(run_dir, experiment_id, res['status'])
     print(f'[{res["status"]}] {experiment_id} → {run_dir}')
-    return 0 if res['status'] == 'completed' else 1
+    accepted = ('completed',)
+    if getattr(args, 'accept_partial', False):
+        accepted = accepted + PARTIAL_ACCEPTABLE_STATUSES
+    return 0 if res['status'] in accepted else 1
 
 
 def _rerun(args) -> int:
@@ -917,7 +1166,10 @@ def _rerun(args) -> int:
                        effective_config=effective)
     write_record_from_manifest(run_dir, exp_id, res['status'])
     print(f'[{res["status"]}] {exp_id} → {run_dir}')
-    return 0 if res['status'] == 'completed' else 1
+    accepted = ('completed',)
+    if getattr(args, 'accept_partial', False):
+        accepted = accepted + PARTIAL_ACCEPTABLE_STATUSES
+    return 0 if res['status'] in accepted else 1
 
 
 if __name__ == '__main__':

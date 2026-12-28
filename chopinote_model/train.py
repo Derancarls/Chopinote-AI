@@ -21,9 +21,9 @@ from torch.utils.tensorboard import SummaryWriter
 
 from .config import ModelConfig, TrainingConfig
 from .checkpoint import (
+    LEGACY_TOKENIZER_ENV,
     load_checkpoint,
-    migrate_embedding_rows,
-    token_migration_kind,
+    migrate_tokenizer_state,
     tokenizer_metadata,
 )
 from .dataset import TokenDataset, collate_fn, collate_fn_packed
@@ -185,6 +185,37 @@ def _report_condition_data_quality(dataset, model_config, *,
         logger.info('[%s] 类别频次: %s', label, r.get('class_counts'))
     logger.info('[条件数据源探测] %s', sources)
     return {'sources': sources, 'report': report}
+
+
+def _validate_condition_coverage_strict(split_datasets: dict, model_config,
+                                       *, strict: bool = True) -> dict:
+    """v0.4.6: 训练启动前的正式覆盖率校验（全量扫描 valid_indices）。
+
+    与 ``condition_quality_report``（快速抽样诊断）不同，这里逐文件读取
+    已启用的 fig/cadence 标注并统计缺失数量/比例；strict 时低于阈值直接
+    阻止训练（默认阈值 see ``dataset.CONDITION_COVERAGE_MIN_RATIO``）。
+    任何异常（含旧替身 dataset 不支持）都原样抛出或降级为 warning，
+    不静默吞掉。
+    """
+    from .dataset import validate_dataset_splits
+
+    try:
+        result = validate_dataset_splits(
+            split_datasets, model_config, mode='strict', strict=strict)
+    except TypeError as e:
+        if strict:
+            raise
+        logger.warning('条件覆盖率校验失败（strict=False，已降级为警告）: %s', e)
+        return {'passed': False, 'error': str(e)}
+    for split_name, res in (result.get('splits') or {}).items():
+        for cond, c in (res.get('conditions') or {}).items():
+            logger.info(
+                '[%s/%s] 覆盖率校验: n=%d 可用=%d 缺失=%d (%.2f%%) 非零率=%.4f '
+                'passed=%s', split_name, cond, c.get('n_probed', 0),
+                c.get('n_available', 0), c.get('missing_count', 0),
+                float(c.get('missing_ratio', 0.0)) * 100,
+                c.get('nonzero_ratio', 0.0), c.get('passed'))
+    return result
 
 
 def _ssf_dim_weights(config, device=None) -> torch.Tensor:
@@ -472,6 +503,11 @@ class Trainer:
         self._resume_phase_name = None
         self._resume_phase_local_step = 0
         self._completed_phases: list[str] = []
+        # v0.4.6: 实际执行过的 phase 与各 phase 实际步数（不依赖配置声明）
+        self._executed_phases: list[str] = []
+        self._phase_steps_executed: dict[str, int] = {}
+        self._phase_steps_this_run: dict[str, int] = {}
+        self._tokenizer_migration_report: dict = {}
         self._resumed_from_checkpoint = False
         self._nan_skips = 0
 
@@ -546,6 +582,10 @@ class Trainer:
                 'phase_name': phase_name,
                 'phase_local_step': self._current_phase_local_step,
                 'completed_phases': completed_phases,
+                # v0.4.6: 实际执行过的 phase 与步数（区分配置声明与真实执行）
+                'executed_phases': list(self._executed_phases),
+                'phase_steps_executed': dict(self._phase_steps_executed),
+                'phase_steps_this_run': dict(self._phase_steps_this_run),
                 'experiment_id': experiment_id,
                 'training_config': train_cfg_snapshot,
                 'is_final': bool(phase_complete),
@@ -629,8 +669,14 @@ class Trainer:
                 backup.unlink()
                 logger.info(f'Deleted old backup: {backup}')
 
-    def load_checkpoint(self, checkpoint_path: str):
-        """恢复 checkpoint（支持 vocab/参数量变化，自动跳过 shape 不匹配的权重）。"""
+    def load_checkpoint(self, checkpoint_path: str, *,
+                        allow_legacy_tokenizer: bool | None = None):
+        """恢复 checkpoint（支持 vocab/参数量变化，自动跳过 shape 不匹配的权重）。
+
+        ``allow_legacy_tokenizer``：None 时读取环境变量
+        ``CHOPINOTE_ALLOW_LEGACY_TOKENIZER_MISMATCH``；True 表示显式启用
+        危险兼容模式（仅当 checkpoint 缺少 tokenizer 语义信息且形状相同时）。
+        """
         checkpoint = load_checkpoint(checkpoint_path, map_location=self.device)
         state_dict = checkpoint['model_state_dict']
         model_state = self.model.state_dict()
@@ -656,7 +702,16 @@ class Trainer:
         # 旧 moments 描述的是另一个参数，不能复用）。
         reinit_params: set[str] = set()
         missing = sorted(set(model_state) - set(state_dict))
+        # vocab 维度的权重（token_embedding / lm_head / mtp_heads）不在这里
+        # 按行号拷贝，统一交给 migrate_tokenizer_state 做语义校验与迁移。
+        _vocab_keys = {
+            k for k in model_state
+            if k in ('token_embedding.weight', 'lm_head.weight')
+            or (k.startswith('mtp_heads.') and k.endswith('.weight'))
+        }
         for k, v in state_dict.items():
+            if k in _vocab_keys:
+                continue
             if k in model_state and v.shape == model_state[k].shape:
                 model_state[k] = v
                 loaded += 1
@@ -665,52 +720,35 @@ class Trainer:
                 if k in model_state:
                     reinit_params.add(k)
 
-        # ── Embedding 行拷贝（处理 vocab 扩展，复用旧行） ──────
-        # ── Embedding 行迁移（v0.4.5-fix8: 词表语义校验）──────────
+        # ── Tokenizer 语义校验与词表权重迁移（v0.4.6）──────────
         #
-        # 旧实现按「行号前缀」复制：`new[:k] = old[:k]`。但词表变动不一定
-        # 是尾部追加 —— v0.4.5 声部槽 4→8 让 `<Voice N>` 与后续 `<Note_ON>`
-        # 的 ID 整体后移，旧 ID 与新 ID 语义不同，按行复制即静默错配。
-        #
-        # 现在 checkpoint 带完整 id→token 映射：先判定迁移类型
-        # （identical / append / reorder），reorder 时按 token 名逐行搬运；
-        # 无映射且形状不同则拒绝加载（不能侥幸复制）。
-        _cur_tk = self._get_tokenizer()
-        _new_vocab = _cur_tk.id_to_token_map()
-        _old_vocab = checkpoint.get('tokenizer_vocab')
-        for key in ('token_embedding.weight', 'lm_head.weight'):
-            if key in state_dict and key in model_state:
-                old_emb = state_dict[key]
-                new_emb = model_state[key]
-                if old_emb.shape != new_emb.shape:
-                    _res = migrate_embedding_rows(
-                        old_emb, new_emb, _old_vocab, _new_vocab)
-                    if _res['kind'] in ('unknown', 'no_overlap'):
-                        # 无映射且形状不同：不安全，拒绝在此基础上继续。
-                        raise RuntimeError(
-                            f'拒绝加载: {key} 形状不匹配（checkpoint '
-                            f'{tuple(old_emb.shape)} vs 模型 '
-                            f'{tuple(new_emb.shape)}），且 checkpoint 未记录 '
-                            f'tokenizer 词表映射，无法验证 Token ID 语义。'
-                            f'请确认 checkpoint 与当前 tokenizer 是否同一套词表。')
-                    logger.info(
-                        'Embedding %s: 按 token 语义迁移 %d/%d 行 '
-                        '(kind=%s)', key, _res['migrated'],
-                        int(new_emb.shape[0]), _res['kind'])
-                    reinit_params.discard(key)
-                elif _old_vocab is not None:
-                    # 形状相同也要校验语义：ID 映射可能整体重排，
-                    # 此时按行号直接复制会把向量挂到错误的 token 上。
-                    _kind = token_migration_kind(
-                        _old_vocab, _new_vocab,
-                        int(old_emb.shape[0]), int(new_emb.shape[0]))
-                    if _kind['kind'] == 'reorder':
-                        _res2 = migrate_embedding_rows(
-                            old_emb, new_emb, _old_vocab, _new_vocab)
-                        logger.info(
-                            'Embedding %s: 形状相同但词表 ID 重排，按 token '
-                            '名迁移 %d/%d 行', key, _res2['migrated'],
-                            int(new_emb.shape[0]))
+        # 不再按「行号前缀」静默复制。`migrate_tokenizer_state` 先判定
+        # checkpoint 的 tokenizer 元数据等级（new / old / legacy /
+        # inconsistent），再按 token 名迁移 token_embedding、lm_head（tied）
+        # 与 mtp_heads；legacy（没有可验证映射）默认拒绝加载，必须显式
+        # opt-in 危险兼容模式，且形状不同时一律拒绝。迁移完成后再统一
+        # load_state_dict，保证 tied 的两个键指向同一份结果。
+        tok_report = migrate_tokenizer_state(
+            state_dict, model_state, checkpoint, self._get_tokenizer(),
+            allow_legacy_tokenizer=allow_legacy_tokenizer, log=logger)
+        for _k in tok_report.get('keys') or {}:
+            reinit_params.discard(_k)
+        for _k in tok_report.get('reinit_keys') or []:
+            reinit_params.add(_k)
+        self._tokenizer_migration_report = tok_report
+        for _k, _st in (tok_report.get('keys') or {}).items():
+            logger.info(
+                'Tokenizer 词表权重 %s: status=%s kind=%s 迁移 %d 行 / 新矩阵 %d 行'
+                '（跳过新初始化 %d 行）',
+                _k, tok_report.get('status'), _st.get('kind'),
+                _st.get('migrated', 0), _st.get('new_rows', 0),
+                _st.get('skipped', 0))
+            if _k in missing:
+                missing.remove(_k)
+            while _k in skipped:
+                skipped.remove(_k)
+        # 迁移后的权重已在 model_state 中，交给统一 load_state_dict 写回模型
+        # （tied 参数在模型里共享 storage，两者都会被赋成同一份结果）。
 
         # ── key_head 语义迁移（v0.4.4-fix11）──────────────────
         # 旧 checkpoint 的 section_head.key_head 是 ssf_dim(36) 维、对 ssf_fields
@@ -755,6 +793,9 @@ class Trainer:
         self._resume_phase_name = checkpoint.get('phase_name')
         self._resume_phase_local_step = int(checkpoint.get('phase_local_step', 0) or 0)
         self._completed_phases = list(checkpoint.get('completed_phases', []) or [])
+        self._executed_phases = list(checkpoint.get('executed_phases', []) or [])
+        self._phase_steps_executed = dict(checkpoint.get('phase_steps_executed', {}) or {})
+        self._phase_steps_this_run = {}
         logger.info(
             'checkpoint phase 状态: phase=%r local_step=%s completed=%s',
             self._resume_phase_name, self._resume_phase_local_step,
@@ -830,10 +871,14 @@ class Trainer:
                     f'accum={config.grad_accum_steps} '
                     f'effective_batch={config.effective_batch_size}')
         # v0.4.4-fix13: 启动前检查 fig/cadence 数据源并输出质量统计。
+        # v0.4.6: 正式覆盖率校验（全量扫描，不再只看前 8 个文件）。
         dataset = getattr(train_dataloader, 'dataset', None)
         if dataset is not None and hasattr(dataset, 'describe_condition_sources'):
             _report_condition_data_quality(
                 dataset, self.model_config,
+                strict=getattr(config, 'strict_condition_sources', True))
+            _validate_condition_coverage_strict(
+                {'train': dataset}, self.model_config,
                 strict=getattr(config, 'strict_condition_sources', True))
         self._run_training_loop(
             train_dataloader, config.total_steps, config.warmup_steps, config.lr,
@@ -873,6 +918,9 @@ class Trainer:
             # 数据源时阻止训练，而不是静默用全零侧信道。
             _report_condition_data_quality(
                 dataset, self.model_config,
+                strict=getattr(config, 'strict_condition_sources', True))
+            _validate_condition_coverage_strict(
+                {f'train:{phase.name}': dataset}, self.model_config,
                 strict=getattr(config, 'strict_condition_sources', True))
             phase_loader = DataLoader(
                 dataset,
@@ -1505,6 +1553,13 @@ class Trainer:
                 logger.info(f'{prefix}DataLoader epoch {epoch} 完成 (step {local_step}/{total_steps}), 启动新 epoch')
 
         self._current_phase_local_step = local_step
+        # v0.4.6: 记录实际执行的 phase 与步数（resume 时保留历史累计值，
+        # 同时记录本次实际跑的步数，便于核对「配置声明 → 真实执行」）
+        _phase_key = phase_name or 'single'
+        if _phase_key not in self._executed_phases:
+            self._executed_phases.append(_phase_key)
+        self._phase_steps_executed[_phase_key] = int(local_step)
+        self._phase_steps_this_run[_phase_key] = int(local_step - resume_start)
         self.save_checkpoint(self._last_avg_loss, phase_complete=True)
         self._join_save_thread()  # 等待最后的异步保存完成
         # 最终 checkpoint 明确留一份（即使保留策略只留 N 个 step 文件）

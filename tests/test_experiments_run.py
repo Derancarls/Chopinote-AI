@@ -198,7 +198,7 @@ def test_manifest_records_effective_config_and_fingerprints(workspace):
     assert m['dataset_manifest_hash']
     assert m['tokenizer_fingerprint']['vocab_size'] == 654
     assert m['benchmark_version'] == 'v1.1'
-    assert m['metrics_version'] == '5'
+    assert m['metrics_version'] == '6'
     assert m['end_time'] is not None
     # 实际生效配置（来自 mock 子进程回写）
     assert m['effective_config']['train']['total_steps'] == 3
@@ -242,7 +242,9 @@ def test_training_exit_zero_without_checkpoint_is_failed(workspace):
     assert proc.returncode == 1
     run_dir = _only_run(ws)
     st = _status(run_dir)
-    assert st['status'] == 'failed'
+    # v0.4.6 状态语义: 训练进程退出 0 但没有产物 → incomplete（既不是成功，
+    # 也不是训练崩溃的 failed）；failure_reason 保留具体原因。
+    assert st['status'] == 'incomplete'
     assert '未产出 checkpoint' in st['failure_reason']
 
 
@@ -498,18 +500,32 @@ trials:
   - id: base
     tier: cpu-tiny
 """.format(seeds=ws['seeds']))
+    # v0.4.6: benchmark 阶段 unavailable 不再是「完全成功」。默认 run.py
+    # 返回 1（overall=completed_with_warnings）；用户显式 --accept-partial
+    # 才返回 0，但状态仍如实记为 completed_with_warnings。
     proc = _run(yaml_path, ws, ['--seed', '42'])
-    assert proc.returncode == 0, proc.stderr
+    assert proc.returncode == 1, proc.stdout + proc.stderr
     run_dir = _only_run(ws)
     st = _status(run_dir)
-    # 训练本身成功
-    assert st['status'] == 'completed'
+    # 训练本身成功，但 benchmark 缺快照 → 带警告的部分成功
+    assert st['status'] == 'completed_with_warnings'
+    assert 'benchmark' in (st.get('failure_reason') or '')
     # benchmark 缺快照 → 明确 unavailable + 原因，不伪造报告
     bs = json.loads((run_dir / 'benchmark_status.json').read_text())
     assert bs['status'] == 'unavailable'
     assert 'benchmark_snapshot' in bs['reason'] or '不存在' in bs['reason']
     assert not (run_dir / 'benchmark_report.json').exists()
     assert not (run_dir / 'benchmark_report.md').exists()
+    # 阶段级原因保留
+    assert st['stages']['train']['exit_code'] == 0
+    assert st['stages']['benchmark']['status'] == 'unavailable'
+    # 显式 --accept-partial 才接受为 0 退出码（状态不变）
+    ws['runs'].rename(ws['tmp'] / 'runs_old')
+    ws['runs'].mkdir()
+    proc2 = _run(yaml_path, ws, ['--seed', '42', '--accept-partial'])
+    assert proc2.returncode == 0, proc2.stdout + proc2.stderr
+    st2 = _status(_only_run(ws))
+    assert st2['status'] == 'completed_with_warnings'
 
 
 def test_benchmark_synthetic_failure_without_music21_is_honest(workspace):
@@ -537,15 +553,20 @@ trials:
   - id: base
     tier: cpu-tiny
 """.format(seeds=ws['seeds']))
+    # v0.4.6: benchmark 失败/不可用会让 overall 变成 completed_with_warnings
+    # （默认退出码 1）；若 benchmark 真的完成则为 completed（退出码 0）。
     proc = _run(yaml_path, ws, ['--seed', '42'])
-    assert proc.returncode == 0, proc.stderr
     run_dir = _only_run(ws)
     bs = json.loads((run_dir / 'benchmark_status.json').read_text())
-    # 没有 music21 或生成失败 → failed/unavailable，绝不 completed 且无报告
+    st = _status(run_dir)
     if bs['status'] != 'completed':
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        assert st['status'] == 'completed_with_warnings'
         assert not (run_dir / 'benchmark_report.json').exists()
         assert bs.get('reason')
     else:
+        assert proc.returncode == 0, proc.stderr
+        assert st['status'] == 'completed'
         assert (run_dir / 'benchmark_report.json').is_file()
 
 

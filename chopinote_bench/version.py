@@ -26,7 +26,20 @@ BENCHMARK_VERSION = "v1.1"
 # 按本文件自己的冻结规则（"METRICS_VERSION 变化，表示指标实现或定义有改动"），
 # 这些都必须递增。
 # v0.4.5: L1 声部数门槛 4→8（voice_count 判据的分母变了，指标含义随之改变）。
-METRICS_VERSION = "5"
+#
+# v0.4.6: 从 "5" 递增到 "6"。
+#   - L1 合法性：新增 note_density / valid_bar_ratio / empty_span 三个硬/软
+#     判据；`has_notes` 收紧为仅表示「存在音符」，不再被当作内容完整性；
+#     同一份谱面的 L1 结果可能从 pass 变为 fail（例如大量空小节）。
+#   - L3 平行五/八度：改为**事件级声部运动判定**，区分平行五度、平行八度、
+#     同音保持（static）、斜向（oblique）、反向（contrary）；旧实现把
+#     「相邻小节代表音相同/反向」也算作平行，属于错误的指标定义。
+#   - L3 输出新增 rule_integrity（规则覆盖率）与 per-rule status；
+#     规则失败/不适用时不再记 0。
+#   历史报告（metrics_version="5"）的 L1/L3 数字与新版本不可直接比较；
+#   需要跨版本比较时必须在 metrics_version="6" 下重新评测（不需要重新训练
+#   模型，benchmark 可对同一 checkpoint 重跑）。
+METRICS_VERSION = "6"
 REPORT_SCHEMA_VERSION = "3"
 
 # ── 续写任务协议常量（v1 固定，不随模型变化）────────────────────

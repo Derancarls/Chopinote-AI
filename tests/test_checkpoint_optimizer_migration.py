@@ -547,7 +547,9 @@ def test_integration_trainer_load_checkpoint(tmp_path):
     torch.manual_seed(0)
     new = MusicTransformer(_cfg()).eval()
     trainer = Trainer(new, _cfg(), tc, torch.device('cpu'))
-    trainer.load_checkpoint(str(ckpt_path))
+    # v0.4.6: 手工构造的旧 checkpoint 没有 tokenizer 元数据；本测试只验证
+    # optimizer 迁移，显式 opt-in 危险兼容模式（语义校验另见 v046 测试）。
+    trainer.load_checkpoint(str(ckpt_path), allow_legacy_tokenizer=True)
 
     assert trainer.global_step == 7
     assert trainer._resume_opt_state is not None
@@ -627,7 +629,8 @@ def test_integration_ema_shape_mismatch_skipped(tmp_path):
     torch.manual_seed(0)
     new = MusicTransformer(_cfg()).eval()
     trainer = Trainer(new, _cfg(), tc, torch.device('cpu'))
-    trainer.load_checkpoint(str(ckpt_path))
+    # v0.4.6: 手工旧 checkpoint 无 tokenizer 元数据 → 显式 opt-in 兼容模式
+    trainer.load_checkpoint(str(ckpt_path), allow_legacy_tokenizer=True)
 
     # key_head 的 EMA 槽位必须保持当前初始化（未被旧 36 维张量覆盖）
     kh = trainer._ema_model['section_head.key_head.weight']

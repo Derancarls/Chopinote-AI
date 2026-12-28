@@ -378,4 +378,4 @@ def test_bench_max_voices_is_eight():
 def test_bench_metrics_version_bumped():
     from chopinote_bench import version as V
 
-    assert V.METRICS_VERSION == "5"
+    assert V.METRICS_VERSION == "6"

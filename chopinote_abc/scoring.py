@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .parser import Score, parse_musicxml
-from .constraints import evaluate_theory
+from .constraints import evaluate_theory, parallel_perfect_transitions
 from .metrics import compute_all_metrics
 
 
@@ -569,6 +569,10 @@ def review_musicxml(
 
     prev_bar_top_pitches: dict[int, int] = {}  # part → 上一 bar 最高音（声部交错检测）
 
+    # 平行五度/八度：与 Score 级规则共用事件级检测（v0.4.6）。
+    # 全谱只算一次，再按 t1 所在小节归属到各 bar。
+    parallel_transitions = parallel_perfect_transitions(score)
+
     for bar_num in sorted(bars.keys()):
         insp = BarInspection(bar=bar_num)
         part_notes = bars[bar_num]
@@ -628,55 +632,19 @@ def review_musicxml(
                         f'声部交错 P{p_low}(低) max={insp.pitch_max[p_low]} '
                         f'vs P{p_high}(高) min={insp.pitch_min[p_high]}')
 
-        # 平行五度/八度：比较不同声部/谱表的同时发声，而不是同一旋律
-        # 内部的相邻音程。
-        streams: dict[tuple[int, int], list] = {}
-        for part_idx, notes in part_notes.items():
-            for note in notes:
-                if note.is_rest or note.pitch is None:
-                    continue
-                key = (part_idx, int(note.voice))
-                streams.setdefault(key, []).append(note)
-        stream_items = sorted(streams.items())
-        for left_idx in range(len(stream_items)):
-            left_key, left_notes = stream_items[left_idx]
-            for right_idx in range(left_idx + 1, len(stream_items)):
-                right_key, right_notes = stream_items[right_idx]
-                if left_key == right_key:
-                    continue
-                left_by_onset: dict[float, int] = {}
-                for note in left_notes:
-                    onset = round(float(note.onset), 6)
-                    left_by_onset[onset] = max(
-                        left_by_onset.get(onset, -1), int(note.pitch))
-                right_by_onset: dict[float, int] = {}
-                for note in right_notes:
-                    onset = round(float(note.onset), 6)
-                    right_by_onset[onset] = max(
-                        right_by_onset.get(onset, -1), int(note.pitch))
-                common = sorted(set(left_by_onset) & set(right_by_onset))
-                for point_idx in range(len(common) - 1):
-                    t0, t1 = common[point_idx], common[point_idx + 1]
-                    left_move = left_by_onset[t1] - left_by_onset[t0]
-                    right_move = right_by_onset[t1] - right_by_onset[t0]
-                    if left_move == 0 or right_move == 0:
-                        continue
-                    if (left_move > 0) != (right_move > 0):
-                        continue
-                    interval_before = abs(
-                        left_by_onset[t0] - right_by_onset[t0]) % 12
-                    interval_after = abs(
-                        left_by_onset[t1] - right_by_onset[t1]) % 12
-                    if interval_before != interval_after:
-                        continue
-                    if interval_after == 7:
-                        insp.parallel_perfect.append(
-                            f'{left_key}->{right_key} bar{bar_num}: 平行五度')
-                        break
-                    if interval_after == 0:
-                        insp.parallel_perfect.append(
-                            f'{left_key}->{right_key} bar{bar_num}: 平行八度/同度')
-                        break
+        # 平行五度/八度：与 Score 级规则共用同一事件级检测（v0.4.6）。
+        # 逐 bar 归属：违规记到第二个事件 t1 所在的小节。
+        for tr in parallel_transitions:
+            if int(tr["measure"]) != bar_num:
+                continue
+            if tr["interval_after"] == 7:
+                insp.parallel_perfect.append(
+                    f'V{tr["voice_a"]}->V{tr["voice_b"]} '
+                    f'bar{bar_num}: 平行五度')
+            else:
+                insp.parallel_perfect.append(
+                    f'V{tr["voice_a"]}->V{tr["voice_b"]} '
+                    f'bar{bar_num}: 平行八度/同度')
 
         # 计分
         score = 1.0
