@@ -1,0 +1,61 @@
+\section{Related Work}
+\label{sec:related_work}
+
+% NOTE: this section is intentionally written WITHOUT citations. Every
+% paragraph below is a topic description only. Specific systems, authors, and
+% prior results must not be named until verified references have been added to
+% references.bib. See the placeholder paragraph at the end of this section.
+
+\paragraph{Symbolic music generation.}
+Symbolic music generation operates on discrete note-event representations
+rather than audio waveforms, which makes structural properties such as
+harmony, voice leading, and form directly addressable. Autoregressive
+decoder-only models trained on tokenised event sequences are a common
+formulation: a note event is decomposed into factor tokens (for example
+position, duration, pitch, velocity, and instrument), the resulting sequence
+is modelled with a causal Transformer, and generation proceeds token by token.
+Alternative formulations include encoder-decoder sequence models, diffusion and
+latent-variable models over note events, and reinforcement-learning or
+preference-based post-training. These families differ in their controllability
+and in how easily structural constraints can be injected, which motivates the
+design studied here.
+
+\paragraph{Structure-aware and hierarchical models.}
+Musical structure spans several timescales, from beat and bar up to phrase and
+section. Work in this direction typically introduces either an explicit
+hierarchy (a model that plans at a coarse level and generates conditioned on
+the plan) or an inductive bias that makes long-range relationships easier to
+represent (for example relative position encodings, segment-level attention
+biases, or memory mechanisms). The approach studied in this paper belongs to
+the second family: the backbone remains a flat causal Transformer, and
+structure enters through learned embeddings and attention biases rather than
+through a separate planning module.
+
+\paragraph{Music-theory-informed representation.}
+A complementary line of work encodes music-theoretic knowledge into the input
+representation rather than into the architecture. Examples include
+tonic-anchored pitch representations, chord and harmonic-function labels,
+cadence annotations, and rhythmic or textural descriptors. Such side channels
+can be supplied at training and inference time and may be predicted by
+auxiliary heads. A central difficulty is that side channels add parameters and
+compute whose relative importance changes with model scale, so their measured
+contribution can depend on the scale at which they are evaluated.
+
+\paragraph{Evaluation of symbolic music.}
+Evaluation of symbolic music generation is itself an open problem. Objective
+metrics range from distributional distances over note statistics to
+rule-based checks of music-theoretic validity, while human evaluation remains
+the reference standard but is expensive and hard to reproduce. Benchmarks that
+report a single aggregate score obscure which dimension improved, and metrics
+computed by the same pipeline that generated the music are vulnerable to
+self-consistency artefacts. This paper therefore adopts an evaluation protocol
+that reports independent dimensions separately and treats the training seed as
+the statistical unit.
+
+\paragraph{Placeholder: citations pending.}
+\textbf{CITATIONS PENDING.} This section contains no references at the time of
+writing. Verified references covering the four topics above must be added to
+\texttt{references.bib} before submission, and each sentence that asserts a
+property of prior work must be attributed to a specific verified source. No
+system, author, venue, or result is named here as fact until such a reference
+exists.

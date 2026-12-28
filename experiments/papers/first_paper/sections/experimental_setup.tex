@@ -1,0 +1,105 @@
+\section{Experimental Setup}
+\label{sec:setup}
+
+This section describes the experimental protocol. It states how experiments are
+declared, executed, and analysed. No results are reported here.
+
+\subsection{Ablation Protocol}
+\label{sec:ablation-protocol}
+
+Ablations are declared as YAML suites under \texttt{experiments/suites/}. Each
+suite contains a \texttt{baseline} block and a \texttt{trials} list. A trial
+may override three disjoint groups of settings:
+\begin{itemize}
+  \item \texttt{model}: \texttt{ModelConfig} flags controlling the
+        structure-aware components listed in
+        Section~\ref{sec:methodology};
+  \item \texttt{train}: \texttt{TrainingConfig} fields such as step counts,
+        learning rate, batch size, and gradient accumulation;
+  \item \texttt{gen}: generation-side parameters such as temperature, top-$k$,
+        and length limits.
+\end{itemize}
+\texttt{repeat\_seeds} lists the random seeds used for a suite, so that each
+condition is evaluated over multiple independent training runs rather than a
+single run. Trials are executed by \texttt{experiments/tools/run.py}, and each
+experiment receives an isolated run directory under
+\texttt{experiments/runs/<experiment\_id>/}. Unknown YAML fields are rejected
+rather than silently ignored, so a mistyped key cannot turn a trial into an
+undetected baseline re-run.
+
+\subsection{Cost Tiers}
+\label{sec:cost-tiers}
+
+Experiments are assigned one of four cost tiers: \texttt{infer} (a fixed
+checkpoint with only generation-side parameters varied), \texttt{proxy-s} and
+\texttt{proxy-l} (two reduced model scales used for screening and
+confirmation), and \texttt{full} (the full training configuration). The two
+proxy tiers are used to make a broad set of ablations affordable, with the
+intention that any difference observed at proxy scale is re-checked at the next
+scale before being treated as a finding.
+
+\paragraph{Proxy-scale warning.}
+Proxy models exaggerate the side-channel parameter share. Structure-aware side
+channels are small parameter blocks whose size grows linearly with
+$d_{\text{model}}$ while the backbone grows faster, so a reduced-width model
+allocates a larger fraction of its parameters to side channels than the full
+model does. Ablation magnitudes measured at proxy scale are therefore only
+directional and may overstate the effect of removing a side channel. Proxy
+results must not be presented as evidence about the full-scale model, and any
+claim of a scale-dependent effect requires an experiment at the larger tier.
+
+\subsection{Evaluation Tracks}
+\label{sec:evaluation}
+
+Two complementary evaluation tracks are used.
+
+\paragraph{Internal C-layer scoring.}
+Generation quality is scored by an internal evaluation layer
+(\texttt{scripts/train/batch\_evaluate.py}), which reports a
+\texttt{total\_score} together with novelty and diversity. This track is
+convenient for repeated screening because it is fast and runs within the same
+pipeline as generation, but it is not model-agnostic and its scores are not
+directly comparable to external systems.
+
+\paragraph{Chopinote Bench.}
+The model-agnostic Chopinote Bench (\texttt{chopinote\_bench}) is a
+symbolic-music continuation benchmark with independent dimensions: L1 legality,
+L2 distribution fidelity, L3 music-theory rules (including harmony stability,
+tonal stability, and motif diversity), L4 relation to the seed, and an optional
+L5 LLM judge. The benchmark deliberately reports no single total score, so that
+a change in one dimension cannot be hidden by an aggregate. The benchmark
+version used here is v1.1 with metrics version 5.
+
+\paragraph{Generated-sample archive.}
+Generated samples are archived as raw MusicXML together with token files. Each
+sample is traceable to its experiment id, checkpoint, seed, sample index,
+temperature, and generation configuration, so that any reported number can be
+traced back to the specific generation that produced it.
+
+\subsection{Statistical Protocol}
+\label{sec:statistics}
+
+Each independent training run (one random seed) is the statistical unit.
+Multiple generations from the same trained model are not treated as independent
+training replicates, and the sample size $n$ for a comparison is the number of
+independent training runs, not the number of generated samples. The analysis
+reports the mean, standard deviation, and sample count; bootstrap confidence
+intervals for differences from the baseline; effect sizes; and a
+multiple-comparison correction across the set of reported comparisons. Small
+sample sizes are marked exploratory rather than confirmatory, and differences
+that fall within the observed seed-to-seed variation of the baseline are
+treated as no difference.
+
+\subsection{Evidence-Registry Discipline}
+\label{sec:evidence}
+
+Every claim that would appear in this paper must first exist in the evidence
+registry (\texttt{evidence/registry.json}) as an entry recording its claim
+identifier, the research question it addresses, the experiments it draws on,
+the metric and analysis, the supporting benchmark reports and generated works,
+and a support status. Only claims whose support status is other than
+\texttt{not\_tested} may be stated as results. Claims that are
+\texttt{unsupported} are reported as negative results rather than omitted, and
+claims that are \texttt{partially\_supported} must be stated with the
+qualification recorded in the registry. At the time of writing the registry
+contains no supported claims, and this paper reports no results.

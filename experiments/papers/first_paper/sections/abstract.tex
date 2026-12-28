@@ -1,0 +1,19 @@
+% Abstract. Status: DRAFT SKELETON -- no experimental results exist yet.
+Autoregressive symbolic music models generate fluent note sequences but often
+lack the long-range structural organisation that makes a piano piece coherent:
+harmonic consistency across phrases, clear sectional form, independent voice
+lines, and expressive gestures such as cadences and figuration. This paper
+describes a structure-aware autoregressive decoder-only Transformer for
+symbolic piano music generation that augments a REMI-like token vocabulary
+with continuous multi-granularity Sliding Scale Field (SSF) chroma
+representations, a section-aware attention bias, per-voice identity and voice
+attention biases, figuration and cadence embeddings, a duration-saturation
+embedding, and functional-harmony side channels, together with auxiliary
+training losses that can be enabled independently of the backbone. We describe
+the implemented architecture, the two-phase training curriculum, the ablation
+protocol, and a model-agnostic symbolic-music benchmark used for evaluation.
+
+\emph{Experimental results are not yet available.} No quantitative or
+qualitative finding is reported in this draft; all results, tables, and
+conclusions are pending and will be stated only from entries recorded in the
+project's evidence registry (\texttt{evidence/registry.json}).

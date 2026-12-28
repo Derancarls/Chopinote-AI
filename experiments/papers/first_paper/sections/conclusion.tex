@@ -1,0 +1,24 @@
+\section{Conclusion}
+\label{sec:conclusion}
+
+This paper has described a structure-aware autoregressive decoder-only
+Transformer for symbolic piano music generation, in which a REMI-like token
+vocabulary of 654 tokens is augmented with continuous multi-granularity
+Sliding Scale Field chroma representations, a section-aware attention bias,
+per-voice identity and voice attention biases, figuration and cadence
+embeddings, a duration-saturation embedding, and functional-harmony side
+channels. Each component is individually switchable, and auxiliary losses can
+be enabled independently of the backbone. The engineering contribution is the
+combination of a fully ablatable architecture, a declarative ablation protocol
+with repeated training seeds and explicit cost tiers, and a two-track
+evaluation protocol that reports independent benchmark dimensions rather than
+a single score, all under an evidence-registry discipline in which every
+reported claim is traceable to a registered experiment and analysis.
+
+\textbf{The experiments are pending.} No experimental result has been recorded,
+no research question has been answered, and this paper makes no claim about the
+effect of any component. The six research questions of
+Section~\ref{sec:introduction} remain open. Future work is to execute the
+ablation suites, analyse the results at the training-seed level, and populate
+the evidence registry; only then can the results, discussion, and conclusion
+sections be written with substantive findings.

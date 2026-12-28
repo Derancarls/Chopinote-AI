@@ -1,0 +1,705 @@
+{
+  "statistics": {
+    "version": "chopinote-exp-stats/1.0",
+    "statistical_unit": "training_run (one seed per run)",
+    "bootstrap": {
+      "iters": 5000,
+      "rng_seed": 20261225,
+      "confidence": 0.95,
+      "method": "percentile"
+    },
+    "permutation_test": {
+      "iters": 5000,
+      "rng_seed": 20261226,
+      "two_sided": true
+    },
+    "effect_size": "hedges_g",
+    "multiple_comparison": "holm_bonferroni (within metric across trials)",
+    "min_runs_for_inference": 2,
+    "failed_runs_are_not_zero": true,
+    "multi_sample_note": "同一次运行的多个生成样本先取均值，统计单元是 run/seed"
+  },
+  "n_runs": 2,
+  "suites": {
+    "cpu_tiny_demo": {
+      "baseline_n_completed": 1,
+      "baseline_n_runs": 1,
+      "trials": {
+        "baseline": {
+          "n_runs": 1,
+          "n_completed": 1,
+          "n_failed": 0,
+          "seeds": [
+            42
+          ],
+          "tier": "cpu-tiny",
+          "statuses": {
+            "completed": 1
+          },
+          "metrics": {
+            "train_loss": {
+              "n": 1,
+              "mean": 5.607573986053467,
+              "std": null,
+              "min": 5.607573986053467,
+              "max": 5.607573986053467,
+              "values": [
+                5.607573986053467
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "validation_loss": {
+              "n": 1,
+              "mean": 6.415063858032227,
+              "std": null,
+              "min": 6.415063858032227,
+              "max": 6.415063858032227,
+              "values": [
+                6.415063858032227
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "token_loss": {
+              "n": 1,
+              "mean": 5.604188919067383,
+              "std": null,
+              "min": 5.604188919067383,
+              "max": 5.604188919067383,
+              "values": [
+                5.604188919067383
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "eval_score_mean": {
+              "n": 1,
+              "mean": 0.5905005898483225,
+              "std": null,
+              "min": 0.5905005898483225,
+              "max": 0.5905005898483225,
+              "values": [
+                0.5905005898483225
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "eval_score_min": {
+              "n": 1,
+              "mean": 0.5832697365534762,
+              "std": null,
+              "min": 0.5832697365534762,
+              "max": 0.5832697365534762,
+              "values": [
+                0.5832697365534762
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "analysis_voice_independence_mean": {
+              "n": 1,
+              "mean": 0.45420160139987725,
+              "std": null,
+              "min": 0.45420160139987725,
+              "max": 0.45420160139987725,
+              "values": [
+                0.45420160139987725
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "analysis_theory_mean": {
+              "n": 1,
+              "mean": 0.29999999999999993,
+              "std": null,
+              "min": 0.29999999999999993,
+              "max": 0.29999999999999993,
+              "values": [
+                0.29999999999999993
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "throughput_tokens_per_sec": {
+              "n": 1,
+              "mean": 2901.7755326099223,
+              "std": null,
+              "min": 2901.7755326099223,
+              "max": 2901.7755326099223,
+              "values": [
+                2901.7755326099223
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "step_time_sec": {
+              "n": 1,
+              "mean": 0.3528873920440674,
+              "std": null,
+              "min": 0.3528873920440674,
+              "max": 0.3528873920440674,
+              "values": [
+                0.3528873920440674
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "eval_diversity_mean": {
+              "n": 1,
+              "mean": 1.6022347834763635,
+              "std": null,
+              "min": 1.6022347834763635,
+              "max": 1.6022347834763635,
+              "values": [
+                1.6022347834763635
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "eval_novelty_mean": {
+              "n": 1,
+              "mean": 0.0,
+              "std": null,
+              "min": 0.0,
+              "max": 0.0,
+              "values": [
+                0.0
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "eval_samples": {
+              "n": 1,
+              "mean": 2.0,
+              "std": null,
+              "min": 2.0,
+              "max": 2.0,
+              "values": [
+                2.0
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "eval_score_max": {
+              "n": 1,
+              "mean": 0.5977314431431688,
+              "std": null,
+              "min": 0.5977314431431688,
+              "max": 0.5977314431431688,
+              "values": [
+                0.5977314431431688
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "eval_success": {
+              "n": 1,
+              "mean": 2.0,
+              "std": null,
+              "min": 2.0,
+              "max": 2.0,
+              "values": [
+                2.0
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "grad_norm": {
+              "n": 1,
+              "mean": 2.828125,
+              "std": null,
+              "min": 2.828125,
+              "max": 2.828125,
+              "values": [
+                2.828125
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "learning_rate": {
+              "n": 1,
+              "mean": 0.0,
+              "std": null,
+              "min": 0.0,
+              "max": 0.0,
+              "values": [
+                0.0
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "train_steps_logged": {
+              "n": 1,
+              "mean": 20.0,
+              "std": null,
+              "min": 20.0,
+              "max": 20.0,
+              "values": [
+                20.0
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "validation_loss_min": {
+              "n": 1,
+              "mean": 6.415063858032227,
+              "std": null,
+              "min": 6.415063858032227,
+              "max": 6.415063858032227,
+              "values": [
+                6.415063858032227
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            }
+          }
+        }
+      }
+    },
+    "infer_demo": {
+      "baseline_n_completed": 1,
+      "baseline_n_runs": 1,
+      "trials": {
+        "baseline": {
+          "n_runs": 1,
+          "n_completed": 1,
+          "n_failed": 0,
+          "seeds": [
+            42
+          ],
+          "tier": "infer",
+          "statuses": {
+            "completed": 1
+          },
+          "metrics": {
+            "eval_score_mean": {
+              "n": 1,
+              "mean": 0.585476849818851,
+              "std": null,
+              "min": 0.585476849818851,
+              "max": 0.585476849818851,
+              "values": [
+                0.585476849818851
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "eval_score_min": {
+              "n": 1,
+              "mean": 0.5612628917302245,
+              "std": null,
+              "min": 0.5612628917302245,
+              "max": 0.5612628917302245,
+              "values": [
+                0.5612628917302245
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "bench_l1_pass_rate": {
+              "n": 1,
+              "mean": 1.0,
+              "std": null,
+              "min": 1.0,
+              "max": 1.0,
+              "values": [
+                1.0
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "bench_l4_key_match_rate": {
+              "n": 1,
+              "mean": 1.0,
+              "std": null,
+              "min": 1.0,
+              "max": 1.0,
+              "values": [
+                1.0
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "bench_l4_time_sig_match_rate": {
+              "n": 1,
+              "mean": 1.0,
+              "std": null,
+              "min": 1.0,
+              "max": 1.0,
+              "values": [
+                1.0
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "bench_l4_motif_recurrence_rate": {
+              "n": 1,
+              "mean": 0.0,
+              "std": null,
+              "min": 0.0,
+              "max": 0.0,
+              "values": [
+                0.0
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "bench_l3_parallel_fifths_per_100_bars": {
+              "n": 1,
+              "mean": 3.125,
+              "std": null,
+              "min": 3.125,
+              "max": 3.125,
+              "values": [
+                3.125
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "bench_l3_parallel_octaves_per_100_bars": {
+              "n": 1,
+              "mean": 6.25,
+              "std": null,
+              "min": 6.25,
+              "max": 6.25,
+              "values": [
+                6.25
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "bench_l3_voice_distance_per_100_bars": {
+              "n": 1,
+              "mean": 15.625,
+              "std": null,
+              "min": 15.625,
+              "max": 15.625,
+              "values": [
+                15.625
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "bench_failure_rate": {
+              "n": 1,
+              "mean": 0.0,
+              "std": null,
+              "min": 0.0,
+              "max": 0.0,
+              "values": [
+                0.0
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "analysis_voice_independence_mean": {
+              "n": 1,
+              "mean": 0.46341944872335583,
+              "std": null,
+              "min": 0.46341944872335583,
+              "max": 0.46341944872335583,
+              "values": [
+                0.46341944872335583
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "analysis_theory_mean": {
+              "n": 1,
+              "mean": 0.17499999999999993,
+              "std": null,
+              "min": 0.17499999999999993,
+              "max": 0.17499999999999993,
+              "values": [
+                0.17499999999999993
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "bench_l3_leading_tone_per_100_bars": {
+              "n": 1,
+              "mean": 34.375,
+              "std": null,
+              "min": 34.375,
+              "max": 34.375,
+              "values": [
+                34.375
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "bench_l3_voice_crossing_per_100_bars": {
+              "n": 1,
+              "mean": 90.625,
+              "std": null,
+              "min": 90.625,
+              "max": 90.625,
+              "values": [
+                90.625
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "bench_l4_contour_recurrence_rate": {
+              "n": 1,
+              "mean": 1.0,
+              "std": null,
+              "min": 1.0,
+              "max": 1.0,
+              "values": [
+                1.0
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "bench_n_expected": {
+              "n": 1,
+              "mean": 1.0,
+              "std": null,
+              "min": 1.0,
+              "max": 1.0,
+              "values": [
+                1.0
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "bench_n_legal": {
+              "n": 1,
+              "mean": 1.0,
+              "std": null,
+              "min": 1.0,
+              "max": 1.0,
+              "values": [
+                1.0
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "eval_diversity_mean": {
+              "n": 1,
+              "mean": 0.9324677002820834,
+              "std": null,
+              "min": 0.9324677002820834,
+              "max": 0.9324677002820834,
+              "values": [
+                0.9324677002820834
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "eval_novelty_mean": {
+              "n": 1,
+              "mean": 0.6515464751653598,
+              "std": null,
+              "min": 0.6515464751653598,
+              "max": 0.6515464751653598,
+              "values": [
+                0.6515464751653598
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "eval_samples": {
+              "n": 1,
+              "mean": 2.0,
+              "std": null,
+              "min": 2.0,
+              "max": 2.0,
+              "values": [
+                2.0
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "eval_score_max": {
+              "n": 1,
+              "mean": 0.6096908079074773,
+              "std": null,
+              "min": 0.6096908079074773,
+              "max": 0.6096908079074773,
+              "values": [
+                0.6096908079074773
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            },
+            "eval_success": {
+              "n": 1,
+              "mean": 2.0,
+              "std": null,
+              "min": 2.0,
+              "max": 2.0,
+              "values": [
+                2.0
+              ],
+              "n_failed": 0,
+              "n_missing": 0,
+              "available": true,
+              "exploratory": true,
+              "interpretation": "baseline",
+              "significance_claim": "none"
+            }
+          }
+        }
+      }
+    }
+  }
+}

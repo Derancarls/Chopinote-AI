@@ -1,0 +1,5 @@
+experiment_id,trial,seed,voice,independence
+cpu_tiny_demo__baseline__seed42__20261225T123607Z,cpu_tiny_demo:baseline,42,0,0.4976911976911977
+cpu_tiny_demo__baseline__seed42__20261225T123607Z,cpu_tiny_demo:baseline,42,1,0.4107120051085568
+infer_demo__baseline__seed42__20261225T124257Z,infer_demo:baseline,42,0,0.49396766169154227
+infer_demo__baseline__seed42__20261225T124257Z,infer_demo:baseline,42,1,0.4328712357551694

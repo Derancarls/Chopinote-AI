@@ -1,0 +1,68 @@
+\section{Results}
+\label{sec:results}
+
+\textbf{No experimental results have been recorded yet.} No number, table
+entry, p-value, confidence interval, effect size, or human-evaluation score is
+reported in this draft. The table below is a placeholder whose cells are filled
+only from the evidence registry (\texttt{evidence/registry.json}) once the
+corresponding experiments have been run and analysed.
+
+\input{tables/results_placeholder}
+
+\subsection{How Each Research Question Would Be Answered}
+\label{sec:results-plan}
+
+The following describes, for each research question, which comparison and
+which metrics would constitute an answer. It asserts no answer.
+
+\paragraph{RQ1 (SSF and harmonic consistency).}
+Would compare the baseline against the condition with SSF disabled
+(\texttt{use\_ssf: false}), holding all other settings fixed. The relevant
+measurements are the harmony-related dimensions of Chopinote Bench L3
+(harmony stability and tonal stability) and the internal scoring track, with
+the difference reported as a bootstrap confidence interval over training seeds.
+
+\paragraph{RQ2 (Section Attention and long-range structure).}
+Would compare the baseline against \texttt{use\_section\_attention: false},
+and separately against \texttt{use\_measure\_in\_section: false}. The relevant
+measurements are the structural dimensions of the benchmark (L3 motif
+diversity, L4 relation to the seed) and the structure-related dimensions of the
+internal track, evaluated on continuations long enough for section-level
+structure to be expressed.
+
+\paragraph{RQ3 (Voice Identity and voice independence).}
+Would compare the baseline against \texttt{use\_voice\_identity: false},
+\texttt{use\_voice\_bias: false}, and \texttt{use\_voice\_count: false}. The
+relevant measurements are voice-related metrics from the benchmark and
+independent voice-line statistics computed from the generated MusicXML, with
+differences reported over training seeds.
+
+\paragraph{RQ4 (Cadence and Figuration and expressiveness).}
+Would compare the baseline against \texttt{use\_cadence: false} and
+\texttt{use\_figuration: false}. The relevant measurements are the
+expressiveness- and texture-related dimensions of the benchmark together with
+the internal scoring track; because expressiveness is the least directly
+measurable dimension, any claim would require the optional L5 judge or a human
+listening study in addition to automatic metrics.
+
+\paragraph{RQ5 (auxiliary losses).}
+Would compare the baseline against conditions that disable individual auxiliary
+terms, including \texttt{use\_ssf\_reconstruction: false} and the other
+auxiliary-loss switches. The relevant measurements are the primary generation
+metrics together with validation loss; the question is whether an auxiliary
+loss produces a gain that is independent of the main objective and of the
+other auxiliary terms, which requires ablating the terms individually and
+jointly.
+
+\paragraph{RQ6 (scale persistence).}
+Would compare the direction and magnitude of each component's effect at
+\texttt{proxy-s}, \texttt{proxy-l}, and \texttt{full} scale. The relevant
+measurement is whether a difference that is present at a smaller scale persists
+at a larger one, which requires the same trial to be run at more than one cost
+tier. Because proxy-scale side-channel parameter share is exaggerated
+(Section~\ref{sec:cost-tiers}), a proxy-scale result alone cannot answer RQ6.
+
+\paragraph{Status.}
+All of the comparisons above are \textbf{pending}. As of this draft, no trial
+has produced a result that has entered the evidence registry, and
+Section~\ref{sec:results-plan} is a plan rather than a report.

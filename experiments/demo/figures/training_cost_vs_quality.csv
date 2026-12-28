@@ -1,0 +1,2 @@
+experiment_id,trial,seed,steps,step_time_sec,approx_train_sec,metric,value
+cpu_tiny_demo__baseline__seed42__20261225T123607Z,cpu_tiny_demo:baseline,42,20,0.3528873920440674,7.057747840881348,eval_score_mean,0.5905005898483225

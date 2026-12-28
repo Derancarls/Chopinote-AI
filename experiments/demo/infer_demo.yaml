@@ -1,0 +1,35 @@
+# infer 档演示：固定 checkpoint，只改生成侧；带自动 Benchmark 接入
+#
+# 需要 checkpoints_cpu/best.pt（仓库未跟踪的本地 CPU 小模型 checkpoint）。
+# 仅用于展示 infer 档链路与归档产物，不构成质量结论。
+#
+#   python experiments/tools/run.py experiments/demo/infer_demo.yaml --seed 42
+suite: infer_demo
+
+baseline:
+  tier: infer
+  checkpoint: checkpoints_cpu/best.pt
+  gen:
+    temperature: 1.0
+    top_k: 20
+    max_bars: 8
+    max_retries: 0
+    form: free
+    samples_per_seed: 1
+  repeat_seeds: [42, 7]
+
+data:
+  eval_seed_list: data/eval_seeds.txt
+  eval_after_train: false
+  benchmark_mode: synthetic
+  benchmark_synthetic_seeds: 1
+  benchmark_k: 1
+  benchmark_max_bars: 32
+  benchmark_temperature: 1.0
+  benchmark_top_k: 20
+  benchmark_seed: demo
+
+trials:
+  - id: base_gen
+    tier: infer
+    desc: 默认生成配置（链路演示）

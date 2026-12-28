@@ -1,0 +1,5 @@
+trial,metric,n,mean,std,values
+infer_demo:baseline,bench_l4_key_match_rate,1,1.0,,1.0
+infer_demo:baseline,bench_l4_time_sig_match_rate,1,1.0,,1.0
+infer_demo:baseline,bench_l4_motif_recurrence_rate,1,0.0,,0.0
+infer_demo:baseline,bench_l4_contour_recurrence_rate,1,1.0,,1.0

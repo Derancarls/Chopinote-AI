@@ -1,0 +1,2 @@
+experiment_id,trial,seed,tier,approx_params,metric,value
+cpu_tiny_demo__baseline__seed42__20261225T123607Z,cpu_tiny_demo:baseline,42,cpu-tiny,107904.0,eval_score_mean,0.5905005898483225

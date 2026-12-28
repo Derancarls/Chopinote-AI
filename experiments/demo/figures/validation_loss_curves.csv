@@ -1,0 +1,3 @@
+experiment_id,trial,seed,global_step,validation_loss
+cpu_tiny_demo__baseline__seed42__20261225T123607Z,cpu_tiny_demo:baseline,42,10,6.435373783111572
+cpu_tiny_demo__baseline__seed42__20261225T123607Z,cpu_tiny_demo:baseline,42,20,6.415063858032227

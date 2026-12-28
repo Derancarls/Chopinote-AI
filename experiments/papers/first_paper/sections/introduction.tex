@@ -1,0 +1,59 @@
+\section{Introduction}
+\label{sec:introduction}
+
+Symbolic piano music is a structured object: it unfolds over sections, obeys
+harmonic and tonal constraints, distributes material across independent voice
+lines, and is articulated by cadences and figuration patterns. Autoregressive
+decoder-only Transformers trained with next-token cross-entropy on a
+REMI-like token vocabulary reproduce local note statistics well, but local
+plausibility does not imply global musical coherence. A model may produce
+locally valid chords while drifting harmonically across a phrase, or produce
+correct note spellings while collapsing independent voices into a single
+undifferentiated stream.
+
+This paper studies whether structure-aware side channels and auxiliary
+training objectives can close that gap without abandoning the simplicity of
+the autoregressive next-token objective. The system we describe augments a
+decoder-only Transformer with continuous Sliding Scale Field (SSF) chroma
+representations, a section-aware attention bias, per-voice identity and voice
+attention biases, figuration and cadence embeddings, a duration-saturation
+embedding, and functional-harmony side channels, each of which can be
+individually enabled or disabled so that its contribution can be measured.
+
+\paragraph{Research questions.}
+\begin{itemize}
+  \item \textbf{RQ1} Do continuous multi-granularity SSF (Sliding Scale Field)
+        representations improve harmonic consistency?
+  \item \textbf{RQ2} Does Section Attention improve long-range musical
+        structure?
+  \item \textbf{RQ3} Does Voice Identity improve voice independence?
+  \item \textbf{RQ4} Do Cadence and Figuration improve musical expressiveness?
+  \item \textbf{RQ5} Do auxiliary losses bring independent gains?
+  \item \textbf{RQ6} Do the gains of each component persist in larger models?
+\end{itemize}
+
+\paragraph{Planned contributions.}
+We state these as planned contributions rather than claimed results; none of
+them has been validated experimentally at the time of writing.
+\begin{itemize}
+  \item A description of the implemented structure-aware architecture, in which
+        every structure-aware component is controlled by an explicit
+        configuration flag and can therefore be ablated in isolation.
+  \item An ablation protocol built on declarative YAML experiment suites with
+        repeated training seeds, explicit cost tiers, and isolated run
+        directories, so that component effects are measured against seed
+        variance rather than against a single run.
+  \item A two-track evaluation protocol that combines an internal generation
+        scoring layer with a model-agnostic symbolic-music continuation
+        benchmark reporting independent dimensions rather than a single score.
+  \item An evidence-registry discipline in which every claim in the paper is
+        traceable to a registered experiment, metric, and analysis, and in
+        which unsupported claims are marked rather than omitted.
+\end{itemize}
+
+The remainder of this paper describes the architecture
+(Section~\ref{sec:methodology}), the experimental protocol
+(Section~\ref{sec:setup}), and the planned analysis
+(Sections~\ref{sec:results}--\ref{sec:conclusion}). No experimental results
+have been recorded yet; Section~\ref{sec:results} states explicitly which
+measurements each research question requires.

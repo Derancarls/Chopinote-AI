@@ -27,6 +27,7 @@ from .checkpoint import (
     tokenizer_metadata,
 )
 from .dataset import TokenDataset, collate_fn, collate_fn_packed
+from .metrics_log import MetricWindow, MetricsRecorder
 
 try:
     from liger_kernel.transformers import LigerCrossEntropyLoss
@@ -282,6 +283,31 @@ def _clone_state_to_cpu(value):
     return value
 
 
+def _training_config_snapshot(train_config):
+    """把 TrainingConfig 转成可 torch.save 的纯数据（剔除 DataLoader 等对象）。"""
+    data = {}
+    for key, value in asdict(train_config).items():
+        if key == 'phases':
+            continue
+        data[key] = value
+    phases = getattr(train_config, 'phases', None)
+    if phases:
+        data['phases'] = [
+            {
+                'name': getattr(p, 'name', ''),
+                'total_steps': getattr(p, 'total_steps', None),
+                'data_split_file': getattr(p, 'data_split_file', None),
+                'warmup_steps': getattr(p, 'warmup_steps', None),
+                'lr': getattr(p, 'lr', None),
+                'save_steps': getattr(p, 'save_steps', None),
+                'eval_steps': getattr(p, 'eval_steps', None),
+                'max_eval_batches': getattr(p, 'max_eval_batches', None),
+            }
+            for p in phases
+        ]
+    return data
+
+
 def _build_packed_mask(seq_ids: torch.Tensor) -> torch.Tensor:
     """v0.3.4: 从 seq_ids 构建 block-diagonal causal mask。
 
@@ -437,6 +463,18 @@ class Trainer:
         self.writer = SummaryWriter(log_dir=train_config.log_dir)
         logger.info(f'TensorBoard 日志目录: {train_config.log_dir}')
 
+        # 机器可读 JSONL 指标（主来源；TensorBoard 只是辅助）
+        self._metrics = MetricsRecorder(
+            getattr(train_config, 'metrics_jsonl_path', None),
+            getattr(train_config, 'experiment_id', '') or '')
+        self._current_phase_name = ''
+        self._current_phase_local_step = 0
+        self._resume_phase_name = None
+        self._resume_phase_local_step = 0
+        self._completed_phases: list[str] = []
+        self._resumed_from_checkpoint = False
+        self._nan_skips = 0
+
         # 创建输出目录
         Path(train_config.output_dir).mkdir(parents=True, exist_ok=True)
         Path(train_config.log_dir).mkdir(parents=True, exist_ok=True)
@@ -448,8 +486,12 @@ class Trainer:
             self._tokenizer = REMITokenizer()
         return self._tokenizer
 
-    def save_checkpoint(self, loss: float):
-        """异步保存 checkpoint + cleanup（上个线程确保完成）。"""
+    def save_checkpoint(self, loss: float, phase_complete: bool = False):
+        """异步保存 checkpoint + cleanup（上个线程确保完成）。
+
+        phase_complete=True 表示这是某个 phase 的收尾保存，checkpoint 的
+        ``completed_phases`` 会把当前 phase 记为已完成（供 resume 跳过）。
+        """
         # 等待上一个保存线程完成（避免并发写 best.pt / 旧的 step 文件）
         self._join_save_thread()
 
@@ -476,6 +518,13 @@ class Trainer:
         if is_best:
             self.best_loss = loss
         backup_dir = str(self.backup_dir)
+        phase_name = self._current_phase_name
+        completed_phases = list(self._completed_phases)
+        if phase_complete and phase_name and phase_name not in completed_phases:
+            completed_phases.append(phase_name)
+        keep_latest = int(getattr(self.train_config, 'checkpoint_keep_latest', 2) or 2)
+        experiment_id = getattr(self.train_config, 'experiment_id', '') or ''
+        train_cfg_snapshot = _training_config_snapshot(self.train_config)
 
         def _do_save():
             _output = Path(output_dir)
@@ -493,6 +542,13 @@ class Trainer:
                 'config': asdict(self.model_config),
                 'ema_state_dict': ema_cpu,  # immutable CPU snapshot
                 'rng_state': rng_state,
+                # resume 需要的 phase 进度与实验标识
+                'phase_name': phase_name,
+                'phase_local_step': self._current_phase_local_step,
+                'completed_phases': completed_phases,
+                'experiment_id': experiment_id,
+                'training_config': train_cfg_snapshot,
+                'is_final': bool(phase_complete),
                 **_tk_meta,
             }
             torch.save(step_state, step_path)
@@ -505,18 +561,19 @@ class Trainer:
             shutil.copy2(step_path, backup_path)
             logger.info(f'Backup saved: {backup_path}')
 
-            # 清理旧文件（保留最新 2 个）
-            step_files = sorted(
-                _output.glob('step_*.pt'),
-                key=lambda p: int(p.stem.split('_')[1]),
-            )
-            for f in step_files[:-2]:
-                f.unlink()
-                logger.info(f'Deleted old checkpoint: {f}')
-                b = _backup / f.name
-                if b.exists():
-                    b.unlink()
-                    logger.info(f'Deleted old backup: {b}')
+            # 清理旧文件（保留最新 keep_latest 个；-1 = 全部保留）
+            if keep_latest >= 1:
+                step_files = sorted(
+                    _output.glob('step_*.pt'),
+                    key=lambda p: int(p.stem.split('_')[1]),
+                )
+                for f in step_files[:-keep_latest]:
+                    f.unlink()
+                    logger.info(f'Deleted old checkpoint: {f}')
+                    b = _backup / f.name
+                    if b.exists():
+                        b.unlink()
+                        logger.info(f'Deleted old backup: {b}')
 
             # ── best checkpoint（原子写入）─────────────────
             if is_best:
@@ -528,6 +585,10 @@ class Trainer:
                     'loss': loss,
                     'config': asdict(self.model_config),
                     'ema_state_dict': ema_cpu,
+                    'experiment_id': experiment_id,
+                    'phase_name': phase_name,
+                    'phase_local_step': self._current_phase_local_step,
+                    'training_config': train_cfg_snapshot,
                     **_tk_meta,
                 }
                 torch.save(best_state, tmp_path)
@@ -546,8 +607,15 @@ class Trainer:
             self._save_thread.join()
             self._save_thread = None
 
-    def _cleanup_old_checkpoints(self, keep_latest: int = 2):
-        """保留最新的 keep_latest 个 step checkpoint，删除更早的（含备份）。"""
+    def _cleanup_old_checkpoints(self, keep_latest: int | None = None):
+        """保留最新的 keep_latest 个 step checkpoint，删除更早的（含备份）。
+
+        keep_latest=-1 表示全部保留；None 时用 TrainingConfig.checkpoint_keep_latest。
+        """
+        if keep_latest is None:
+            keep_latest = int(getattr(self.train_config, 'checkpoint_keep_latest', 2) or 2)
+        if keep_latest < 0:
+            return
         output_dir = Path(self.train_config.output_dir)
         step_files = sorted(
             output_dir.glob('step_*.pt'),
@@ -682,6 +750,15 @@ class Trainer:
         self._resume_sched_state = checkpoint.get('scheduler_state_dict')
         self.global_step = checkpoint['step']
         self.best_loss = checkpoint.get('loss', float('inf'))
+        # ── phase 进度（resume 时跳过已完成 phase，不重跑当前 phase）──
+        self._resumed_from_checkpoint = True
+        self._resume_phase_name = checkpoint.get('phase_name')
+        self._resume_phase_local_step = int(checkpoint.get('phase_local_step', 0) or 0)
+        self._completed_phases = list(checkpoint.get('completed_phases', []) or [])
+        logger.info(
+            'checkpoint phase 状态: phase=%r local_step=%s completed=%s',
+            self._resume_phase_name, self._resume_phase_local_step,
+            self._completed_phases)
         # ── 恢复 RNG 状态（保证 resume 后裁剪/洗牌序列可复现）──
         rng_state = checkpoint.get('rng_state')
         if rng_state is not None:
@@ -772,6 +849,10 @@ class Trainer:
         config = self.train_config
 
         for phase_idx, phase in enumerate(config.phases):
+            if phase.name in self._completed_phases:
+                logger.info(f'Phase {phase_idx+1}/{len(config.phases)}: '
+                            f'{phase.name} 已完成，resume 跳过')
+                continue
             logger.info(f'{"="*60}')
             logger.info(f'Phase {phase_idx+1}/{len(config.phases)}: {phase.name}')
             logger.info(f'  数据: {phase.data_split_file}')
@@ -821,6 +902,8 @@ class Trainer:
                 eval_steps=phase.eval_steps, save_steps=phase.save_steps,
                 val_dataloader=val_dataloader,
             )
+            if phase.name not in self._completed_phases:
+                self._completed_phases.append(phase.name)
             logger.info(f'Phase {phase.name} 完成 (global_step={self.global_step})')
 
         self.writer.close()
@@ -907,9 +990,20 @@ class Trainer:
             self._resume_opt_state = None
             self._resume_sched_state = None
 
-        # 恢复训练时，用 global_step 偏移 phase 内计数器，让显示从真实进度开始
-        resume_offset = self.global_step if phase_name else 0
-        adjusted_total = total_steps + resume_offset
+        # 恢复训练时从 checkpoint 记录的本 phase 进度继续，而不是重跑整个
+        # phase（旧实现从 0 重跑，预算会翻倍）。旧 checkpoint 没有 phase
+        # 信息时保守地按 global_step 推断；无法推断则从头开始该 phase。
+        resume_start = 0
+        if self._resumed_from_checkpoint and self._resume_phase_name == phase_name:
+            resume_start = min(self._resume_phase_local_step, total_steps)
+        elif (self._resumed_from_checkpoint and not phase_name
+              and self._resume_phase_name is None):
+            resume_start = min(self.global_step, total_steps)
+        elif self._resumed_from_checkpoint and phase_name and self._resume_phase_name is None:
+            # legacy checkpoint：无 phase 记录，按 global_step 估算本 phase 起点
+            resume_start = min(self.global_step, total_steps)
+        resume_offset = resume_start
+        adjusted_total = total_steps
 
         model.train()
         model.set_gradient_checkpointing(config.gradient_checkpointing)
@@ -924,10 +1018,22 @@ class Trainer:
 
         total_loss = 0.0
         start_time = time.time()
-        local_step = 0
+        local_step = resume_start
         accum = 0
         epoch = 0
         _vocab_checked = False
+        self._current_phase_name = phase_name
+        self._current_phase_local_step = local_step
+        # 每步计时（用于吞吐与 step_time 指标；不引入额外同步）
+        _win = MetricWindow()
+        _win_start = time.time()
+        _win_tokens = 0
+        _win_optimizer_steps = 0
+        _win_flags: dict[str, bool] = {}
+        _last_log_time = time.time()
+        _last_log_tokens = 0
+        _last_log_steps = 0
+        _consecutive_nan_skips = 0
 
         while local_step < total_steps:
             for batch in dataloader:
@@ -1041,20 +1147,32 @@ class Trainer:
                     loss = self._compute_weighted_loss(
                         logits, labels, input_ids, prefix,
                         seq_ids=seq_ids_tensor)
+                    token_loss_val = loss.detach().item()
                     # ── Z-loss（压制 logit 漂移）─────────
                     # Mask to real positions: .mean() over the padded tensor
                     # makes the CE:z-loss ratio depend on how much padding
                     # the batch happened to need.
+                    z_loss_val = 0.0
                     if config.z_loss_weight > 0:
                         z_valid = (labels != -100)
                         n_z = int(z_valid.sum())
                         if n_z > 0:
                             z_sq = logits.float().pow(2).mean(dim=-1)
-                            loss = loss + config.z_loss_weight * (
-                                z_sq * z_valid).sum() / n_z
+                            z_term = (z_sq * z_valid).sum() / n_z
+                            z_loss_val = z_term.item()
+                            loss = loss + config.z_loss_weight * z_term
                     sec_loss_val = 0.0
                     ssf_loss_val = 0.0
                     cadence_contra_val = 0.0
+                    section_loss_val = 0.0
+                    key_loss_val = 0.0
+                    _has_section_targets = False
+                    _has_key_loss = False
+                    _has_ssf_recon = False
+                    _has_cadence_contra = False
+                    _has_mtp = False
+                    _mtp_enabled = (mtp_logits is not None
+                                    and model.config.num_mtp_heads > 0)
 
                     # Section prediction loss (v0.3.0: key=MSE, type=CE)
                     if sec_head_logits is not None:
@@ -1066,6 +1184,8 @@ class Trainer:
                                 sec_types_target, ignore_index=-1, reduction='mean',
                             )
                             sec_loss_val = types_loss.item()
+                            section_loss_val = sec_loss_val
+                            _has_section_targets = True
                             loss = loss + model.config.sec_loss_weight * types_loss
                         # key_head → 离散调性分类（CE on sec_keys_target）。
                         #
@@ -1081,7 +1201,9 @@ class Trainer:
                             key_loss = _key_classification_loss(
                                 sec_head_logits['key'], keys_target)
                             if key_loss is not None:
-                                sec_loss_val += key_loss.item()
+                                key_loss_val = key_loss.item()
+                                _has_key_loss = True
+                                sec_loss_val += key_loss_val
                                 loss = loss + (model.config.sec_key_loss_weight
                                                * key_loss)
 
@@ -1093,6 +1215,7 @@ class Trainer:
                             ssf_pred, ssf_target, valid_mask, model.config,
                             device=self.device)
                         ssf_loss_val = ssf_loss.item()
+                        _has_ssf_recon = True
                         loss = loss + model.config.ssf_loss_weight * ssf_loss
 
                     # ── v0.3.4: MTP loss (Multi-Token Prediction) ──
@@ -1125,6 +1248,7 @@ class Trainer:
                                 mtp_loss_component = weight * mtp_ce / n_mtp
                                 loss = loss + mtp_loss_component
                                 mtp_loss_val += mtp_loss_component.item()
+                                _has_mtp = True
 
                     # ── v0.3.4: Cadence contrastive loss (NT-Xent) ─
                     cadence_contra_val = 0.0
@@ -1134,7 +1258,36 @@ class Trainer:
                             cadence_proj, cadence_tgt, labels, model.config,
                             seq_ids=seq_ids_tensor)
                         cadence_contra_val = cadence_contra_loss.detach().item()
+                        _has_cadence_contra = True
                         loss = loss + model.config.cadence_contrastive_weight * cadence_contra_loss
+
+                # ── JSONL 指标窗口累加（与 TB 同一批数值，供机器读取）──
+                _win.add('token_loss', token_loss_val)
+                if config.z_loss_weight > 0:
+                    _win.add('z_loss', z_loss_val)
+                if _has_section_targets:
+                    _win.add('section_loss', section_loss_val)
+                if _has_key_loss:
+                    _win.add('key_loss', key_loss_val)
+                if _has_ssf_recon:
+                    _win.add('ssf_reconstruction_loss', ssf_loss_val)
+                if _has_mtp:
+                    _win.add('mtp_loss', mtp_loss_val)
+                if _has_cadence_contra:
+                    _win.add('cadence_contrastive_loss', cadence_contra_val)
+                _win_tokens += int((labels != -100).sum().item())
+                _win_flags['section_loss'] = (_win_flags.get('section_loss', False)
+                                              or _has_section_targets)
+                _win_flags['key_loss'] = (_win_flags.get('key_loss', False)
+                                          or _has_key_loss)
+                _win_flags['ssf_reconstruction_loss'] = (
+                    _win_flags.get('ssf_reconstruction_loss', False)
+                    or _has_ssf_recon)
+                _win_flags['mtp_loss'] = (_win_flags.get('mtp_loss', False)
+                                          or _has_mtp)
+                _win_flags['cadence_contrastive_loss'] = (
+                    _win_flags.get('cadence_contrastive_loss', False)
+                    or _has_cadence_contra)
 
                 total_loss += loss.item()
                 loss = loss / config.grad_accum_steps
@@ -1146,15 +1299,25 @@ class Trainer:
 
                     # 梯度 NaN/Inf 检测：跳过 optimizer step 防止权重污染
                     if torch.isnan(torch.tensor(total_norm)) or torch.isinf(torch.tensor(total_norm)):
+                        _consecutive_nan_skips += 1
+                        self._nan_skips += 1
                         logger.error(f'{prefix}梯度 NaN/Inf (norm={total_norm}), 跳过 optimizer step!')
                         self.optimizer.zero_grad()
                         accum = 0
                         total_loss = 0.0  # 防止 NaN 污染 logging 累加器
+                        # 连续跳过会把训练卡成死循环（local_step 不前进），
+                        # 超过阈值必须失败退出，交给上层记录 failed。
+                        if _consecutive_nan_skips >= 20:
+                            raise RuntimeError(
+                                f'{prefix}连续 {_consecutive_nan_skips} 次梯度 NaN/Inf，'
+                                '训练无法继续（学习率/数据可能已损坏）')
                         continue
+                    _consecutive_nan_skips = 0
 
                     self.optimizer.step()
                     self.scheduler.step()
                     self.optimizer.zero_grad()
+                    _win_optimizer_steps += 1
 
                     # ── EMA 更新 ────────────────────────────
                     if self._ema_model is not None:
@@ -1168,6 +1331,7 @@ class Trainer:
                         model.invalidate_fp8_caches()
                     local_step += 1
                     self.global_step += 1
+                    self._current_phase_local_step = local_step
 
                     if not _fp8_enabled and config.use_fp8 and \
                        (local_step >= config.fp8_warmup_steps or self.global_step >= config.fp8_warmup_steps):
@@ -1227,6 +1391,61 @@ class Trainer:
                             f'GN: {total_norm:.2f}{sec_str}{ssf_str}{mtp_str}{ctr_str} | '
                             f'Time: {elapsed:.1f}s'
                         )
+                        # ── JSONL 机器可读指标（主来源）──────────────
+                        _now = time.time()
+                        _dt = max(1e-9, _now - _win_start)
+                        _step_time = _dt / max(1, _win_optimizer_steps)
+                        _tps = _win_tokens / _dt
+                        gpu_alloc = 'unavailable'
+                        gpu_reserved = 'unavailable'
+                        if torch.cuda.is_available():
+                            try:
+                                gpu_alloc = float(torch.cuda.memory_allocated()) / (1024 ** 2)
+                                gpu_reserved = float(torch.cuda.memory_reserved()) / (1024 ** 2)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        else:
+                            gpu_alloc = 'not_applicable'
+                            gpu_reserved = 'not_applicable'
+                        metrics = {
+                            'train_loss': avg_loss,
+                            'token_loss': _win.mean('token_loss'),
+                            'validation_loss': 'not_applicable',
+                            'section_loss': _win.mean(
+                                'section_loss',
+                                enabled=_win_flags.get('section_loss', False)),
+                            'key_loss': _win.mean(
+                                'key_loss',
+                                enabled=_win_flags.get('key_loss', False)),
+                            'ssf_reconstruction_loss': _win.mean(
+                                'ssf_reconstruction_loss',
+                                enabled=_win_flags.get('ssf_reconstruction_loss', False)),
+                            'mtp_loss': _win.mean(
+                                'mtp_loss', enabled=_win_flags.get('mtp_loss', False)),
+                            'cadence_contrastive_loss': _win.mean(
+                                'cadence_contrastive_loss',
+                                enabled=_win_flags.get('cadence_contrastive_loss', False)),
+                            'z_loss': _win.mean('z_loss',
+                                                enabled=config.z_loss_weight > 0),
+                            'learning_rate': self.scheduler.get_last_lr()[0],
+                            'grad_norm': float(total_norm),
+                            'throughput_tokens_per_sec': _tps,
+                            'gpu_memory_allocated_mb': gpu_alloc,
+                            'gpu_memory_reserved_mb': gpu_reserved,
+                            'step_time_sec': _step_time,
+                            'effective_batch_size': config.effective_batch_size,
+                        }
+                        self._metrics.write(
+                            'train', self.global_step, phase_name, metrics,
+                            phase_local_step=local_step,
+                            optimizer_steps=_win_optimizer_steps,
+                            tokens=_win_tokens,
+                        )
+                        _win.reset()
+                        _win_flags.clear()
+                        _win_start = _now
+                        _win_tokens = 0
+                        _win_optimizer_steps = 0
                         total_loss = 0.0
 
                     if val_dataloader is not None and eval_steps and \
@@ -1241,9 +1460,23 @@ class Trainer:
                                 acc_strs.append(f'{key}={val_metrics[key]:.4f}')
                         acc_log = '  '.join(acc_strs) if acc_strs else ''
                         logger.info(f'{prefix}Val loss: {val_metrics["loss"]:.4f}  {acc_log}')
+                        val_record_metrics = {
+                            'validation_loss': val_metrics['loss'],
+                        }
+                        for key in sorted(val_metrics):
+                            if key.startswith('acc/'):
+                                val_record_metrics[key.replace('/', '_')] = val_metrics[key]
+                        self._metrics.write(
+                            'validation', self.global_step, phase_name,
+                            val_record_metrics,
+                            phase_local_step=local_step)
                         model.train()
                         # 释放验证阶段缓存，防止 PyTorch 分配器占用显存不还
                         torch.cuda.empty_cache()
+                        # 验证耗时不计入训练吞吐窗口
+                        _win_start = time.time()
+                        _win_tokens = 0
+                        _win_optimizer_steps = 0
 
                     if save_steps and local_step % save_steps == 0:
                         self.save_checkpoint(self._last_avg_loss)
@@ -1271,8 +1504,19 @@ class Trainer:
                 epoch += 1
                 logger.info(f'{prefix}DataLoader epoch {epoch} 完成 (step {local_step}/{total_steps}), 启动新 epoch')
 
-        self.save_checkpoint(self._last_avg_loss)
+        self._current_phase_local_step = local_step
+        self.save_checkpoint(self._last_avg_loss, phase_complete=True)
         self._join_save_thread()  # 等待最后的异步保存完成
+        # 最终 checkpoint 明确留一份（即使保留策略只留 N 个 step 文件）
+        try:
+            _out = Path(config.output_dir)
+            _step_path = _out / f'step_{self.global_step}.pt'
+            if _step_path.exists():
+                _final_tmp = _out / 'final.tmp'
+                shutil.copy2(_step_path, _final_tmp)
+                _final_tmp.rename(_out / 'final.pt')
+        except Exception as _e:  # noqa: BLE001
+            logger.warning(f'写入 final.pt 失败: {_e}')
 
     def _build_token_type_map(self):
         """构建 token ID → 类型名映射，用于 per-token-type accuracy 统计。"""
@@ -1782,7 +2026,12 @@ class Trainer:
                 reward_log_path=reward_log,
             )
         except Exception as e:
+            # 不中断训练，但必须把失败写进 JSONL，避免「评估静默失败」
             logger.error("评估生成异常: %s", e, exc_info=True)
+            self._metrics.write(
+                'generation_eval_error', self.global_step,
+                self._current_phase_name,
+                {'error': f'{type(e).__name__}: {e}'})
         finally:
             if was_training:
                 self.model.train()

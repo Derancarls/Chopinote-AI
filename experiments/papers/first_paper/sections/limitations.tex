@@ -1,0 +1,41 @@
+\section{Limitations}
+\label{sec:limitations}
+
+\paragraph{Proxy-scale distortion.}
+Most ablations are affordable only at reduced model scale. Because
+structure-aware side channels are small parameter blocks whose relative share
+is exaggerated at reduced width, proxy-scale ablation magnitudes are directional
+only. Results at proxy scale cannot establish the behaviour of the full model.
+
+\paragraph{Limited seeds.}
+The statistical unit is the training seed, and the number of seeds per
+condition is small. Comparisons with few seeds are marked exploratory, and
+confidence intervals will be wide. Differences that fall within baseline
+seed-to-seed variation are treated as no difference, which limits the
+conclusions that can be drawn about small effects.
+
+\paragraph{No human listening study yet.}
+No human listening study has been conducted. Expressiveness claims in
+particular cannot be supported by automatic metrics alone, so any statement
+about musical expressiveness is provisional until a listening study exists.
+
+\paragraph{Benchmark seed assets pending.}
+The Chopinote Bench continuation protocol requires seed assets that are not yet
+finalised. Until they are, benchmark results cannot be compared across runs,
+and the benchmark dimensions are not available as evidence.
+
+\paragraph{LLM judge not yet run.}
+The optional L5 LLM judge of the benchmark has not been run. Any evaluation
+that would depend on L5 is therefore pending, and no judgement-based
+conclusion is stated.
+
+\paragraph{Annotation dependence.}
+Several side channels (figuration, cadence, functional harmony, sections) are
+derived from annotations. Their contribution is bounded by annotation quality,
+and a null result for such a component does not exclude the underlying
+musical concept.
+
+\paragraph{Single-genre scope.}
+The system is developed for symbolic piano music and its tokenization and
+annotations assume piano-specific structure. Conclusions do not automatically
+extend to other instrumentation or to audio.

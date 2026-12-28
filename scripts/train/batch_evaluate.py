@@ -88,6 +88,12 @@ class EvalResult:
     diversity: float
     elapsed: float
     error: str | None = None
+    # 可追溯性：样本索引 / 种子名 / 生成长度 / 生成配置摘要
+    seed_name: str = ''
+    sample_index: int = 0
+    gen_bars: int = 0
+    max_bars: int = 0
+    gen_config: dict | None = None
 
 
 def run_batch_evaluation(
@@ -100,6 +106,9 @@ def run_batch_evaluation(
     output_dir: str = '',
     reward_log_path: str = '',
     gen_override: dict | None = None,
+    checkpoint: str = '',
+    experiment_id: str = '',
+    seed_id: str = '',
 ) -> list[EvalResult]:
     """核心批量评估逻辑 — train.py 可直接调用（复用已加载的模型）。
 
@@ -182,6 +191,14 @@ def run_batch_evaluation(
                 out_xml = os.path.join(
                     output_dir,
                     f'eval_{seed_name}_T{temp:.1f}_s{sample_i}_{ts}.musicxml')
+                # 生成配置快照（写入 summary，供审计与复现）
+                _gen_cfg = {
+                    **{k: gen[k] for k in ('form', 'max_retries', 'top_k')},
+                    'temperature': temp,
+                    'max_bars': max_bars,
+                    'samples_per_seed': samples_per_seed,
+                    'gen_override': dict(gen_override or {}),
+                }
 
                 logger.info("[%d/%d] %s T=%.1f sample=%d → %s",
                             n_done, n_total, seed_name, temp, sample_i,
@@ -221,6 +238,9 @@ def run_batch_evaluation(
                         total_bars=0, total_tokens=0,
                         total_score=0.0, novelty=0.0, diversity=0.0,
                         elapsed=time.time() - t0, error=error_msg,
+                        seed_name=seed_name, sample_index=sample_i,
+                        gen_bars=0, max_bars=max_bars,
+                        gen_config=_gen_cfg,
                     ))
                     continue
 
@@ -302,6 +322,9 @@ def run_batch_evaluation(
                     total_score=total_score, novelty=novelty,
                     diversity=diversity, elapsed=elapsed,
                     error=_rec_error,
+                    seed_name=seed_name, sample_index=sample_i,
+                    gen_bars=gen_bars, max_bars=max_bars,
+                    gen_config=_gen_cfg,
                 ))
 
     # 汇总
@@ -354,6 +377,12 @@ def main():
                              f'{sorted(_GEN_OVERRIDE_KEYS)}')
     parser.add_argument('--seed', type=int, default=None,
                         help='随机种子。消融必须固定，否则结果不可复现')
+    parser.add_argument('--experiment-id', default='',
+                        help='实验 ID（写入 eval_summary，供实验归档追溯）')
+    parser.add_argument('--seed-id', default='',
+                        help='种子标识（写入 eval_summary，供实验归档追溯）')
+    parser.add_argument('--effective-config-out', default=None,
+                        help='把实际生效的 ModelConfig/生成配置写到该 JSON')
 
     args = parser.parse_args()
 
@@ -514,6 +543,37 @@ def main():
     if not reward_log.endswith('.jsonl'):
         reward_log = os.path.join(reward_log, 'reward_log.jsonl')
 
+    if args.effective_config_out:
+        try:
+            from dataclasses import asdict as _asdict
+            _gen_cfg = {
+                'form': 'free', 'max_retries': 2, 'top_k': 20,
+                **(gen_override or {}),
+            }
+            _effective = {
+                'model': _asdict(cfg),
+                'generation': {
+                    **_gen_cfg,
+                    'temperatures': temperatures,
+                    'samples_per_seed': args.samples_per_seed,
+                    'max_bars': args.max_bars,
+                },
+                'seed': args.seed,
+                'experiment_id': args.experiment_id or '',
+                'seed_id': args.seed_id or '',
+                'checkpoint': args.checkpoint,
+                'seeds_file': args.seeds,
+                'seeds': seeds,
+                'cli': {k: v for k, v in vars(args).items()},
+            }
+            _p = Path(args.effective_config_out)
+            _p.parent.mkdir(parents=True, exist_ok=True)
+            _p.write_text(json.dumps(_effective, ensure_ascii=False, indent=2,
+                                     default=str) + '\n', encoding='utf-8')
+            logger.info('实际生效配置已写入: %s', _p)
+        except Exception as _e:  # noqa: BLE001
+            logger.warning('写 effective config 失败: %s', _e)
+
     results = run_batch_evaluation(
         model, tokenizer, seeds, temperatures,
         samples_per_seed=args.samples_per_seed,
@@ -521,23 +581,35 @@ def main():
         output_dir=output_dir,
         reward_log_path=reward_log,
         gen_override=gen_override,
+        checkpoint=args.checkpoint,
+        experiment_id=args.experiment_id or '',
+        seed_id=args.seed_id or '',
     )
 
     # 输出 JSON summary
     summary = {
         'checkpoint': args.checkpoint,
+        'experiment_id': args.experiment_id or '',
+        'seed_id': args.seed_id or '',
         'total': len(results),
         'success': len([r for r in results if r.error is None]),
         'failed': len([r for r in results if r.error is not None]),
         'results': [
             {
                 'seed': r.seed_path,
+                'seed_name': r.seed_name,
+                'sample_index': r.sample_index,
                 'temperature': r.temperature,
                 'musicxml': r.musicxml_path,
+                'tokens_path': r.tokens_path,
                 'bars': r.total_bars,
+                'gen_bars': r.gen_bars,
                 'tokens': r.total_tokens,
                 'score': r.total_score,
+                'novelty': r.novelty,
+                'diversity': r.diversity,
                 'elapsed': r.elapsed,
+                'gen_config': r.gen_config,
                 'error': r.error,
             }
             for r in results

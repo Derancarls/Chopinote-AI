@@ -1,0 +1,6 @@
+trial,metric,n,mean,std,values
+cpu_tiny_demo:baseline,analysis_theory_mean,1,0.29999999999999993,,0.29999999999999993
+infer_demo:baseline,bench_l3_parallel_fifths_per_100_bars,1,3.125,,3.125
+infer_demo:baseline,bench_l3_parallel_octaves_per_100_bars,1,6.25,,6.25
+infer_demo:baseline,bench_l3_leading_tone_per_100_bars,1,34.375,,34.375
+infer_demo:baseline,analysis_theory_mean,1,0.17499999999999993,,0.17499999999999993

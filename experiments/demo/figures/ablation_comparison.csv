@@ -1,0 +1,3 @@
+trial,metric,n,mean,std,values
+cpu_tiny_demo:baseline,eval_score_mean,1,0.5905005898483225,,0.5905005898483225
+infer_demo:baseline,eval_score_mean,1,0.585476849818851,,0.585476849818851

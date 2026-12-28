@@ -1,0 +1,133 @@
+\section{Methodology}
+\label{sec:methodology}
+
+This section describes the implemented architecture. Component names given in
+parentheses are the configuration flags and module identifiers used in the
+code, so that the description can be checked against the implementation; a
+flag set to \texttt{false} removes the corresponding component from the model.
+No performance claim is made here.
+
+\subsection{Tokenization}
+\label{sec:tokenization}
+
+Music is represented as a sequence of discrete tokens from a fixed vocabulary
+of 654 tokens in a REMI-like symbolic format. The vocabulary is determined by
+a sixteenth-note grid of \texttt{grid\_size=32} positions, 8 velocity levels,
+and 8 voice slots (\texttt{<Voice 0..7>}). A voice slot corresponds to one
+source voice line, identified by a MusicXML \texttt{(part, voice)} pair, and
+not to a pitch rank. The model is a decoder-only Transformer trained with
+next-token cross-entropy.
+
+\subsection{Sliding Scale Field (SSF)}
+\label{sec:ssf}
+
+The Sliding Scale Field is a continuous, tonic-anchored chroma representation
+computed at three granularities --- a tonic field, a local field, and a beat
+field --- each over 12 semitones, giving a 36-dimensional field
+$F_t \in \mathbb{R}^{36}$ per position. The field is causally accumulated:
+the value at position $t$ depends only on $x_{0..t}$,
+\begin{equation}
+  F_t = \Phi(x_{0..t}) \in \mathbb{R}^{36},
+  \label{eq:ssf}
+\end{equation}
+where $\Phi$ denotes the causal accumulation over the three granularities. The
+field is injected into the hidden state through a linear projection
+\texttt{ssf\_proj}: $\mathrm{Linear}(36, d_{\text{model}})$,
+\begin{equation}
+  \tilde{h}_t = h_t + W_{\text{ssf}} F_t + b_{\text{ssf}},
+  \label{eq:ssf-inject}
+\end{equation}
+and the whole mechanism is gated by \texttt{use\_ssf}.
+
+An auxiliary reconstruction head \texttt{SSFReconstructionHead}
+($d_{\text{model}} \rightarrow 36$) is trained to regress the field from the
+hidden state with a mean-squared error,
+\begin{equation}
+  \mathcal{L}_{\text{ssf}} = \frac{1}{36} \sum_{k=1}^{36}
+  \left( \hat{F}_{t,k} - F_{t,k} \right)^2 ,
+  \label{eq:ssf-mse}
+\end{equation}
+and can be enabled or disabled independently of the field injection via
+\texttt{use\_ssf\_reconstruction}. The weight of this auxiliary term in the
+total objective is a training configuration value; it is not fixed here and
+must be read from the configuration used for a given experiment.
+
+\subsection{Section Attention}
+\label{sec:section-attention}
+
+The attention layer is augmented with a section-aware attention bias built
+from four learnable scalars ($\alpha$, $\beta$, $\gamma$, $\delta$) together
+with a section embedding. The bias is added to the attention logits before the
+softmax, and the mechanism is gated by \texttt{use\_section\_attention}.
+Setting \texttt{use\_measure\_in\_section} additionally introduces a
+measure-offset-within-section embedding.
+
+% PLACEHOLDER: the exact functional form of the four-scalar section bias is not
+% restated here, to avoid asserting a formula that has not been verified
+% against the implementation. It must be transcribed from the model code before
+% submission.
+\begin{equation}
+  A_{ij} = A^{\text{causal}}_{ij} + B^{\text{sec}}_{ij},
+  \qquad
+  B^{\text{sec}}_{ij} = \text{[PLACEHOLDER]}
+  \label{eq:section-bias}
+\end{equation}
+
+\subsection{Voice Identity and Voice Biases}
+\label{sec:voice}
+
+The model assembles up to eight voice lines. A per-voice identity embedding
+\texttt{voice\_embedding} is gated by \texttt{use\_voice\_identity}, and an
+attention bias with the learnable scalars \texttt{voice\_same} and
+\texttt{voice\_samepos} is gated by \texttt{use\_voice\_bias}. An additional
+embedding of the simultaneous-note count is gated by \texttt{use\_voice\_count}.
+
+\subsection{Figuration, Cadence, Duration Saturation, and Functional Harmony}
+\label{sec:side-channels}
+
+Several further side channels are available, each individually switchable.
+Figuration uses 11 figuration types (12 with the padding class) annotated
+per voice and per bar, embedded by \texttt{fig\_embedding} and gated by
+\texttt{use\_figuration}. Cadence uses 5 cadence types (6 with the
+``none'' class), embedded by \texttt{cadence\_embedding} and gated by
+\texttt{use\_cadence}. Duration saturation uses a 33-bucket embedding gated by
+\texttt{use\_dur\_sat}. Functional harmony is available at three granularities
+--- section, bar, and beat --- gated by \texttt{use\_func\_section},
+\texttt{use\_func\_bar}, and \texttt{use\_func\_beat}, respectively. The exact
+combination of these embeddings with the token embedding is an implementation
+detail and is not restated here; the flags above identify the corresponding
+modules unambiguously.
+
+\subsection{Training Objective}
+\label{sec:objective}
+
+The primary objective is next-token cross-entropy over the token sequence,
+\begin{equation}
+  \mathcal{L}_{\text{ce}} = - \sum_{t=1}^{T} \sum_{v=1}^{V}
+  y_{t,v} \log p_{\theta}(x_t = v \mid x_{<t}),
+  \label{eq:ce}
+\end{equation}
+where $V = 654$ is the vocabulary size and $y_{t}$ is the one-hot target at
+position $t$. Auxiliary heads, including the SSF reconstruction head of
+Equation~\eqref{eq:ssf-mse}, add weighted terms to this objective. The full
+objective is
+\begin{equation}
+  \mathcal{L} = \mathcal{L}_{\text{ce}} + \sum_{k} \lambda_k
+  \mathcal{L}^{\text{aux}}_k ,
+  \label{eq:total}
+\end{equation}
+where the set of enabled auxiliary terms and their weights $\lambda_k$ depend
+on the experiment configuration; they are not fixed by this description.
+
+\subsection{Training Procedure}
+\label{sec:training}
+
+Training follows a two-phase curriculum. Phase 1 pretrains on MIDI data with
+expressive-token loss masking; Phase 2 finetunes on MusicXML data with the full
+loss. Optimisation uses AdamW with a cosine learning-rate schedule and linear
+warmup, bf16 mixed precision, optional FP8 linear layers, optional EMA weights,
+a Z-loss term, gradient clipping at 1.0, and gradient checkpointing. Optional
+features include sequence packing, multi-token prediction heads, and opt-in DPO
+finetuning. These options are configuration switches and are held fixed or
+varied explicitly by the ablation suites described in
+Section~\ref{sec:setup}.

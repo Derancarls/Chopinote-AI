@@ -1,0 +1,43 @@
+\section{Discussion}
+\label{sec:discussion}
+
+No experimental results are available at the time of writing, so this section
+states hypotheses only. It does not assert what any experiment found, and it
+will be rewritten once the evidence registry contains analysed claims.
+
+\paragraph{If a component is supported.}
+If an ablation shows that disabling a component degrades the metric that
+component targets, the natural interpretation is that the corresponding
+inductive bias supplies information that the backbone does not recover from
+the token stream alone. A positive result would then motivate the more
+expensive question of whether the gain persists at larger scale (RQ6), since a
+component that helps only at small scale may be compensating for limited
+capacity rather than contributing a structural prior.
+
+\paragraph{If a component is unsupported.}
+A null or negative result is equally informative. It may mean that the
+backbone already represents the relevant structure implicitly, that the
+annotation used to compute the side channel is too noisy to help, that the
+auxiliary weight was poorly chosen, or that the effect exists but is smaller
+than the seed-to-seed variance at the sample sizes used. Distinguishing these
+explanations requires more seeds or a larger scale, not a different narrative.
+
+\paragraph{Interpreting proxy-scale results.}
+Because proxy models allocate a larger parameter share to side channels than
+the full model, a large proxy-scale ablation difference is expected to shrink
+at full scale even when the component is genuinely useful. A small
+proxy-scale difference is therefore weak evidence against a component, and a
+large one is weak evidence for it; only a consistent direction across tiers
+would be informative.
+
+\paragraph{Negative results.}
+We will report negative results explicitly. A component that fails to improve
+its target metric will be reported as such, with the same prominence as a
+positive result, and its claim will remain in the evidence registry with an
+\texttt{unsupported} or \texttt{partially\_supported} status rather than being
+removed.
+
+\paragraph{Status.}
+All statements in this section are hypotheses, \textbf{not findings}. They are
+marked pending and must be replaced with interpretations grounded in registry
+entries before submission.

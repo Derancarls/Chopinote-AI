@@ -1,0 +1,199 @@
+{
+  "generated_at": "2026-12-25T12:44:22+00:00",
+  "runs_dir": "/home/dsh-app/1/Chopinote-AI/experiments/runs",
+  "suite_filter": null,
+  "versions": {
+    "benchmark_version": "v1.1",
+    "metrics_version": "5"
+  },
+  "figures": [
+    {
+      "figure": "training_loss_curves",
+      "title": "Training Loss Curves",
+      "status": "ok",
+      "data_sources": [
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/cpu_tiny_demo__baseline__seed42__20261225T123607Z/train_metrics.jsonl"
+      ],
+      "experiment_ids": [
+        "cpu_tiny_demo__baseline__seed42__20261225T123607Z"
+      ],
+      "data_rows": 20,
+      "outputs": {
+        "csv": "experiments/demo/figures/training_loss_curves.csv",
+        "png": "experiments/demo/figures/training_loss_curves.png",
+        "svg": "experiments/demo/figures/training_loss_curves.svg",
+        "pdf": "experiments/demo/figures/training_loss_curves.pdf"
+      },
+      "metric": "train_loss",
+      "x_label": "global_step",
+      "y_label": "train_loss",
+      "generated_at": "2026-12-25T12:44:22+00:00"
+    },
+    {
+      "figure": "validation_loss_curves",
+      "title": "Validation Loss Curves",
+      "status": "ok",
+      "data_sources": [
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/cpu_tiny_demo__baseline__seed42__20261225T123607Z/train_metrics.jsonl"
+      ],
+      "experiment_ids": [
+        "cpu_tiny_demo__baseline__seed42__20261225T123607Z"
+      ],
+      "data_rows": 2,
+      "outputs": {
+        "csv": "experiments/demo/figures/validation_loss_curves.csv",
+        "png": "experiments/demo/figures/validation_loss_curves.png",
+        "svg": "experiments/demo/figures/validation_loss_curves.svg",
+        "pdf": "experiments/demo/figures/validation_loss_curves.pdf"
+      },
+      "metric": "validation_loss",
+      "x_label": "global_step",
+      "y_label": "validation_loss",
+      "generated_at": "2026-12-25T12:44:22+00:00"
+    },
+    {
+      "figure": "ablation_comparison",
+      "title": "Ablation Comparison",
+      "status": "ok",
+      "data_sources": [
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/cpu_tiny_demo__baseline__seed42__20261225T123607Z",
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/infer_demo__baseline__seed42__20261225T124257Z"
+      ],
+      "experiment_ids": [
+        "cpu_tiny_demo__baseline__seed42__20261225T123607Z",
+        "infer_demo__baseline__seed42__20261225T124257Z"
+      ],
+      "data_rows": 2,
+      "outputs": {
+        "csv": "experiments/demo/figures/ablation_comparison.csv",
+        "png": "experiments/demo/figures/ablation_comparison.png",
+        "svg": "experiments/demo/figures/ablation_comparison.svg",
+        "pdf": "experiments/demo/figures/ablation_comparison.pdf"
+      },
+      "metric": "eval_score_mean",
+      "x_label": "trial",
+      "y_label": "eval_score_mean",
+      "generated_at": "2026-12-25T12:44:22+00:00"
+    },
+    {
+      "figure": "harmony_quality_comparison",
+      "title": "Harmony Quality Comparison",
+      "status": "ok",
+      "data_sources": [
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/cpu_tiny_demo__baseline__seed42__20261225T123607Z",
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/infer_demo__baseline__seed42__20261225T124257Z",
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/infer_demo__baseline__seed42__20261225T124257Z",
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/infer_demo__baseline__seed42__20261225T124257Z",
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/infer_demo__baseline__seed42__20261225T124257Z"
+      ],
+      "experiment_ids": [
+        "cpu_tiny_demo__baseline__seed42__20261225T123607Z",
+        "infer_demo__baseline__seed42__20261225T124257Z"
+      ],
+      "data_rows": 5,
+      "outputs": {
+        "csv": "experiments/demo/figures/harmony_quality_comparison.csv",
+        "png": "experiments/demo/figures/harmony_quality_comparison.png",
+        "svg": "experiments/demo/figures/harmony_quality_comparison.svg",
+        "pdf": "experiments/demo/figures/harmony_quality_comparison.pdf"
+      },
+      "metric": "bench_l3_parallel_fifths_per_100_bars,bench_l3_parallel_octaves_per_100_bars,bench_l3_leading_tone_per_100_bars,analysis_theory_mean",
+      "x_label": "trial",
+      "y_label": "metric",
+      "generated_at": "2026-12-25T12:44:22+00:00"
+    },
+    {
+      "figure": "voice_independence_comparison",
+      "title": "Voice Independence Comparison",
+      "status": "ok",
+      "data_sources": [
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/cpu_tiny_demo__baseline__seed42__20261225T123607Z/analysis/analysis.json",
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/infer_demo__baseline__seed42__20261225T124257Z/analysis/analysis.json"
+      ],
+      "experiment_ids": [
+        "cpu_tiny_demo__baseline__seed42__20261225T123607Z",
+        "infer_demo__baseline__seed42__20261225T124257Z"
+      ],
+      "data_rows": 4,
+      "outputs": {
+        "csv": "experiments/demo/figures/voice_independence_comparison.csv",
+        "png": "experiments/demo/figures/voice_independence_comparison.png",
+        "svg": "experiments/demo/figures/voice_independence_comparison.svg",
+        "pdf": "experiments/demo/figures/voice_independence_comparison.pdf"
+      },
+      "metric": "voice_independence",
+      "x_label": "trial",
+      "y_label": "independence",
+      "generated_at": "2026-12-25T12:44:22+00:00"
+    },
+    {
+      "figure": "musical_structure_metrics",
+      "title": "Musical Structure Metrics",
+      "status": "ok",
+      "data_sources": [
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/infer_demo__baseline__seed42__20261225T124257Z",
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/infer_demo__baseline__seed42__20261225T124257Z",
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/infer_demo__baseline__seed42__20261225T124257Z",
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/infer_demo__baseline__seed42__20261225T124257Z"
+      ],
+      "experiment_ids": [
+        "infer_demo__baseline__seed42__20261225T124257Z"
+      ],
+      "data_rows": 4,
+      "outputs": {
+        "csv": "experiments/demo/figures/musical_structure_metrics.csv",
+        "png": "experiments/demo/figures/musical_structure_metrics.png",
+        "svg": "experiments/demo/figures/musical_structure_metrics.svg",
+        "pdf": "experiments/demo/figures/musical_structure_metrics.pdf"
+      },
+      "metric": "bench_l4_key_match_rate,bench_l4_time_sig_match_rate,bench_l4_motif_recurrence_rate,bench_l4_contour_recurrence_rate",
+      "x_label": "trial",
+      "y_label": "rate",
+      "generated_at": "2026-12-25T12:44:22+00:00"
+    },
+    {
+      "figure": "model_size_vs_quality",
+      "title": "Model Size vs Quality",
+      "status": "ok",
+      "data_sources": [
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/cpu_tiny_demo__baseline__seed42__20261225T123607Z"
+      ],
+      "experiment_ids": [
+        "cpu_tiny_demo__baseline__seed42__20261225T123607Z"
+      ],
+      "data_rows": 1,
+      "outputs": {
+        "csv": "experiments/demo/figures/model_size_vs_quality.csv",
+        "png": "experiments/demo/figures/model_size_vs_quality.png",
+        "svg": "experiments/demo/figures/model_size_vs_quality.svg",
+        "pdf": "experiments/demo/figures/model_size_vs_quality.pdf"
+      },
+      "metric": "eval_score_mean",
+      "x_label": "approx_params",
+      "y_label": "eval_score_mean",
+      "generated_at": "2026-12-25T12:44:22+00:00"
+    },
+    {
+      "figure": "training_cost_vs_quality",
+      "title": "Training Cost vs Quality",
+      "status": "ok",
+      "data_sources": [
+        "/home/dsh-app/1/Chopinote-AI/experiments/runs/cpu_tiny_demo__baseline__seed42__20261225T123607Z/train_metrics.jsonl"
+      ],
+      "experiment_ids": [
+        "cpu_tiny_demo__baseline__seed42__20261225T123607Z"
+      ],
+      "data_rows": 1,
+      "outputs": {
+        "csv": "experiments/demo/figures/training_cost_vs_quality.csv",
+        "png": "experiments/demo/figures/training_cost_vs_quality.png",
+        "svg": "experiments/demo/figures/training_cost_vs_quality.svg",
+        "pdf": "experiments/demo/figures/training_cost_vs_quality.pdf"
+      },
+      "metric": "eval_score_mean",
+      "x_label": "approx_train_sec",
+      "y_label": "eval_score_mean",
+      "generated_at": "2026-12-25T12:44:22+00:00"
+    }
+  ]
+}

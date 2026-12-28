@@ -31,6 +31,11 @@ jobs:
       - name: Contract tests (schema + tokens + defaults)
         run: |
           python -m pytest tests/test_contracts.py tests/test_defaults_contract.py -q
+      # Experiment archive / runner tests: pure Python (mock training subprocess
+      # in experiments/tools/mock_train.py), no torch / music21 needed.
+      - name: Experiment infrastructure tests (pure Python)
+        run: |
+          python -m pytest tests/test_experiments_archive.py tests/test_experiments_run.py -q
       # Chopinote Bench pure-Python tests: no music21 / numpy needed, so they
       # also run on the bare-Python contracts job (seeds/protocol/report/judge
       # logic is where silent scoring bugs would hide).

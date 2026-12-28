@@ -333,6 +333,13 @@ class TrainingConfig:
     # 不可用时**阻止训练**；False = 只 warning（消融实验用）。
     strict_condition_sources: bool = True
     phases: Optional[List[PhaseConfig]] = None  # None = 单阶段模式，向后兼容
+    # ── 实验归档（experiments/tools/run.py 传入）──────────────
+    # JSONL 机器可读指标（主来源）；TensorBoard 仍保留但不是唯一来源。
+    metrics_jsonl_path: Optional[str] = None
+    experiment_id: str = ''
+    # step checkpoint 保留策略：-1 = 全部保留；N>=1 = 保留最新 N 个。
+    # best.pt / final.pt 始终保留，不受此策略影响。
+    checkpoint_keep_latest: int = 2
 
     @property
     def effective_batch_size(self) -> int:

@@ -174,6 +174,20 @@ def main():
                         help='覆盖 TrainingConfig 字段的 JSON')
     parser.add_argument('--seed', type=int, default=None,
                         help='随机种子。消融必须固定，否则无法区分组件无效与随机波动')
+    # ── 实验归档（experiments/tools/run.py 使用）────────────────
+    parser.add_argument('--experiment-id', type=str, default='',
+                        help='实验 ID（写入 JSONL 指标与 checkpoint 元数据）')
+    parser.add_argument('--metrics-jsonl-path', type=str, default=None,
+                        help='训练指标 JSONL 输出路径（机器可读主来源）')
+    parser.add_argument('--keep-checkpoints', type=int, default=2,
+                        help='保留最新 N 个 step checkpoint；-1 表示全部保留'
+                             '（best.pt / final.pt 始终保留）')
+    parser.add_argument('--phase-mode', type=str, default='curriculum',
+                        choices=['curriculum', 'single'],
+                        help='curriculum=两阶段（默认）；single=单阶段，'
+                             '用 phase1_steps 作为总步数且不屏蔽 token')
+    parser.add_argument('--effective-config-out', type=str, default=None,
+                        help='把实际生效的 ModelConfig/TrainingConfig 写到该 JSON')
     args = parser.parse_args()
 
     # v0.4.2-fix34: --use-lmdb 必须真正传进 TrainingConfig，否则 Trainer
@@ -243,26 +257,38 @@ def main():
     if _cuda_available:
         torch.cuda.empty_cache()
 
-    # Phase 1: MIDI 预训练，屏蔽所有表现力 token
-    phase1_mask = TokenLossMask()
-    phase1 = PhaseConfig(
-        name='pretrain',
-        total_steps=args.phase1_steps,
-        data_split_file=args.midi_train_list,
-        warmup_steps=args.phase1_warmup,
-        lr=args.phase1_lr,
-        loss_mask=phase1_mask,
-    )
+    if args.phase_mode == 'single':
+        # 单阶段：总步数 = phase1_steps，全量 token，不屏蔽表现力 token。
+        phases = [PhaseConfig(
+            name='finetune',
+            total_steps=args.phase1_steps,
+            data_split_file=args.musicxml_train_list,
+            warmup_steps=args.phase1_warmup,
+            lr=args.phase1_lr,
+            loss_mask=None,
+        )]
+    else:
+        # Phase 1: MIDI 预训练，屏蔽所有表现力 token
+        phase1_mask = TokenLossMask()
+        phase1 = PhaseConfig(
+            name='pretrain',
+            total_steps=args.phase1_steps,
+            data_split_file=args.midi_train_list,
+            warmup_steps=args.phase1_warmup,
+            lr=args.phase1_lr,
+            loss_mask=phase1_mask,
+        )
 
-    # Phase 2: MusicXML 微调，全量 token
-    phase2 = PhaseConfig(
-        name='finetune',
-        total_steps=args.phase2_steps,
-        data_split_file=args.musicxml_train_list,
-        warmup_steps=args.phase2_warmup,
-        lr=args.phase2_lr,
-        loss_mask=None,  # 不屏蔽，全量 loss
-    )
+        # Phase 2: MusicXML 微调，全量 token
+        phase2 = PhaseConfig(
+            name='finetune',
+            total_steps=args.phase2_steps,
+            data_split_file=args.musicxml_train_list,
+            warmup_steps=args.phase2_warmup,
+            lr=args.phase2_lr,
+            loss_mask=None,  # 不屏蔽，全量 loss
+        )
+        phases = [phase1, phase2]
 
     train_config = TrainingConfig(
         batch_size=args.batch_size,
@@ -278,7 +304,11 @@ def main():
         # _train_multiphase 读的是 config.use_lmdb/lmdb_path，而不是 CLI args。
         use_lmdb=args.use_lmdb,
         lmdb_path=args.lmdb_path,
-        phases=[phase1, phase2],
+        phases=phases,
+        # 实验归档
+        experiment_id=args.experiment_id or '',
+        metrics_jsonl_path=args.metrics_jsonl_path,
+        checkpoint_keep_latest=args.keep_checkpoints,
         # DPO (C 进化层)
         dpo_enabled=args.dpo_enabled,
         dpo_interval_steps=args.dpo_interval,
@@ -319,6 +349,43 @@ def main():
                            if k in _PHASE_INHERITED}
         if _phase_override:
             logger.info(f'PhaseConfig 同步覆盖: {_phase_override}')
+    if args.effective_config_out:
+        try:
+            from dataclasses import asdict as _asdict
+            _effective = {
+                'model': _asdict(model_config),
+                'train': {
+                    k: v for k, v in _asdict(train_config).items()
+                    if k != 'phases'
+                },
+                'phases': [
+                    {
+                        'name': ph.name,
+                        'total_steps': ph.total_steps,
+                        'data_split_file': ph.data_split_file,
+                        'warmup_steps': ph.warmup_steps,
+                        'lr': ph.lr,
+                        'loss_mask': (None if ph.loss_mask is None
+                                      else _asdict(ph.loss_mask)),
+                        'save_steps': ph.save_steps,
+                        'eval_steps': ph.eval_steps,
+                        'max_eval_batches': ph.max_eval_batches,
+                    }
+                    for ph in train_config.phases or []
+                ],
+                'model_scale': args.model_scale,
+                'seed': args.seed,
+                'experiment_id': args.experiment_id or '',
+                'cli': {k: v for k, v in vars(args).items()},
+            }
+            _p = Path(args.effective_config_out)
+            _p.parent.mkdir(parents=True, exist_ok=True)
+            _p.write_text(json.dumps(_effective, ensure_ascii=False, indent=2,
+                                     default=str) + '\n', encoding='utf-8')
+            logger.info('实际生效配置已写入: %s', _p)
+        except Exception as _e:  # noqa: BLE001
+            logger.warning('写 effective config 失败: %s', _e)
+
     if args.dpo_enabled:
         logger.info('DPO 自动微调: 启用 (间隔=%d步, 最少=%d条目)',
                     args.dpo_interval, args.dpo_min_entries)
@@ -328,14 +395,11 @@ def main():
                     args.eval_samples, args.eval_max_bars)
 
     logger.info('=' * 60)
-    logger.info('Phase 1 (预训练):')
-    logger.info(f'  数据: {phase1.data_split_file}')
-    logger.info(f'  步数: {phase1.total_steps}, LR: {phase1.lr}, Warmup: {phase1.warmup_steps}')
-    logger.info(f'  Loss 屏蔽: 表现力 token 全部屏蔽')
-    logger.info('Phase 2 (微调):')
-    logger.info(f'  数据: {phase2.data_split_file}')
-    logger.info(f'  步数: {phase2.total_steps}, LR: {phase2.lr}, Warmup: {phase2.warmup_steps}')
-    logger.info(f'  Loss 屏蔽: 无（全量）')
+    for _ph in phases:
+        logger.info(f'Phase {_ph.name}:')
+        logger.info(f'  数据: {_ph.data_split_file}')
+        logger.info(f'  步数: {_ph.total_steps}, LR: {_ph.lr}, Warmup: {_ph.warmup_steps}')
+        logger.info(f'  Loss 屏蔽: {"表现力 token" if _ph.loss_mask is not None else "无（全量）"}')
     logger.info('=' * 60)
 
     # Trainer

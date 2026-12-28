@@ -1,0 +1,89 @@
+{
+  "schema_version": "1.0",
+  "paper": {
+    "title": "Structure-Aware Autoregressive Modeling for Symbolic Piano Music Generation",
+    "directory": "experiments/papers/first_paper"
+  },
+  "generated_by": "experiments/tools/evidence.py",
+  "note": "No claim has completed official ablation evidence yet. Every entry is not_tested so the paper reports no results. Update support/experiment_ids only after real runs exist under experiments/runs/ and pass `python experiments/tools/evidence.py validate`.",
+  "claims": [
+    {
+      "claim_id": "RQ1-C1",
+      "rq": "RQ1",
+      "rq_title": "Does the multi-granularity SSF improve harmonic consistency?",
+      "claim": "Removing the multi-granularity SSF (TonicField / LocalField / BeatField) degrades harmonic consistency in generated continuations.",
+      "experiment_ids": [],
+      "metric": "bench L3 harmony_stability / L4 key_match_rate, validation_loss",
+      "analysis": null,
+      "benchmark_reports": [],
+      "generated_works": [],
+      "support": "not_tested",
+      "notes": "Planned comparison: arch suite baseline vs no_ssf / no_func_* at proxy-s with repeat_seeds [42, 7]. Not run yet."
+    },
+    {
+      "claim_id": "RQ2-C1",
+      "rq": "RQ2",
+      "rq_title": "Does Section Attention improve long-range structure?",
+      "claim": "Section-aware attention improves long-range structural consistency over an otherwise identical model without it.",
+      "experiment_ids": [],
+      "metric": "bench L4 continuation structure metrics, section-level metrics",
+      "analysis": null,
+      "benchmark_reports": [],
+      "generated_works": [],
+      "support": "not_tested",
+      "notes": "Planned comparison: arch suite baseline vs no_section_attention / no_measure_in_section."
+    },
+    {
+      "claim_id": "RQ3-C1",
+      "rq": "RQ3",
+      "rq_title": "Does Voice Identity improve voice independence?",
+      "claim": "Per-voice identity embeddings and voice attention bias increase voice independence in the generated polyphony.",
+      "experiment_ids": [],
+      "metric": "analysis voice_independence mean, bench L3 voice_crossing",
+      "analysis": null,
+      "benchmark_reports": [],
+      "generated_works": [],
+      "support": "not_tested",
+      "notes": "Planned comparison: arch suite baseline vs no_voice_identity / no_voice_bias / no_voice_weighted_loss."
+    },
+    {
+      "claim_id": "RQ4-C1",
+      "rq": "RQ4",
+      "rq_title": "Do Cadence and Figuration conditioning improve expressiveness?",
+      "claim": "Cadence and figuration conditioning improve expressive quality without degrading harmonic legality.",
+      "experiment_ids": [],
+      "metric": "bench L3 theory, eval total_score, figuration/cadence availability checks",
+      "analysis": null,
+      "benchmark_reports": [],
+      "generated_works": [],
+      "support": "not_tested",
+      "notes": "Planned comparison: arch suite baseline vs no_cadence / no_figuration / no_dur_sat."
+    },
+    {
+      "claim_id": "RQ5-C1",
+      "rq": "RQ5",
+      "rq_title": "Do auxiliary losses give independent gains?",
+      "claim": "Auxiliary losses (SSF reconstruction, MTP, Z-loss, voice-weighted CE) each contribute an independent, measurable gain.",
+      "experiment_ids": [],
+      "metric": "validation_loss, bench L3, eval total_score",
+      "analysis": null,
+      "benchmark_reports": [],
+      "generated_works": [],
+      "support": "not_tested",
+      "notes": "Planned comparison: loss suite trials (z_loss_off, frame_weight_*, position_weight_*, repetition_penalty_off) and arch suite (no_ssf_reconstruction, circular_ssf_loss_on)."
+    },
+    {
+      "claim_id": "RQ6-C1",
+      "rq": "RQ6",
+      "rq_title": "Do component gains hold at larger model scale?",
+      "claim": "Component gains observed at proxy-s also hold at proxy-l (and larger) scale.",
+      "experiment_ids": [],
+      "metric": "same metrics as RQ1-RQ5 at promote_to tier",
+      "analysis": null,
+      "benchmark_reports": [],
+      "generated_works": [],
+      "support": "not_tested",
+      "notes": "Planned comparison: trials with promote_to: proxy-l re-run at proxy-l. Requires the proxy-l run to exist before any claim can be stated."
+    }
+  ]
+}
