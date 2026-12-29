@@ -689,6 +689,41 @@ def _collect_piano_voices(tokens: list[int], tokenizer) -> set[int]:
     return voices
 
 
+# 与 `renderer._apply_tuplet` 同口径的守卫。渲染器在这两种情况下**不会**
+# 挂 tuplet（时值保持原样），对比脚本也不能缩：
+#   * actual > 16 的极端比例（17:8 / 19:8 ...）；
+#   * 基础时值的 music21 type 不可写（`complex` 等）。
+_MAX_TUPLET_ACTUAL = 16
+# 基础时值的 music21 type 不可写（`complex` 等）时渲染器会跳过 tuplet。
+# dur_pos（十六分音符格数）→ music21 duration type，只列 1..32（4/4 容量
+# 上界），与 renderer 的 quarter_per_position=0.25 一致。
+# 不可写的 dur_pos：5,9,10,11,13,17..23,25,26,27,29；其余可写。
+_UNWRITABLE_DUR_POS = frozenset({
+    5, 9, 10, 11, 13, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27, 29,
+})
+
+
+def _tuplet_scaled_dur_pos(dur_pos: int, tuplet: tuple | None) -> int:
+    """把 token 的 `Duration` 格数换算成 XML 里写出的格数。
+
+    token 记录的是**未缩放**的时值（`<Duration 4>` = 1 拍），渲染器挂上
+    tuplet 后 music21 把 `quarterLength` 缩成 `normal/actual`（3:2 →
+    2/3 拍），XML 解析出来的 `duration*4` 因此更小。对比前要按同一比例
+    缩放，否则含连音的小节必然全部算成不匹配。
+
+    返回缩放后的格数（四舍五入到整数，至少 1）——XML 一侧同样用
+    `round(duration * 4)` 取整，两边口径一致。
+    """
+    if not tuplet:
+        return dur_pos
+    actual, normal = tuplet
+    if actual <= 0 or normal <= 0 or actual > _MAX_TUPLET_ACTUAL:
+        return dur_pos
+    if dur_pos in _UNWRITABLE_DUR_POS:
+        return dur_pos
+    return max(1, int(round(dur_pos * normal / actual)))
+
+
 def compare_tokens_to_xml(
     tokens: list[int],
     tokenizer,
@@ -752,6 +787,16 @@ def compare_tokens_to_xml(
     current_position = 0
     pending_pitch: int | None = None
     pending_position = 0
+    # W1.14: 连音上下文（按声部槽）。渲染器挂上 tuplet 后，music21 把
+    # `duration.quarterLength` 缩成 `normal/actual`（3:2 的四分音符 →
+    # 2/3 拍），XML 里写出的时值因此是**缩放后**的。对比脚本若拿 token 的
+    # 原始 `Duration` 值去比，含连音的小节必然对不上 —— 实测 20 个生成小节
+    # 有 13 个含连音，保真度被算成 0.385（bar 17 实例：token 记时值 4，
+    # XML 解析出 3）。
+    pending_tuplet: tuple | None = None
+    # 与 renderer._apply_tuplet 同口径：actual > 16 或基础时值不可写时，
+    # 渲染器**不会**挂 tuplet（时值保持原样），这里也不能缩。
+    _tuplet_by_voice: dict[int, tuple | None] = {}
     programs_seen: set[int] = set()
     bar_id = tokenizer.bar_token_id
     note_on_prefix = tokenizer.NOTE_ON
@@ -802,6 +847,14 @@ def compare_tokens_to_xml(
             # tonic_name_to_midi is a module-level helper, not a tokenizer
             # method; a minor key name such as 'Am' is not in its table.
             current_tonic_midi = tonic_name_to_midi(name.removesuffix('m'))
+        elif ts.startswith(tokenizer.TUPLET_START):
+            try:
+                _a, _n = ts[len(tokenizer.TUPLET_START) + 1:-1].split(':')
+                _tuplet_by_voice[current_voice] = (int(_a), int(_n))
+            except ValueError:
+                pass
+        elif ts == tokenizer.TUPLET_END:
+            _tuplet_by_voice[current_voice] = None
         elif ts.startswith(note_on_prefix):
             if current_program == 0:
                 group = 0 if current_voice in _piano_right else 1
@@ -817,12 +870,16 @@ def compare_tokens_to_xml(
             # Snapshot the position at Note_ON: a <Position> token appearing
             # between Note_ON and Duration must not move this note.
             pending_position = current_position
+            # 连音同样在 Note_ON 时刻快照（renderer 把 tuplet 挂在 pending_notes
+            # 上，改 <TupletEnd> 只影响后续音符）。
+            pending_tuplet = _tuplet_by_voice.get(current_voice)
         elif ts.startswith(tokenizer.DURATION):
             if pending_pitch is not None:
                 try:
                     dur_pos = int(ts[len(tokenizer.DURATION) + 1:-1])
                 except ValueError:
                     dur_pos = 1
+                dur_pos = _tuplet_scaled_dur_pos(dur_pos, pending_tuplet)
                 token_note_keys.append(
                     (bar_count, pending_position, pending_pitch, dur_pos))
                 pending_pitch = None

@@ -723,40 +723,52 @@ class REMIToMusicXML:
                             _by_voice.setdefault(ni.get('voice'), []).append(ni)
 
                         for _vkey, _grp in _by_voice.items():
-                            if len(_grp) == 1:
-                                ni = _grp[0]
-                                n = self._make_note(ni, offset)
-                                # insert(), not append(): Stream.append() places
-                                # the element at highestTime and discards the
-                                # offset already set on it, which collapsed
-                                # every gap between notes.
-                                _slot_target(ni).insert(offset, n)
-                                notes_created.append(n)
-                                if ni.get('tuplet'):
-                                    _apply_tuplet(n, ni['tuplet'])
-                            else:
-                                c = chord.Chord(
-                                    [ni['pitch'] for ni in _grp],
-                                    quarterLength=_grp[0]['duration'] * self.quarter_per_position,
-                                )
-                                c.offset = offset
-                                c.volume.velocity = self._vel_to_midi(
-                                    _grp[0]['velocity'])
-                                for ni in _grp:
-                                    for art_name in ni.get('articulations', []):
-                                        _attach_articulation(c, art_name)
-                                    for orn_name in ni.get('ornaments', []):
-                                        _attach_ornament(c, orn_name)
-                                if _grp[0].get('tuplet'):
-                                    _apply_tuplet(c, _grp[0]['tuplet'])
-                                # Arpeggio
-                                if (prog, sub) in arp_index.get((m, pos), []):
-                                    try:
-                                        c.expressions.append(expressions.ArpeggioMark())
-                                    except Exception:
-                                        pass
-                                _slot_target(_grp[0]).insert(offset, c)
-                                notes_created.append(c)
+                            # W1.13: 同一 (bar, pos, voice) 槽内的音还要**再按时值
+                            # 分组** —— 和弦的所有成员天然共享同一个时值，时值不同
+                            # 的只能是多个先后独立的事件被写在了同一槽里。
+                            # 旧实现把整个槽合成一个 chord 并只取 `_grp[0]` 的
+                            # 时值，其余音的时值被静默丢弃：实测渲染 2/2/6 三个音
+                            # 只写出 duration=2 的和弦，Token↔XML 内容匹配度因此
+                            # 掉到 0.436（127/178 个音符的时值对不上）。
+                            _by_dur: dict = {}
+                            for ni in _grp:
+                                _by_dur.setdefault(ni['duration'], []).append(ni)
+
+                            for _dkey, _dgrp in sorted(_by_dur.items()):
+                                if len(_dgrp) == 1:
+                                    ni = _dgrp[0]
+                                    n = self._make_note(ni, offset)
+                                    # insert(), not append(): Stream.append() places
+                                    # the element at highestTime and discards the
+                                    # offset already set on it, which collapsed
+                                    # every gap between notes.
+                                    _slot_target(ni).insert(offset, n)
+                                    notes_created.append(n)
+                                    if ni.get('tuplet'):
+                                        _apply_tuplet(n, ni['tuplet'])
+                                else:
+                                    c = chord.Chord(
+                                        [ni['pitch'] for ni in _dgrp],
+                                        quarterLength=_dkey * self.quarter_per_position,
+                                    )
+                                    c.offset = offset
+                                    c.volume.velocity = self._vel_to_midi(
+                                        _dgrp[0]['velocity'])
+                                    for ni in _dgrp:
+                                        for art_name in ni.get('articulations', []):
+                                            _attach_articulation(c, art_name)
+                                        for orn_name in ni.get('ornaments', []):
+                                            _attach_ornament(c, orn_name)
+                                    if _dgrp[0].get('tuplet'):
+                                        _apply_tuplet(c, _dgrp[0]['tuplet'])
+                                    # Arpeggio
+                                    if (prog, sub) in arp_index.get((m, pos), []):
+                                        try:
+                                            c.expressions.append(expressions.ArpeggioMark())
+                                        except Exception:
+                                            pass
+                                    _slot_target(_dgrp[0]).insert(offset, c)
+                                    notes_created.append(c)
 
                     # Slur starts
                     for em, ep in slur_starts.get((m, pos), []):

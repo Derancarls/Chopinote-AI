@@ -290,25 +290,33 @@ INSTRUMENT_POLYPHONY_CAP: dict[tuple[int, int], int] = {
 }
 
 
-# 语料实测（v7 LMDB / 91,179 个 <Position>）：每个 Position 上**跨声部合计**
-# 的音符数 p99=8、p99.9=10、max=24。超过 p99.9 的只有 0.1% —— 这是真实钢琴
-# 织体的上限，不是人为收紧。
+# 语料实测（v7 LMDB / 42,000 个 <Position>）：每个 Position 上**跨声部合计**
+# 的音符数分布 —— 1 音 38.1%、2 音 24.8%、3 音 14.6%、4 音 8.8%、5 音 6.6%、
+# 6 音 3.7%、≥7 音合计 3.6%。p99=8、p99.9=10。
 #
 # W4.2 只按 (prog, voice) 槽位限压（每槽 10），但同一 Position 上可以叠多个
 # 声部：实测生成里 `<Position 14>` voice1 叠 10 个、voice0 叠 11 个，合计
 # 21 个音全挤在同一个起音点上（-> 所有音挤在一起）。这里补一个**跨声部**的
-# 每位置总音数上限，按语料 p99.9 取 10。
-POSITION_NOTE_CAP = 10
+# 每位置总音数上限。
+#
+# 取 6（而不是 p99.9 的 10）：改成 Position 顺序强制后仍有 69 个位置叠到 5 音
+# （跨两个声部各 5 个），10 的上限正好卡在边界上、等于没拦住。降到 6 等价于
+# 按 p96.4 截断，把 ≥7 音的 3.6% 挡在外面。
+POSITION_NOTE_CAP = 6
 
 # 语料实测（v7 LMDB / 73,713 个 (小节, 位置, 声部) 槽）：单槽和弦音数
 # 1 音 72.07%、2 音 17.53%、3 音 7.13%、4 音 2.72%、5 音 0.43%，
-# 6 音及以上合计只有 0.12%。p99 落在 5。
+# 6 音及以上合计只有 0.12%。
 #
 # `INSTRUMENT_POLYPHONY_CAP` 给钢琴的是 10（乐器级上限，覆盖多声部叠加），
 # 单独用它挡不住「单声部在一个位置上叠 10 个音」—— 实测修复后仍有 12 个
 # 位置是单声部叠满 10 个（全部落在每小节最后一个 Position，因为那里没有
-# 下一个 Position 可推进）。这里按语料 p99 给单槽和弦封顶。
-SLOT_CHORD_CAP = 5
+# 下一个 Position 可推进）。这里给单槽和弦封顶。
+#
+# 取 4（覆盖语料 96.7% 的槽）：上一版取 5 时仍有 78 个位置叠到 5 音，
+# 且**全部是单槽 5 音**（不是两声部叠加）—— 实测 5 音位置的槽分布形态
+# 只有 `(5,)` 一种。降到 4 正好消掉这批。
+SLOT_CHORD_CAP = 4
 
 
 def get_polyphony_cap(program: int) -> int:
@@ -1682,13 +1690,11 @@ def _stage3_generate_once(
             #
             # 这里不改动 framework（预插会让 Position 全部排在内容之前，
             # 与「整小节一次性采样」的主循环冲突），而是在采样器里强制：
-            # 每个 Position **至少采一次内容**，采完立刻推进到下一个 Position，
-            # 直到 bar_capacity。产出的 token 流与预插等价，顺序正确。
-            # 本 Position 已**发声过**的声部集合。推进条件不是「有内容」，
-            # 而是「voice_plan 里每个声部都发过声」—— 旧框架在每个 Position
-            # 为每个活跃声部预插一个 <Voice> 槽，槽采完才到下一个 Position。
-            # 用布尔值会让第一个声部发完就推进，第二个声部永远轮不到。
-            _voices_done: set[int] = set()
+            # 只放行 `_last_pos + 1`，位置必须逐个出现、不得跳过。位置内仍由
+            # 模型决定出不出声（空位置合法），Voice 也仍由模型采样。
+            #
+            # W1.15: 本 Position 已出过 Rest 的声部（防 Rest→Duration→Rest 循环）
+            _rest_done: set[int] = set()
             _slots_this_pos: set[tuple[int, int]] = set()
             _seen_prog = False
             _seen_voice = False
@@ -1913,6 +1919,19 @@ def _stage3_generate_once(
                         (_voice_end[v] for v in voice_plan), default=0)
                     if _fullest < bar_capacity - 1:
                         _bans.add(bar_id)
+
+                # W1.15: 同一 (position, voice) 槽已出过 Rest → 禁 Rest。
+                #
+                # grammar 里 `ST_REST` 只有 `ST_DUR` 一个后继，而 `ST_DUR`
+                # 又允许再出 `<Rest>` —— 「Rest → Duration → Rest → ...」是个
+                # 闭环，采样器一路循环下去。实测生成里同一槽连出 3 个
+                # `<Rest Duration 4>`（bar 19 的 Position 0/Voice 0），渲染器
+                # 依次排开 → 该槽的 onset 从 token 的 pos 1 跑到 XML 的 pos 4，
+                # 保真度被拖低。语料实测 96.31% 的槽只有 1 个 Rest（2 个 3.39%、
+                # 3 个以上 0.31%），所以这个循环基本不合法。
+                if (current_voice in _rest_done
+                        and G.state_allows(_state, G.CAT_REST)):
+                    _bans |= _rest_ids
 
                 # W1.12: 和弦续音（ST_DUR 里再出 Note_ON）必须复用本槽
                 # 第一个音的时值。语料实测同槽多音时值全同占 88.4%；时值
@@ -2250,7 +2269,7 @@ def _stage3_generate_once(
                     _slot_note_count = {}
                     _slot_first_dur = {}
                     _pos_note_count = 0
-                    _voices_done = set()
+                    _rest_done = set()
                 elif _cat == G.CAT_PROGRAM:
                     _new_prog = _prog_tids.get(tid, _cur_prog)
                     if _new_prog != _cur_prog:
@@ -2265,11 +2284,12 @@ def _stage3_generate_once(
                         pass
                     _slots_this_pos.add((_cur_prog, current_voice))
                     _seen_voice = True
+                elif _cat == G.CAT_REST:
+                    _rest_done.add(current_voice)
                 elif _cat == G.CAT_DURATION:
                     # 时值补齐 = 本槽的一次发声完成（音符或休止都走这里）。
                     # 标记在 Note_ON 上会让第一个音之后就强制推进，和弦续音
                     # 被彻底禁掉（max_polyphony / key_bias 因此失效）。
-                    _voices_done.add(current_voice)
                     try:
                         dur_val = int(ts[len(tokenizer.DURATION) + 1:-1])
                     except ValueError:

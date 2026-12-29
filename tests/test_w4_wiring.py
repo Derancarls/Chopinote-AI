@@ -234,3 +234,146 @@ def test_config_augment_is_under_preprocessing():
         'augment 不在 preprocessing 下 —— 处理器读不到，是死配置'
     assert 'augment' not in ds, \
         'dataset.augment 顶层残留（从未被任何代码读取）'
+
+
+def test_position_note_cap_is_six():
+    """W1.7: 每 Position 跨声部合计上限 = 6（语料 ≥7 音只占 3.6%）。
+
+    取 10 时仍挡不住「两声部各叠 5 音」合计 10 音的情况（实测 69 个位置
+    叠到 5 音）。降到 6 等价于按语料 p96.4 截断。
+    """
+    from chopinote_model.generate import POSITION_NOTE_CAP
+    assert POSITION_NOTE_CAP == 6, (
+        f'POSITION_NOTE_CAP 应为 6，实际 {POSITION_NOTE_CAP}')
+
+
+def test_renderer_splits_mixed_durations_in_same_slot():
+    """W1.13: 同一 (bar,pos,voice) 槽内时值不同的音要拆开，不能只取第一个。
+
+    修复前 `chord.Chord(quarterLength=_grp[0]['duration'])` 把 2/2/6 三个音
+    合成一个 duration=2 的和弦，时值 6 被静默丢弃（保真度 0.436 的直接原因）。
+    """
+    pytest.importorskip('torch')
+    from chopinote_dataset.renderer import REMIToMusicXML
+    from chopinote_dataset.tokenizer import REMITokenizer
+    import re, tempfile, os
+
+    tk = REMITokenizer()
+    seq = [tk.encode_token(n) for n in (
+        '<BOS>', '<Bar>', '<Tonic C>', '<TimeSig 4/4>', '<Tempo 120>',
+        '<Clef treble>', '<Program 0>', '<Position 0>', '<Voice 0>')]
+    for interval, dur in ((0, 2), (4, 2), (7, 6)):
+        seq += [tk.encode_token(f'<Note_ON {interval}>'),
+                tk.encode_token('<Velocity 4>'),
+                tk.encode_token(f'<Duration {dur}>')]
+    seq.append(tk.encode_token('<Bar>'))
+
+    with tempfile.TemporaryDirectory() as td:
+        out = os.path.join(td, 'x.musicxml')
+        REMIToMusicXML().render_from_tokens(seq, out)
+        xml = open(out, encoding='utf-8').read()
+
+    notes = re.findall(r'<note[^>]*>.*?</note>', xml, re.S)
+    onsets = [n for n in notes if '<chord' not in n and '<rest' not in n]
+    durs = []
+    for n in onsets:
+        m = re.search(r'<duration>(\d+)</duration>', n)
+        if m:
+            durs.append(int(m.group(1)))
+    # 修复前这里只有 5040（2 个音的和弦）；修复后必须同时出现 5040 与 15120
+    assert 5040 in durs, f'缺时值 2 的音（durs={durs}）'
+    assert 15120 in durs, (
+        f'时值 6 的音被丢弃（durs={durs}）—— 同槽按时值分组未生效')
+
+
+def test_tuplet_scaled_dur_pos():
+    """W1.14: 对比脚本按连音比例缩放时值，与渲染器同口径。
+
+    连音挂上后 music21 把 quarterLength 缩成 normal/actual（3:2 的四分音符
+    → 2/3 拍），XML 里写出的时值因此更小。不缩放的话含连音的小节必然全部
+    算成不匹配（实测 13/20 小节含连音，保真度被算成 0.385）。
+    """
+    from chopinote_abc.scoring import _tuplet_scaled_dur_pos
+
+    assert _tuplet_scaled_dur_pos(4, None) == 4
+    assert _tuplet_scaled_dur_pos(4, (3, 2)) == 3       # 3:2 四分 → 2/3 拍
+    assert _tuplet_scaled_dur_pos(8, (3, 2)) == 5       # 8*2/3=5.33 → 5
+    assert _tuplet_scaled_dur_pos(4, (2, 3)) == 6       # 2:3 反向
+    assert _tuplet_scaled_dur_pos(1, (3, 2)) == 1       # 至少 1
+    # 与渲染器同口径：actual > 16 不挂 tuplet → 不缩放
+    assert _tuplet_scaled_dur_pos(4, (17, 8)) == 4
+    # 基础时值不可写（complex）时渲染器跳过 tuplet → 不缩放
+    assert _tuplet_scaled_dur_pos(5, (3, 2)) == 5
+    assert _tuplet_scaled_dur_pos(10, (3, 2)) == 10
+
+
+def test_slot_chord_cap_is_four():
+    """W1.10: 单槽和弦封顶 = 4（语料 96.7% 的槽 ≤4 音）。
+
+    上一版取 5 时仍有 78 个位置叠到 5 音，且槽形态实测全是 `(5,)` 单槽叠满。
+    """
+    from chopinote_model.generate import SLOT_CHORD_CAP
+    assert SLOT_CHORD_CAP == 4, f'SLOT_CHORD_CAP 应为 4，实际 {SLOT_CHORD_CAP}'
+
+
+def test_no_duplicate_rest_in_same_slot():
+    """W1.15: 同一 (position, voice) 槽不得出第二个 <Rest>。
+
+    grammar 的 ST_REST → ST_DUR 允许再回 Rest，形成闭环；未加约束时实测
+    同一槽连出 3 个 `<Rest Duration 4>`，渲染器依次排开 → onset 从 pos 1
+    跑到 pos 4（保真度被拖到 0.79 以下）。语料 96.31% 的槽只有 1 个 Rest。
+    """
+    pytest.importorskip('torch')
+    from chopinote_dataset.tokenizer import REMITokenizer
+    from chopinote_model.config import ModelConfig
+    from chopinote_model.generate import GenerationParams, stage3_iterative_generate
+    from chopinote_model.model import MusicTransformer
+    import torch
+
+    tk = REMITokenizer()
+    rest_id = tk.encode_token('<Rest>')
+
+    class RestHappyModel(MusicTransformer):
+        def forward(self, input_ids, kv_caches=None, **kw):
+            out = torch.zeros(input_ids.shape[0], input_ids.shape[1],
+                              self.config.vocab_size)
+            out[:, :, rest_id] = 5.0
+            return out
+
+    torch.manual_seed(0)
+    cfg = ModelConfig(vocab_size=tk.vocab_size, d_model=32, n_layers=1,
+                      n_heads=4, d_ff=64, max_seq_len=512, dropout=0.0)
+    model = RestHappyModel(cfg).eval()
+    seed = [tk.bos_token_id, tk.bar_token_id, tk.encode_token('<Tonic C>'),
+            tk.encode_token('<TimeSig 4/4>')]
+    for pos in (0, 8):
+        seed += [tk.encode_token(f'<Position {pos}>'),
+                 tk.encode_token('<Voice 0>'),
+                 tk.encode_token('<Note_ON 0>'), tk.encode_token('<Velocity 4>'),
+                 tk.encode_token('<Duration 8>')]
+
+    gp = GenerationParams(temperature=1.0, top_k=20, use_theory_bans=False,
+                          use_range_bans=False)
+    torch.manual_seed(1234)
+    toks, _ = stage3_iterative_generate(
+        model, tk, list(seed), max_bars=3, base_temperature=1.0,
+        top_k=20, gen_params=gp, max_retries=0)
+
+    from collections import Counter
+    ds = [tk.decode_token(t) for t in toks]
+    bar = 0
+    pos = 0
+    voice = 0
+    seen = Counter()
+    for s in ds:
+        if s == '<Bar>':
+            bar += 1
+            pos = 0
+        elif s.startswith('<Position'):
+            pos = int(s[10:-1])
+        elif s.startswith('<Voice'):
+            voice = int(s[7:-1])
+        elif s == '<Rest>':
+            seen[(bar, pos, voice)] += 1
+    dup = sum(v - 1 for v in seen.values() if v > 1)
+    assert dup == 0, f'同槽出现了重复 Rest（{dup} 次）—— W1.15 未生效'
