@@ -30,6 +30,21 @@ if str(_REPO_ROOT) not in sys.path:
 
 _MX_EXTS = ('.musicxml', '.mxl', '.xml')
 
+# 全钢琴筛选（--only-piano）。
+#
+# 原语料混了 openscore-lieder（人声+钢琴的声乐作品）、when-in-rome 的四重奏
+# 与管弦乐子集 —— 实测 v7 sample200 的 195 首里只有 28 首是**纯钢琴**
+# （只出现 `<Program 0>`），其余 149 首混有 `<Program 68>` 等音色，模型学到
+# 的织体/音色分布与「钢琴续写」的目标不一致。
+#
+# 真正的钢琴语料 = asap 全部 + when-in-rome 的三个键盘子集。
+_PIANO_MARKERS = ('MusicXML/asap/', '/Piano_Sonatas/', '/Keyboard_Other/',
+                  '/Variations_and_Grounds/')
+
+
+def _is_piano(file_rel: str) -> bool:
+    return any(m in file_rel for m in _PIANO_MARKERS)
+
 
 def _stratified_sample(passed: list[dict], n: int, seed: int) -> list[dict]:
     """按源语料 + 难度等级分层抽样。"""
@@ -85,6 +100,9 @@ def main() -> int:
     ap.add_argument('--resume', action='store_true',
                     help='复用已有 LMDB：已存在 tokens 的 file_id 跳过转换，'
                          '仍会对全部条目补跑标注')
+    ap.add_argument('--only-piano', action='store_true',
+                    help='只保留钢琴语料（asap + when-in-rome 的键盘子集）。'
+                         '排除艺术歌曲（人声+钢琴）、四重奏与管弦乐。')
     args = ap.parse_args()
 
     exclude = [x.strip() for x in args.exclude_sources.split(',') if x.strip()]
@@ -100,6 +118,10 @@ def main() -> int:
               if x['file'].lower().endswith(_MX_EXTS)
               and (raw_root / x['file']).is_file()
               and not any(ex in x['source'] for ex in exclude)]
+    if args.only_piano:
+        _before = len(passed)
+        passed = [x for x in passed if _is_piano(x['file'])]
+        print(f'[sample] 全钢琴筛选: {_before} → {len(passed)}')
     print(f'[sample] 候选 MusicXML: {len(passed)}'
           + (f'（已排除 {exclude}）' if exclude else ''))
     sample = _stratified_sample(passed, args.n, args.seed)

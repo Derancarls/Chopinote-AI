@@ -197,8 +197,9 @@ def test_manifest_records_effective_config_and_fingerprints(workspace):
     assert m['git']['commit']
     assert m['dataset_manifest_hash']
     assert m['tokenizer_fingerprint']['vocab_size'] == 654
+    from chopinote_bench.version import METRICS_VERSION
     assert m['benchmark_version'] == 'v1.1'
-    assert m['metrics_version'] == '6'
+    assert m['metrics_version'] == METRICS_VERSION
     assert m['end_time'] is not None
     # 实际生效配置（来自 mock 子进程回写）
     assert m['effective_config']['train']['total_steps'] == 3

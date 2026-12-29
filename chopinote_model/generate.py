@@ -290,6 +290,27 @@ INSTRUMENT_POLYPHONY_CAP: dict[tuple[int, int], int] = {
 }
 
 
+# 语料实测（v7 LMDB / 91,179 个 <Position>）：每个 Position 上**跨声部合计**
+# 的音符数 p99=8、p99.9=10、max=24。超过 p99.9 的只有 0.1% —— 这是真实钢琴
+# 织体的上限，不是人为收紧。
+#
+# W4.2 只按 (prog, voice) 槽位限压（每槽 10），但同一 Position 上可以叠多个
+# 声部：实测生成里 `<Position 14>` voice1 叠 10 个、voice0 叠 11 个，合计
+# 21 个音全挤在同一个起音点上（-> 所有音挤在一起）。这里补一个**跨声部**的
+# 每位置总音数上限，按语料 p99.9 取 10。
+POSITION_NOTE_CAP = 10
+
+# 语料实测（v7 LMDB / 73,713 个 (小节, 位置, 声部) 槽）：单槽和弦音数
+# 1 音 72.07%、2 音 17.53%、3 音 7.13%、4 音 2.72%、5 音 0.43%，
+# 6 音及以上合计只有 0.12%。p99 落在 5。
+#
+# `INSTRUMENT_POLYPHONY_CAP` 给钢琴的是 10（乐器级上限，覆盖多声部叠加），
+# 单独用它挡不住「单声部在一个位置上叠 10 个音」—— 实测修复后仍有 12 个
+# 位置是单声部叠满 10 个（全部落在每小节最后一个 Position，因为那里没有
+# 下一个 Position 可推进）。这里按语料 p99 给单槽和弦封顶。
+SLOT_CHORD_CAP = 5
+
+
 def get_polyphony_cap(program: int) -> int:
     """根据 program 返回乐器级复音上限。"""
     for (start, end), cap in INSTRUMENT_POLYPHONY_CAP.items():
@@ -1651,6 +1672,23 @@ def _stage3_generate_once(
                     _state = _nxt
 
             _last_pos = -1
+            # W1.9: Position **顺序强制**（等价于框架预插 Position）。
+            #
+            # W1.2 把 <Position> 交给模型自由采样后，cpu-tiny（145,502 参数 /
+            # 2000 步）学不会「先铺开 Position 再填音」：实测每小节只采出
+            # 4.5 个 Position（语料 7.6 个），然后在这几个位置上反复出
+            # Note_ON —— 每 Position 叠到 20 音（`all-(-inf)` 兜底时甚至更多）。
+            # 对照实验：旧代码预插 Position 时每 Position 最多 2 音。
+            #
+            # 这里不改动 framework（预插会让 Position 全部排在内容之前，
+            # 与「整小节一次性采样」的主循环冲突），而是在采样器里强制：
+            # 每个 Position **至少采一次内容**，采完立刻推进到下一个 Position，
+            # 直到 bar_capacity。产出的 token 流与预插等价，顺序正确。
+            # 本 Position 已**发声过**的声部集合。推进条件不是「有内容」，
+            # 而是「voice_plan 里每个声部都发过声」—— 旧框架在每个 Position
+            # 为每个活跃声部预插一个 <Voice> 槽，槽采完才到下一个 Position。
+            # 用布尔值会让第一个声部发完就推进，第二个声部永远轮不到。
+            _voices_done: set[int] = set()
             _slots_this_pos: set[tuple[int, int]] = set()
             _seen_prog = False
             _seen_voice = False
@@ -1667,6 +1705,20 @@ def _stage3_generate_once(
             # W4.2: max_polyphony —— 同一 (program, voice) 槽在当前 Position
             # 已发出的音数（和弦音数）。到达上限后禁止继续 Note_ON。
             _slot_note_count: dict[tuple[int, int], int] = {}
+            # W1.12: 本 Position 各槽第一个音的时值。和弦续音必须与它相同
+            # —— 语料实测同槽多音时值全同占 88.4%（17,546 / 19,857）。
+            # 时值不同的和弦渲染器无法表达：`_build_score` 把同槽的音合成
+            # 一个 chord.Chord，只取 `_grp[0]['duration']`，其余音的时值被
+            # 静默丢弃 → Token↔XML 内容不匹配，保真度掉到 0.29，C 层判
+            # reset_section 把生成中止在 7 小节（实测 G 组）。
+            _slot_first_dur: dict[tuple[int, int], int] = {}
+            # W1.8: 每个声部最近一次起音的 Position（区分「同位置和弦续音」
+            # 与「跨位置重叠」）。见下方 voice overlap 约束。
+            _voice_start_pos: dict[int, int] = {}
+            # W1.7: 本 Position 上**跨声部合计**的音符数。语料 p99.9=10
+            # （见 POSITION_NOTE_CAP）——超过就禁 Note_ON，避免把几十个音
+            # 叠在同一个起音点上（实测生成出现过 Position 上 21 个音）。
+            _pos_note_count = 0
             # W4.2: prog_switch_* —— 音色切换促进（此前只在 legacy 路径生效）。
             _prog_note_counts: dict[int, int] = {}
             _notes_since_switch = 0
@@ -1708,8 +1760,21 @@ def _stage3_generate_once(
 
                 # ── 结构约束：grammar 管不到的「位置/槽/容量」部分 ──
                 _bans: set[int] = set()
+                # 只在 grammar 允许出 Position 的状态强制推进 —— ST_NOTE /
+                # ST_VEL（Note_ON/Velocity 刚发出、时值未补齐）必须先补完
+                # 三元组，否则会把悬空音符的时值禁掉。
+                # W1.9: Position **严格顺序推进**，等价于框架预插 0..capacity-1。
+                #
+                # 旧实现只禁「已用过的位置」（`_p <= _last_pos`），允许**跳过**：
+                # 实测生成里 Position 0 直接跳到 13 —— 每小节只出现 4.5 个位置
+                # （语料 7.6 个），音符全堆在这几个位置上（每 Position 叠到 20 音）。
+                # 旧框架预插全部 Position 时，每 Position 最多 2 音。
+                #
+                # 现在只放行 `_last_pos + 1`，位置必须逐个出现、不得跳过。
+                # 位置内仍由模型决定出不出声（空位置合法），Voice 也仍由模型
+                # 采样 —— 这两点保留了 W1.2 让模型自主织体的初衷。
                 for _p in range(tokenizer.grid_size):
-                    if _p <= _last_pos or _p >= bar_capacity:
+                    if _p != _last_pos + 1:
                         _bans.add(_pos_tids[_p])
                 # 语料：小节体第一个 token 恒为 <Position 0>（11,445/11,445）
                 if _last_pos < 0:
@@ -1773,6 +1838,26 @@ def _stage3_generate_once(
                     if hard_bans.voice_occupied(_v, current_position_value,
                                                 _voice_end):
                         _bans.add(_voice_tids[_v])
+                # W1.8: 声部**跨位置**重叠时禁 Note_ON/Rest。
+                #
+                # 只禁 `<Voice>` 不够 —— grammar 在 meta/pos/bass/prog 状态
+                # 下都允许直接出 Note_ON（不经过 Voice），模型于是能在已发声
+                # 的槽里接着叠音：实测 bar 7 的 P0 `<Duration 16>` 已填满
+                # 4/4 小节，P2/P8/P10/P14 又各出新音 → music21 把同 voice 的
+                # 事件顺序拼接（无 backup），整小节渲染成 7.25 拍（容量 4.0）。
+                # 语料实测「同声部跨位置重叠」只有 1.09%。
+                #
+                # 注意**不能**一刀切：同一 position 上和弦续音（ST_DUR 里再
+                # 出 Note_ON）是合法的（语料 25.9% 的槽是多音和弦），那种
+                # 情况 `current_position_value == 该声部最近起音位置`。
+                if _voice_start_pos.get(current_voice) is not None:
+                    _overlap = (current_position_value
+                                > _voice_start_pos[current_voice]
+                                and _voice_end[current_voice]
+                                    > current_position_value)
+                    if _overlap and _state != G.ST_DUR:
+                        _bans |= _note_on_ids
+                        _bans |= _rest_ids
                 _remaining = bar_capacity - current_position_value
                 hard_bans.ban_overflow_durations(
                     current_voice, current_position_value, tokenizer,
@@ -1801,6 +1886,26 @@ def _stage3_generate_once(
                 if _beat_this_pos:
                     _bans |= _cat_ids.get(G.CAT_BEAT, set())
                 _bans |= _subtrack_prog_ids
+                # W1.7: 每 Position **跨声部合计** 音符数上限（语料 p99.9=10）。
+                # 按槽位 (prog, voice) 的上限挡不住「多声部各自叠和弦」——
+                # 实测生成里 voice1 叠 10 个 + voice0 叠 11 个 = 同一 <Position>
+                # 上 21 个音，全部挤在一个起音点（听感/记谱都崩）。
+                # 必须进 `_bans` 而不是只改 logits：`all-(-inf)` 兜底会用
+                # `allowed_ids - _bans` 重建候选，只改 logits 的约束会在那一
+                # 步被绕过（实测 v2 兜底后仍叠出 21 音）。
+                if _pos_note_count >= POSITION_NOTE_CAP:
+                    _bans |= _note_on_ids
+                    _bans |= _grace_ids
+                # W1.10: 单槽和弦封顶（语料 p99=5，见 SLOT_CHORD_CAP）。
+                # 与 max_polyphony 不同，这条**默认生效**：max_polyphony 默认
+                # 是 0（关闭），而单声部叠 10 个音在语料里只占 0.12%。
+                #
+                # 必须放在**本轮** `_bans` 应用之前 —— 上一版把它写在
+                # `for _bid in _bans: logits[...] = -inf` 之后，禁令要等下一
+                # 步才生效，实测产物与不加这条时逐字节相同（10 音位置仍在）。
+                if _slot_note_count.get((_cur_prog, current_voice), 0) >= SLOT_CHORD_CAP:
+                    _bans |= _note_on_ids
+                    _bans |= _grace_ids
 
                 # <Bar> 只在最长声部到达小节末尾后才允许采样（Rule 3）
                 if _state in (G.ST_DUR, G.ST_BEAT):
@@ -1808,6 +1913,32 @@ def _stage3_generate_once(
                         (_voice_end[v] for v in voice_plan), default=0)
                     if _fullest < bar_capacity - 1:
                         _bans.add(bar_id)
+
+                # W1.12: 和弦续音（ST_DUR 里再出 Note_ON）必须复用本槽
+                # 第一个音的时值。语料实测同槽多音时值全同占 88.4%；时值
+                # 不同的和弦渲染器表达不了（`_build_score` 合成 chord.Chord
+                # 时只取第一个音的 duration），会静默丢时值 → 保真度崩。
+                _fd = _slot_first_dur.get((_cur_prog, current_voice))
+                if _fd is not None and G.state_allows(_state, G.CAT_DURATION):
+                    for _d in range(1, tokenizer.grid_size + 1):
+                        if _d == _fd:
+                            continue
+                        _tid_d = tokenizer.encode_token(
+                            f'{tokenizer.DURATION} {_d}>')
+                        if 0 <= _tid_d < logits.size(-1):
+                            _bans.add(_tid_d)
+
+                # W1.11: 不变量 —— Note_ON 全部被禁时必须同步禁 GraceNote。
+                #
+                # grammar 里 `grace` 状态的**唯一**后继是 Note_ON（实测
+                # allowed=121 = Note_ON 总数）。若 Note_ON 已被禁（还没出
+                # <Voice>/<Program>、槽已满、每位置音数触顶……）却仍允许进
+                # grace，就进入「只允许 Note_ON 而 Note_ON 已被禁」的死局：
+                # 三层回退逐层落空，最后一层把 121 个 Note_ON 整批放回，
+                # 结构禁令与 max_polyphony 全部失效（探针实测 fallback=121）。
+                # 禁掉 GraceNote 后状态留在 meta/bass/prog，仍有合法 token。
+                if _note_on_ids <= _bans:
+                    _bans |= _grace_ids
 
                 for _bid in _bans:
                     if 0 <= _bid < logits.size(-1):
@@ -1853,6 +1984,12 @@ def _stage3_generate_once(
                         for _nid in _note_on_ids:
                             if 0 <= _nid < logits.size(-1):
                                 logits[0, _nid] = float('-inf')
+                        # 同时进 `_bans`：只改 logits 的话，`all-(-inf)` 兜底
+                        # 会用 `allowed_ids - _bans` 重建候选，把刚禁掉的
+                        # Note_ON 放回来 —— 实测 max_polyphony=1 与 =8 产出
+                        # 逐 token 相同（tests/test_w4_wiring.py 两项失败）。
+                        _bans |= _note_on_ids
+
                 # W4.2: key_bias_strength —— 调内音 +strength、调外音 -0.5*strength
                 _kb = float(getattr(gen_params, 'key_bias_strength', 0.0) or 0.0)
                 if _kb > 0.0 and _allows_note:
@@ -2009,9 +2146,31 @@ def _stage3_generate_once(
                         abc_logger.warning(
                             'SYS', 'all-(-inf) 检测到，回退到状态白名单')
                     logits = torch.full_like(logits, float('-inf'))
-                    # 回退集合 = 状态白名单 − 本轮结构禁令。只回退到状态白
-                    # 名单会绕过「必须先有 Voice/Program 才能出音符」等硬约束。
-                    _fallback_ids = (set(allowed_ids) - _bans) or set(allowed_ids)
+                    # 回退集合 = 状态白名单 − 本轮结构禁令 − B1 硬禁令。
+                    # 只回退到状态白名单会绕过「必须先有 Voice/Program 才能
+                    # 出音符」等硬约束；而只减 `_bans` 会绕过 `hard_bans`
+                    # （实测回退后放出了 `<Duration 17/31/32>` —— 超过 4/4 的
+                    # 16 格容量，把整小节撑爆，渲染时 music21 直接抛
+                    # `Measure 13 is already found in this Stream`）。
+                    _hard_ids = hard_bans.merge_all() if hard_bans.has_bans() else set()
+                    # 分层回退，但**每一层都必须保留 `_hard_ids`**（音域、
+                    # 时值溢出等安全硬禁令）。早先只给第一层减 `_hard_ids`，
+                    # 后两层直接 `- _bans` / 原样回退 —— 实测 bar 9 位置音符
+                    # 数触顶（`_bans |= _note_on_ids`）后 `allowed - _bans`
+                    # 为空，一路落到「全白名单」，121 个 Note_ON 全被放出来，
+                    # 采到 `<Note_ON 59>`（C4+59=C2→MIDI 119，超出 21-108），
+                    # 合法性检查直接判失败、整首综合分 0。
+                    _fb_pool = set(allowed_ids)
+                    # 第 2 层起**绝不重新放回 Note_ON/GraceNote**：结构禁令
+                    # （和弦封顶 SLOT_CHORD_CAP、跨位置重叠、每位置音数上限）
+                    # 与 max_polyphony 都靠禁 Note_ON 生效，放回等于全部失效。
+                    # 实测：max_polyphony=1 与 =8 产出逐 token 相同 —— 禁令
+                    # 只改 logits，兜底第 2 层丢掉 `_bans` 后 Note_ON 又回来了
+                    # （tests/test_w4_wiring.py 两项因此失败）。
+                    _fb_no_note = _fb_pool - _note_on_ids - _grace_ids - _hard_ids
+                    _fallback_ids = ((_fb_pool - _bans - _hard_ids)
+                                     or _fb_no_note
+                                     or (_fb_pool - _hard_ids))
                     if _fallback_ids:
                         _t = torch.tensor(sorted(_fallback_ids),
                                           dtype=torch.long, device=logits.device)
@@ -2059,6 +2218,7 @@ def _stage3_generate_once(
                     _slot_key = (_cur_prog, current_voice)
                     _slot_note_count[_slot_key] = (
                         _slot_note_count.get(_slot_key, 0) + 1)
+                    _pos_note_count += 1
                     _prog_note_counts[_cur_prog] = (
                         _prog_note_counts.get(_cur_prog, 0) + 1)
                     _notes_since_switch += 1
@@ -2088,6 +2248,9 @@ def _stage3_generate_once(
                     _bass_this_pos = False
                     _beat_this_pos = False
                     _slot_note_count = {}
+                    _slot_first_dur = {}
+                    _pos_note_count = 0
+                    _voices_done = set()
                 elif _cat == G.CAT_PROGRAM:
                     _new_prog = _prog_tids.get(tid, _cur_prog)
                     if _new_prog != _cur_prog:
@@ -2103,14 +2266,24 @@ def _stage3_generate_once(
                     _slots_this_pos.add((_cur_prog, current_voice))
                     _seen_voice = True
                 elif _cat == G.CAT_DURATION:
+                    # 时值补齐 = 本槽的一次发声完成（音符或休止都走这里）。
+                    # 标记在 Note_ON 上会让第一个音之后就强制推进，和弦续音
+                    # 被彻底禁掉（max_polyphony / key_bias 因此失效）。
+                    _voices_done.add(current_voice)
                     try:
                         dur_val = int(ts[len(tokenizer.DURATION) + 1:-1])
                     except ValueError:
                         dur_val = 1
+                    # W1.12: 记录本 Position 本槽**第一个**音的时值。
+                    # 和弦续音必须复用同一个时值（见采样循环里的约束）。
+                    _slot_key_d = (_cur_prog, current_voice)
+                    if _slot_key_d not in _slot_first_dur:
+                        _slot_first_dur[_slot_key_d] = dur_val
                     # W1.4: 实际占用（与 pos 取 max），供占位约束使用。
                     _voice_end[current_voice] = max(
                         _voice_end[current_voice],
                         current_position_value + dur_val)
+                    _voice_start_pos[current_voice] = current_position_value
                     # 纯累加口径只留给 DurSat 特征，与训练侧
                     # `_build_dur_sat_ids` 同源（不与 position 取 max）。
                     bar_cum_dur[current_voice] += dur_val
@@ -2313,6 +2486,7 @@ def _stage3_generate_once(
                 # W1.2: 本小节只有头部进框架，小节体交给 _sample_bar_body()。
                 _bar_body_pending = True
                 _voice_end = [0] * len(tokenizer.VOICE_NAMES)
+                _voice_start_pos = {}
                 _cur_timesig = (
                     getattr(current_section, 'time_signature', None) or '4/4')
 

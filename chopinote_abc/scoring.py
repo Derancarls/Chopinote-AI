@@ -776,6 +776,14 @@ def compare_tokens_to_xml(
                 current_program = int(program_and_voice[0])
                 if len(program_and_voice) == 2:
                     current_voice = int(program_and_voice[1])
+                else:
+                    # 与 renderer._parse_events 同口径：不带 `_N` 的
+                    # `<Program 0>` 会把声部槽复位到 0（下一个 Voice token
+                    # 再覆盖）。这里不复位的话，生成区里 `<Program 0>` 之后
+                    # 若没有 `<Voice>`，音符会被归到上一个 Voice —— 实测
+                    # 20 小节生成 token 侧 28/96、XML 侧 68/56，保真度算成
+                    # 0.00 → C 层判 reset_section → 整首生成被中止在 11 小节。
+                    current_voice = 0
                 programs_seen.add(current_program)
             except ValueError:
                 pass

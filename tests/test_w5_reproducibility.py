@@ -98,16 +98,37 @@ def test_benchmark_runner_uses_git_fingerprint():
 #  W4.11 — MIDIToREMI 委托给 FastMIDIToREMI（唯一权威实现）
 # ═══════════════════════════════════════════════════════════════════
 
-def test_midi_converters_agree():
-    """同一份 MIDI 经两个转换器必须产出**完全相同**的 token 流。"""
+def test_midi_converters_agree(tmp_path):
+    """同一份 MIDI 经两个转换器必须产出**完全相同**的 token 流。
+
+    用合成 MIDI 而不是 `data/raw/MIDI` 下的样本：raw 语料不入库，
+    CI checkout 中该目录为空，旧实现会走 `pytest.skip` 导致 skip 数增长、
+    且“唯一权威实现”这条回归在 CI 里从未真正执行。
+    """
+    import mido
+
     from chopinote_dataset.converter import MIDIToREMI
     from chopinote_dataset.fast_converter import FastMIDIToREMI
-    cands = sorted((ROOT / 'data/raw/MIDI').rglob('*.mid'))[:1]
-    if not cands:
-        pytest.skip('无 MIDI 样本')
-    p = str(cands[0])
-    a = MIDIToREMI().convert(p)
-    b = FastMIDIToREMI().convert(p)
+
+    mid = mido.MidiFile(ticks_per_beat=96)
+    track = mido.MidiTrack()
+    mid.tracks.append(track)
+    track.append(mido.MetaMessage('set_tempo', tempo=500000, time=0))
+    track.append(mido.MetaMessage('time_signature', numerator=4,
+                                  denominator=4, time=0))
+    track.append(mido.MetaMessage('key_signature', key='C', time=0))
+    track.append(mido.Message('program_change', program=0, channel=0, time=0))
+    for pitch in (60, 64, 67, 72):
+        track.append(mido.Message('note_on', note=pitch, velocity=64,
+                                  channel=0, time=0))
+        track.append(mido.Message('note_off', note=pitch, velocity=0,
+                                  channel=0, time=96))
+    track.append(mido.MetaMessage('end_of_track', time=0))
+    path = tmp_path / 'converter_parity.mid'
+    mid.save(path)
+
+    a = MIDIToREMI().convert(str(path))
+    b = FastMIDIToREMI().convert(str(path))
     assert a == b, (
         f'两个 MIDI 转换器输出不一致（{len(a)} vs {len(b)} token）')
 
