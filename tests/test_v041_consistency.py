@@ -142,11 +142,14 @@ def test_multi_program_framework_maps_program_per_voice(tokenizer):
     a1.sections[0].programs = [0, 40]
     framework = [tokenizer.decode_token(t) for t in
                  a1.build_framework(tokenizer, voice_plan=[0, 1], seed_bar_count=1)]
-    pos = framework.index('<Position 0>')
-    slot = framework[pos:pos + 4]
-    assert slot == [
-        '<Position 0>', '<Voice 0>', '<Program 40>', '<Voice 1>',
-    ]
+    # W1.2: 框架不再预插 Position/Voice/Program —— 小节体由模型采样，
+    # 乐器分配（多 Program）发生在小节体内的 <Program N> 上。
+    assert not any(t.startswith('<Position') for t in framework)
+    assert not any(t.startswith('<Voice') for t in framework)
+    assert not any(t.startswith('<Program') for t in framework)
+    # 小节头仍然完整：每小节 Bar → Tonic → TimeSig → Tempo → Clef…
+    assert framework.count('<Bar>') == 1
+    assert framework[framework.index('<Bar>') + 1].startswith('<Tonic')
 
 
 def test_harmony_pivot_replaces_section_opening_without_extra_bar():
@@ -334,10 +337,13 @@ def test_measure_ids_are_zero_based_and_reset_per_sample():
 
 def test_ssf_generator_converts_section_token_offsets_to_bar_indices(monkeypatch):
     from scripts import generate_ssf
+    from chopinote_model import ssf as _ssf_mod
 
-    monkeypatch.setattr(generate_ssf, '_NOTE_ON_MIN', 100)
-    monkeypatch.setattr(generate_ssf, '_NOTE_ON_MAX', 200)
-    monkeypatch.setattr(generate_ssf, '_NOTE_ON_ZERO', 100)
+    # W4.3: SSF 计算实现已移入 chopinote_model.ssf，Note_ON id 范围常量也
+    # 随之搬过去 —— 必须 patch 真正被函数读取的那个模块。
+    monkeypatch.setattr(_ssf_mod, '_NOTE_ON_MIN', 100)
+    monkeypatch.setattr(_ssf_mod, '_NOTE_ON_MAX', 200)
+    monkeypatch.setattr(_ssf_mod, '_NOTE_ON_ZERO', 100)
     result = generate_ssf.compute_ssf_from_tokens(
         [4, 20, 100, 100, 100, 4, 20, 107, 107, 107],
         {'section_token_positions': [0, 5]},
@@ -564,8 +570,10 @@ def test_func_category_classifies_mediant_as_tonic():
     assert _func_category('IV') == 2
     assert _func_category('V') == 3
     assert _func_category('iv') == 4
-    # Applied chords have no training class.
-    assert _func_category('V/V') == 0
+    # W2.3: 副属和弦归 SDom（与标注侧 SDom={V7/V, V7/ii, V7/IV, V7/vi} 同义）。
+    # 此前落 0（PAD），把规划器 bridge/episode 模板里唯一的变化点抹掉。
+    assert _func_category('V/V') == 4
+    assert _func_category('V/vi') == 4
     assert _func_category(None) == 0
 
 
@@ -700,7 +708,7 @@ def test_sequence_packing_is_opt_in_by_default():
 def test_inference_harmony_categories_match_functional_ssf_ids():
     from chopinote_model.generate import _func_category
 
-    expected = {'I': 1, 'IV': 2, 'V': 3, 'iv': 4, 'V/V': 0}
+    expected = {'I': 1, 'IV': 2, 'V': 3, 'iv': 4, 'V/V': 4}
     for chord_func, func_id in expected.items():
         assert _func_category(chord_func) == func_id
         assert _ssf_from_func_id(_func_category(chord_func)) == _ssf_from_func_id(func_id)

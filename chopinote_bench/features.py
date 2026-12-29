@@ -101,6 +101,43 @@ def extract_piece_features(score) -> dict:
         poly_max = 0
         poly_mean = 0.0
 
+    # ── W3.2: 顺序敏感特征 ──────────────────────────────────────
+    #
+    # 旧 36 维（两条音级/时值分布 + 3 个标量）全是**与顺序无关**的统计量：
+    # 把一首曲子的音符随机打乱，特征向量几乎不变。于是「生成 vs 真实」
+    # 的判别性 AUC 只能反映「用没用同一个音阶/时值偏好」，对**旋律怎么走**
+    # 完全失明 —— 模型输出顺序崩坏也会被判成「像真实」。
+    # 这里补 5 个显式依赖相邻音符关系的量。
+    iv_abs: list[int] = []
+    iv_dir: list[int] = []
+    iois: list[float] = []
+    for vkey in voice_pitches:
+        seq = []
+        for mi, m in enumerate(measures):
+            for n in m.notes:
+                if n.is_rest or n.pitch is None:
+                    continue
+                vk = (int(getattr(n, "staff", 1) or 1),
+                      int(getattr(n, "voice", 1) or 1))
+                if vk == vkey:
+                    seq.append((float(mi), float(n.onset), int(n.pitch)))
+        seq.sort(key=lambda t: (t[0], t[1]))
+        for i in range(len(seq) - 1):
+            iv_abs.append(abs(seq[i + 1][2] - seq[i][2]))
+            iv_dir.append(1 if seq[i + 1][2] > seq[i][2] else 0)
+            iois.append((seq[i + 1][0] - seq[i][0]) * 4.0
+                        + (seq[i + 1][1] - seq[i][1]))
+    n_iv = len(iv_abs)
+    interval_abs_mean = (sum(iv_abs) / n_iv) if n_iv else 0.0
+    interval_direction_balance = (sum(iv_dir) / n_iv) if n_iv else 0.5
+    ioi_mean = (sum(iois) / len(iois)) if iois else 0.0
+    if len(iois) > 1:
+        ioi_std = math.sqrt(
+            sum((v - ioi_mean) ** 2 for v in iois) / len(iois))
+    else:
+        ioi_std = 0.0
+    voices_per_bar = (len(voice_pitches) / n_bars) if n_bars else 0.0
+
     return {
         "pitch_class_hist": _normalize(pc_counts),
         "interval_hist": _normalize(iv_counts),
@@ -108,6 +145,11 @@ def extract_piece_features(score) -> dict:
         "density": (n_notes / n_bars) if n_bars else 0.0,
         "polyphony_max": float(poly_max),
         "polyphony_mean": float(poly_mean),
+        "interval_abs_mean": float(interval_abs_mean),
+        "interval_direction_balance": float(interval_direction_balance),
+        "ioi_mean": float(ioi_mean),
+        "ioi_std": float(ioi_std),
+        "voices_per_bar": float(voices_per_bar),
     }
 
 
@@ -134,6 +176,7 @@ def aggregate_features(features_list: list[dict]) -> dict:
         "density": 0.0,
         "polyphony_max": 0.0,
         "polyphony_mean": 0.0,
+        **{k: 0.0 for k in SCALAR_KEYS},
         "n": n,
     }
     for f in features_list:
@@ -143,13 +186,13 @@ def aggregate_features(features_list: list[dict]) -> dict:
             vals = f.get(key) or []
             for i in range(min(dim, len(vals))):
                 out[key][i] += vals[i]
-        for key in ("density", "polyphony_max", "polyphony_mean"):
+        for key in SCALAR_KEYS:
             out[key] += float(f.get(key, 0.0))
     for key, dim in (("pitch_class_hist", PITCH_CLASS_DIM),
                      ("interval_hist", INTERVAL_DIM),
                      ("duration_hist", N_DURATION_BUCKETS)):
         out[key] = [v / n for v in out[key]]
-    for key in ("density", "polyphony_max", "polyphony_mean"):
+    for key in SCALAR_KEYS:
         out[key] = out[key] / n
     return out
 
@@ -160,14 +203,18 @@ FEATURE_VECTOR_KEYS = (
     ("duration_hist", N_DURATION_BUCKETS),
 )
 
-SCALAR_KEYS = ("density", "polyphony_max", "polyphony_mean")
+SCALAR_KEYS = ("density", "polyphony_max", "polyphony_mean",
+               # W3.2: 顺序敏感标量（依赖相邻音符关系，打乱音符会变）
+               "interval_abs_mean", "interval_direction_balance",
+               "ioi_mean", "ioi_std", "voices_per_bar")
 
 
 def feature_matrix(features_list: list[dict]) -> list[list[float]]:
-    """曲目级特征向量（每条 36 维：12+12+8+3）。
+    """曲目级特征向量（每首 40 维 = 12+12+8 直方图 + 8 个标量）。
 
     直方图分量直接拼接；标量分量按常数缩放避免量纲压过直方图（仅影响
     AUC 的数值条件，不改变可分性排序 —— 逻辑回归会做标准化）。
+    W3.2 追加 5 个顺序敏感标量，使「音符顺序」成为可判别信息。
     """
     rows: list[list[float]] = []
     for f in features_list:

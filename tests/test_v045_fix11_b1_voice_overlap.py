@@ -79,28 +79,30 @@ def test_voice_occupied_zero_duration_is_not_occupied():
 # ═══════════════════════════════════════════════════════════════════
 
 def test_generate_calls_voice_occupied_before_sampling():
-    """回归锁：槽入口必须在采样之前检查 voice_occupied 并跳过。"""
+    """回归锁：仍在发声的声部槽必须在采样前被屏蔽。
+
+    W1.2 起框架不再预插 Voice 槽，小节体由模型采样 —— 声部占位检查从
+    「跳过框架槽」变成「把该声部的 Voice token 加进本步禁令」。
+    """
     from pathlib import Path
 
     src = (Path(__file__).resolve().parent.parent / 'chopinote_model' /
            'generate.py').read_text(encoding='utf-8')
     assert 'hard_bans.voice_occupied(' in src, '缺少 B1 同声部重叠检查'
-    # 检查在槽入口、且紧邻 skip
     i = src.index('hard_bans.voice_occupied(')
     tail = src[i:i + 400]
-    assert 'fw_idx += 1' in tail and 'continue' in tail, \
-        'voice_occupied 之后没有跳过该槽'
+    assert '_bans.add(' in tail, 'voice_occupied 的结论没有进入本步禁令'
 
 
 def test_voice_occupied_checked_after_ban_fill():
-    """必须排在 ban_* 之后、remaining 判断之前（同一条检查链）。"""
+    """必须排在 ban_note_on_if_full 之后、remaining 计算之前。"""
     from pathlib import Path
 
     src = (Path(__file__).resolve().parent.parent / 'chopinote_model' /
            'generate.py').read_text(encoding='utf-8')
     i_ban = src.index('hard_bans.ban_note_on_if_full(')
     i_occ = src.index('hard_bans.voice_occupied(')
-    i_rem = src.index('remaining = bar_capacity - max(', i_occ)
+    i_rem = src.index('remaining = bar_capacity - ', i_occ)
     assert i_ban < i_occ < i_rem, 'voice_occupied 位置不对'
 
 

@@ -1477,7 +1477,33 @@ class MIDIToREMI(_BaseREMI):
     _DRUM_PROGRAMS = set(range(112, 128))
 
     def convert(self, file_path: str, collect_metadata: bool = False):
-        """解析 MIDI 文件并转换为 REMI token ID 列表。"""
+        """解析 MIDI 文件并转换为 REMI token ID 列表。
+
+        W4.11: **唯一权威的 MIDI → REMI 实现是 `FastMIDIToREMI`**
+        （`chopinote_dataset/fast_converter.py`，生产链路
+        `scripts/preprocess/run_fast_preprocess.py` 用的就是它）。
+        这道 music21 路径（`_convert_score` / `_score_to_events`）与
+        fast 版在同一份 MIDI 上产出的 token 流实测完全不同 —— 同一首
+        `rac_op23_5.mid`：music21 路径 19922 token（`<Position>` 1229、
+        `<Tempo>` 1431、无 `<Beat>`），fast 路径 15071 token（`<Position>`
+        983、`<Beat>` 340、`<Pedal>` 264）。两套 token 分布进了训练语料，
+        就是两套互不相容的 REMI 方言。
+        这里直接委托给 fast 实现，保证同一个文件只有一种 token 输出。
+        `convert_score(score)` 仍保留（PDMX / 内存中的 Score 走那条路，
+        不属于 MIDI 文件转换）。
+        """
+        if not os.path.exists(file_path):
+            logger.error(f"File not found: {file_path}")
+            return [], {}
+
+        from .fast_converter import FastMIDIToREMI
+        return FastMIDIToREMI(
+            grid_size=self.grid_size,
+            velocity_levels=self.velocity_levels,
+        ).convert(file_path, collect_metadata=collect_metadata)
+
+    def convert_music21(self, file_path: str, collect_metadata: bool = False):
+        """music21 解析路径（仅作对照/回归用，非权威实现）。"""
         if not os.path.exists(file_path):
             logger.error(f"File not found: {file_path}")
             return [], {}

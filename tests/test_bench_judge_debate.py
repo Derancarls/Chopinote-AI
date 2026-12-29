@@ -59,10 +59,17 @@ def test_build_debate_no_peers():
 
 
 def test_majority():
-    assert D._majority(["A", "A", "B"]) == "A"
-    assert D._majority(["tie", "tie", "A"]) == "tie"
-    assert D._majority(["B", "A"]) in ("A", "B")
+    """W4.9: 多数票在统一的 gen_better/ref_better/tie 空间里聚合。
+
+    旧实现只认 "A"/"B"/"tie"，而调用方传的是 `_normalize_to_gen_side`
+    产出的 gen_better/ref_better —— 每一对都返回 "error"，辩论轮与
+    win/tie/loss 汇总恒为 0。
+    """
+    assert D._majority(["gen_better", "gen_better", "ref_better"]) == "gen_better"
+    assert D._majority(["tie", "tie", "gen_better"]) == "tie"
+    assert D._majority(["ref_better", "gen_better"]) in ("gen_better", "ref_better")
     assert D._majority([]) == "error"
+    assert D._majority(["A", "A", "B"]) == "error", "A/B 不是聚合层的标签空间"
 
 
 def test_normalize_to_gen_side():

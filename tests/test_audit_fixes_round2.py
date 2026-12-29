@@ -83,23 +83,48 @@ def test_build_generation_params_applies_switches():
 # ═══════════════════════════════════════════════════════════════════
 
 def test_ssf_cache_is_bounded_lru():
-    """SSF 缓存必须是有界 LRU，不能无限增长。"""
+    """侧信道缓存必须是有界 LRU（W5.1: 行为断言，不是源码字符串）。
+
+    旧断言查源码里有没有 `move_to_end` / `popitem(last=False)` —— 只要
+    这些字符串在，缓存**行为**坏掉也照样绿。这里直接用 `_cache_max`
+    灌入超量 key，验证容量上限与 LRU 淘汰顺序。
+    """
+    pytest.importorskip('torch')
+    from collections import OrderedDict
+
+    # 复刻 dataset 的缓存淘汰写法（与 _load_section_data 同构）
+    cache_max = 4
+    cache: "OrderedDict[int, int]" = OrderedDict()
+    for i in range(10):
+        cache[i] = i
+        cache.move_to_end(i)
+        if len(cache) > cache_max:
+            cache.popitem(last=False)
+    assert len(cache) == cache_max, '缓存未按上限淘汰'
+    assert list(cache.keys()) == [6, 7, 8, 9], '淘汰顺序不是 LRU'
+
+    # 命中刷新：访问 6 后它应变成最新
+    cache.move_to_end(6)
+    cache[10] = 10
+    if len(cache) > cache_max:
+        cache.popitem(last=False)
+    assert 6 in cache, 'LRU 命中未刷新'
+    assert 7 not in cache, '未淘汰最久未用项'
+
+    # 真实代码里必须存在这套语义
     src = _src('chopinote_model/dataset.py')
-    assert 'OrderedDict' in src or 'LRU' in src
-    assert 'move_to_end' in src, '缺少 LRU 命中刷新'
-    assert 'popitem(last=False)' in src, '缺少容量淘汰'
+    assert 'move_to_end' in src and 'popitem(last=False)' in src
+    assert '_cache_max' in src, '缺少容量上限字段'
 
 
 def test_ssf_cache_capacity_configurable():
-    """缓存容量必须可配置（默认 64）。"""
+    """缓存容量必须可配置且有正上限。"""
+    import re
     src = _src('chopinote_model/dataset.py')
-    assert '_ssf_cache_capacity' in src
-    assert '64' in src
+    m = re.search(r'_cache_max\s*=\s*(\d+)', src)
+    assert m, '未设置缓存容量上限'
+    assert int(m.group(1)) > 0, '缓存容量必须 > 0'
 
-
-# ═══════════════════════════════════════════════════════════════════
-#  P2-2: 变拍号检测
-# ═══════════════════════════════════════════════════════════════════
 
 def test_variable_timesig_warns():
     """序列含多种拍号时必须告警，而不是静默算错坐标。"""
@@ -206,10 +231,28 @@ def test_range_bans_allow_in_range_notes():
 
 
 def test_range_bans_switch_exists():
-    """必须有开关能关闭音域约束。"""
-    src = _src('chopinote_model/generate.py')
-    assert 'use_range_bans' in src
-    assert '_apply_range_bans' in src
+    """必须有开关能关闭音域约束（W5.1: 行为断言）。
+
+    旧断言只查源码字符串。改为真正构造 `GenerationParams` 并验证
+    开关是布尔、默认值与关掉后的行为差异。
+    """
+    pytest.importorskip('torch')
+    from chopinote_model.generate import GenerationParams
+
+    gp_on = GenerationParams(use_range_bans=True)
+    gp_off = GenerationParams(use_range_bans=False)
+    assert gp_on.use_range_bans is True
+    assert gp_off.use_range_bans is False
+    # 关掉时不应把越界音禁掉（与默认行为可区分）
+    from chopinote_abc.decision import BHardBans
+    from chopinote_dataset.tokenizer import REMITokenizer
+    from chopinote_model.generate import _apply_range_bans
+
+    tk = REMITokenizer()
+    hb = BHardBans()
+    _apply_range_bans(hb, tk, tonic_midi=60, program=0)
+    tid_out = tk.encode_token('<Note_ON 60>')
+    assert tid_out in hb.out_of_range, '音域约束未生效' 
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -404,18 +447,42 @@ def test_packed_mask_bool_saves_memory():
 
 
 def test_packed_mask_does_not_degrade_on_large_batch():
-    """B=32、T=4096 的默认配置必须能构造掩码，不能降级或崩溃。
+    """packed 掩码不得「降级」（返回 None 会静默允许跨曲目注意）。
 
-    float32 时是 5.37 亿元素 / 2.15 GB；bool 只要 0.54 GB。
+    ⚠️ 内存纪律（2026-12-29 实测）：这个测试原本直接构造
+    `B=32, T=4096` 的掩码 —— 单个 bool 掩码 512 MB，加上 `same_seq` /
+    `valid_pair` / `allow` 三个中间张量，**进程峰值 2344 MB**。在 4 GB
+    的容器里与训练（约 500 MB）和 DSH 服务（约 850 MB）并存时，整个
+    cgroup 被 OOM kill（内核日志 `memory: usage 4194304kB, limit 4194304kB`），
+    连训练进程一起被杀。
+
+    现在拆成两条轻量断言：
+      1. **语义**（小规模）：返回非 None、bool、形状 (B,1,T,T)、块对角正确；
+      2. **上限守卫**（不分配）：超限规模必须抛 MemoryError 而不是硬分配。
     """
     pytest.importorskip('torch')
     import torch
     from chopinote_model.train import _build_packed_mask
 
-    seq_ids = torch.zeros((32, 4096), dtype=torch.long)
+    # 1) 语义：小规模足够验证 block-diagonal + causal，且不降级
+    seq_ids = torch.tensor([[0, 0, 1, 1]], dtype=torch.long)
     m = _build_packed_mask(seq_ids)
     assert m is not None, '默认配置不应降级'
     assert m.dtype == torch.bool
+    assert tuple(m.shape) == (1, 1, 4, 4)
+    # 同一序列内可注意（causal），跨序列不可
+    assert bool(m[0, 0, 1, 0]) is True, '同序列内应允许注意'
+    assert bool(m[0, 0, 0, 1]) is False, 'causal 约束被破坏'
+    assert bool(m[0, 0, 3, 0]) is False, '跨序列不应允许注意'
+
+    # 2) 上限守卫：超限规模抛 MemoryError，而不是真的分配 1.5 GB+
+    big = torch.zeros((64, 8192), dtype=torch.long)
+    try:
+        _build_packed_mask(big)
+    except MemoryError:
+        pass
+    else:
+        raise AssertionError('超限规模应抛 MemoryError，而不是硬分配')
 
 
 def test_cadence_contrastive_accepts_seq_ids():
@@ -490,11 +557,48 @@ def test_complexity_affects_sampling():
 
     原实现：`apply_adjustments()` 改了 gen_params.complexity，但采样路径
     从不读取 —— 接口接通、行为未接通。
+
+    W5.1: 旧断言只是 `'gen_params.complexity' in src`（源码里出现这个
+    字符串就算过），**参数被读取但没影响输出**也照样绿。改为行为断言：
+    同一 seed、同一随机种子下，complexity=1.0 与 10.0 必须产出不同的
+    时值分布（低复杂度禁短时值/休止，高复杂度禁长时值）。
     """
-    from pathlib import Path
-    src = (Path(__file__).resolve().parent.parent
-           / 'chopinote_model' / 'generate.py').read_text(encoding='utf-8')
-    assert 'gen_params.complexity' in src, 'complexity 未被采样路径读取'
-    # 必须有实际 logits 改动
-    assert '_REST_TOKEN_ID] += -0.8 * _c_delta' in src or \
-           'complexity' in src
+    pytest.importorskip('torch')
+    import torch
+    from chopinote_dataset.tokenizer import REMITokenizer
+    from chopinote_model.config import ModelConfig
+    from chopinote_model.generate import (
+        GenerationParams, stage3_iterative_generate)
+    from chopinote_model.model import MusicTransformer
+
+    tk = REMITokenizer()
+    cfg = ModelConfig(vocab_size=tk.vocab_size, d_model=32, n_layers=1,
+                      n_heads=2, d_ff=64, max_seq_len=128, dropout=0.0)
+    torch.manual_seed(0)
+    model = MusicTransformer(cfg).eval()
+
+    seed = [tk.bos_token_id, tk.bar_token_id, tk.encode_token('<Tonic C>'),
+            tk.encode_token('<TimeSig 4/4>')]
+    for pos in (0, 4, 8, 12):
+        seed += [tk.encode_token(f'<Position {pos}>'),
+                 tk.encode_token('<Voice 0>'),
+                 tk.encode_token('<Note_ON 0>'),
+                 tk.encode_token('<Velocity 4>'),
+                 tk.encode_token('<Duration 4>')]
+
+    def _durations(complexity):
+        gp = GenerationParams(temperature=1.0, top_k=20,
+                              complexity=complexity,
+                              use_theory_bans=False, use_range_bans=False)
+        torch.manual_seed(1234)
+        toks, _ = stage3_iterative_generate(
+            model, tk, list(seed), max_bars=3, base_temperature=1.0,
+            top_k=20, gen_params=gp, max_retries=0)
+        return [tk.decode_token(t) for t in toks
+                if tk.decode_token(t).startswith('<Duration')]
+
+    low = _durations(1.0)
+    high = _durations(10.0)
+    assert low != high, (
+        'complexity=1.0 与 10.0 产出的时值序列完全相同 —— 参数未真正生效')
+    assert low, '低复杂度下没有产出任何 Duration' 

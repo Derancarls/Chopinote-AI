@@ -250,23 +250,42 @@ def test_harmony_color_forward_accepts_and_ignores_absent_input():
 def test_no_hardcoded_grid_16_in_production_paths():
     """生产路径里不得残留 grid-16 时代的硬编码默认值。
 
-    只扫已知的高危入口，不做全仓 grep（避免误报历史注释与测试夹具）。
+    W5.1: 旧实现是对源码做 `re.search(r'grid_size: int = 16')` —— 只能
+    证明「这行文字不在」，无法排除「换个写法（多行签名、关键字参数、
+    别名函数）就漏掉」。改为读**实际函数签名**的默认值（AST 取默认
+    表达式，仍不导入模块，保住 contracts job 的轻量前提）。
     """
-    offenders = []
+    import ast
+
     targets = {
-        'chopinote_dataset/fast_converter.py': r'def process_midi_file_fast\(',
-        'scripts/generate/roundtrip_test.py': r'grid_size: int = 16',
-        'scripts/generate/validate_generation.py': r'grid_size: int = 16',
+        'chopinote_dataset/fast_converter.py': ['process_midi_file_fast',
+                                                'FastMIDIToREMI'],
+        'scripts/generate/roundtrip_test.py': ['roundtrip_test'],
+        'scripts/generate/validate_generation.py': ['validate_generation'],
     }
-    for rel, pat in targets.items():
-        src = (ROOT / rel).read_text(encoding='utf-8')
-        if pat.startswith('def process_midi_file_fast'):
-            # 该函数签名跨两行，检查参数默认值
-            m = re.search(r'def process_midi_file_fast\([^)]*\)', src, re.S)
-            if m and re.search(r'grid_size:\s*int\s*=\s*16\b', m.group(0)):
-                offenders.append(rel)
-        elif re.search(pat, src):
-            offenders.append(rel)
+    offenders = []
+    for rel, names in targets.items():
+        path = ROOT / rel
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                     ast.ClassDef)):
+                continue
+            if node.name not in names:
+                continue
+            for sub in ast.walk(node):
+                if not isinstance(sub, (ast.FunctionDef,
+                                        ast.AsyncFunctionDef)):
+                    continue
+                args = sub.args
+                defaults = list(args.defaults)
+                positional = args.args[-len(defaults):] if defaults else []
+                for a, d in zip(positional, defaults):
+                    if a.arg == 'grid_size' and isinstance(d, ast.Constant) \
+                            and d.value == 16:
+                        offenders.append(f'{rel}:{sub.name}:grid_size=16')
     assert not offenders, f'仍残留 grid_size=16 默认值: {offenders}'
 
 
@@ -320,12 +339,31 @@ def test_tokenizer_importable_without_heavy_deps():
 
 
 def test_dataset_package_init_does_not_eagerly_import_converter():
-    """`chopinote_dataset/__init__.py` 不得在顶层 import converter/processor。"""
-    src = (ROOT / 'chopinote_dataset' / '__init__.py').read_text(encoding='utf-8')
-    for mod in ('converter', 'processor'):
-        for line in src.splitlines():
-            stripped = line.strip()
-            if stripped.startswith(('from .' + mod, 'import .' + mod)):
-                raise AssertionError(
-                    f'__init__.py 顶层导入了 {mod}（会连带拉起 music21）；'
-                    f'应改为 __getattr__ 惰性导入')
+    """`import chopinote_dataset` 不得把 music21 拉进 sys.modules。
+
+    W5.1: 旧实现逐行扫 `__init__.py` 源码找 `from .converter` —— 只能
+    证明这行文字不在，间接导入（`from . import x` 再 x 里 import
+    converter）照样会拉起 music21 却逃过检查。改为**真的导入一次**、
+    看 sys.modules。
+    """
+    import subprocess
+    import sys
+    import os
+
+    code = (
+        'import sys\n'
+        'import chopinote_dataset\n'
+        'heavy = [m for m in ("music21",) if m in sys.modules]\n'
+        'print("HEAVY:", heavy)\n'
+    )
+    proc = subprocess.run([sys.executable, '-c', code],
+                          capture_output=True, text=True, timeout=120,
+                          cwd=str(ROOT),
+                          env={**os.environ, 'PYTHONPATH': str(ROOT)})
+    assert proc.returncode == 0, (
+        f'导入 chopinote_dataset 失败:\n{proc.stderr[-1500:]}')
+    line = [l for l in proc.stdout.splitlines() if l.startswith('HEAVY:')][0]
+    heavy = eval(line.split('HEAVY:', 1)[1].strip())
+    assert not heavy, (
+        f'import chopinote_dataset 连带拉起了 {heavy} —— '
+        f'__init__.py 必须用 __getattr__ 惰性导入 converter/processor')

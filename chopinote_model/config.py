@@ -9,6 +9,13 @@ from typing import List, Optional, Set
 NO_SECTION_ID: int = 0
 NO_SECTION_TYPE_ID: int = 0
 
+# W2.4: 段落类型数从 tokenizer 的单一真源派生。
+# 语义是「ID 空间大小」：合法 ID 是 0..len(SECTION_NAMES)，其中 0 是
+# NO_SECTION_TYPE_ID（无段落），1..21 对应 SECTION_NAMES。因此是 N+1。
+from chopinote_dataset.tokenizer import REMITokenizer as _REMITokenizer  # noqa: E402
+
+_N_SECTION_TYPES: int = len(_REMITokenizer.SECTION_NAMES) + 1
+
 
 @dataclass
 class ModelConfig:
@@ -32,7 +39,9 @@ class ModelConfig:
 
     # --- 段落感知（paragraph-aware） ---
     use_section_attention: bool = True
-    n_section_types: int = 22
+    # W2.4: 段落类型数由 tokenizer 的单一真源派生（= len(SECTION_NAMES)），
+    # 不再硬编码 22。
+    n_section_types: int = _N_SECTION_TYPES
     n_section_bars_classes: int = 128
     max_sections: int = 64
     sec_bias_decay_len: int = 16
@@ -40,6 +49,12 @@ class ModelConfig:
     sec_bias_beta_init: float = 0.15
     sec_bias_gamma_init: float = 0.05
     sec_bias_delta_init: float = 0.2
+    # W3.7: 辅助损失权重的语义统一为「加权和」——
+    #   total = token_loss + Σ w_i * l_i   （不做 /Σw_i 归一）
+    # 每个 w_i 就是该项对总损失的**绝对**贡献系数，缩放它会线性改变该项
+    # 的梯度占比（单测 test_aux_loss_weight_scaling 锁定这一点）。
+    # 主损失 token_loss 的归一化是 sum(w*ce)/count(valid & w>0)（见
+    # train._compute_weighted_loss 与 test_loss_mask_packing._manual_loss）。
     sec_loss_weight: float = 0.03
     sec_bars_loss_weight: float = 0.0
     sec_bias_param_max: float = 2.0
@@ -51,6 +66,15 @@ class ModelConfig:
     ssf_dim: int = 36
     use_ssf_reconstruction: bool = True
     ssf_loss_weight: float = 0.1
+    # W3.1: SSF 重建头的目标偏移（单位：token 位置）。
+    #
+    # 旧实现 `ssf_target = batch['ssf_fields']` 与输入侧信道**同源同位置** ——
+    # 该目标已经通过 `ssf_proj` 注入 hidden state，头只要学会恒等复制就能把
+    # 损失压到 0。辅助头因此不提供任何梯度信号，只增加参数与损失项。
+    #
+    # 现在目标改为下一个位置的 SSF 场（shift 1）：这是模型在当前步看不到的
+    # 量，与「和声前瞻」的研究目标一致，也让 SSF 头成为一个真正的预测任务。
+    ssf_recon_target_shift: int = 1
     # ── SSF 重构 loss 的**子空间**权重 ──────────────────────────
     # 每个权重作用于对应粒度的**全部 12 维**，不是单个维度：
     #   TonicField  = dim[0:12]   调性/调式环境（段级）

@@ -161,6 +161,65 @@ def _cmd_evaluate(args) -> int:
     return 0
 
 
+def _cmd_baselines(args) -> int:
+    """W3.3: 用 `make_baseline_outputs` 生成基线提交包。
+
+    此前 `chopinote_bench/baselines.py::make_baseline_outputs` **没有任何
+    调用方** —— 基线续写代码在仓库里存在，但既没有 CLI 也没有评测入口，
+    于是「模型 vs 随机/动机/n-gram 基线」的对照从未真正跑过（L2 只有
+    「真实 vs 真实」的基线 AUC，没有「生成 vs 基线」的对照）。
+
+    这个命令把基线写成**标准提交包** → 直接可被 `evaluate` 评测，与模型
+    的提交包走同一条流水线，结果可比。
+    """
+    from pathlib import Path
+
+    from . import baselines as BL
+    from . import protocol as proto
+    from . import seeds as S
+
+    snap = S.load_snapshot(args.snapshot)
+    # seed 路径相对 `--seed-root`（默认 snapshot 所在目录；demo 的 seed 在
+    # `<out>/seeds/` 下，需要显式传）
+    root = Path(args.seed_root) if getattr(args, "seed_root", None) \
+        else Path(args.snapshot).parent
+    seed_scores = {}
+    for entry in snap.get("selected") or []:
+        p = root / entry["file"]
+        try:
+            from .score import load_score
+            seed_scores[entry["seed_id"]] = load_score(p)
+        except Exception as e:  # noqa: BLE001
+            print(f"warning: seed {entry['seed_id']} 载入失败: {e}",
+                  file=sys.stderr)
+    if not seed_scores:
+        print("✗ 没有可用的 seed 乐谱", file=sys.stderr)
+        return 2
+
+    out_root = Path(args.out)
+    made = 0
+    for name in (args.baselines or ["random", "motif", "ngram"]):
+        raw_dir = out_root / name / "raw"
+        outputs = BL.make_baseline_outputs(
+            seed_scores, name, str(raw_dir),
+            k_samples=args.k_samples)
+        metadata = {
+            "model": f"baseline:{name}",
+            "checkpoint": "n/a",
+            "code_commit": None,
+            "sample_config": {"k_samples": args.k_samples},
+        }
+        proto.build_submission(outputs, snap, metadata,
+                               out_root / name / "submission",
+                               k_samples=args.k_samples)
+        made += 1
+        print(f"✓ 基线 {name}: {len(outputs)} 个续写 → "
+              f"{out_root / name / 'submission'}")
+    print(f"完成 {made} 个基线提交包；用 `bench evaluate --submission <dir>` "
+          f"逐个评测即可对照")
+    return 0
+
+
 def _cmd_demo(args) -> int:
     from . import runner
 
@@ -306,6 +365,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", default="demo")
     p.add_argument("--no-judge", action="store_true", default=True)
     p.set_defaults(func=_cmd_demo)
+
+    # baselines（W3.3）
+    p = sub.add_parser("baselines",
+                       help="用内置基线（random/motif/ngram）生成标准提交包")
+    p.add_argument("--snapshot", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--seed-root", default=None,
+                   help="seed 乐谱根目录（默认 snapshot 所在目录）")
+    p.add_argument("--baselines", nargs="*", default=None,
+                   help="要生成哪些基线（默认全部：random motif ngram）")
+    p.add_argument("--k-samples", type=int, default=1)
+    p.set_defaults(func=_cmd_baselines)
 
     # judge
     sp = sub.add_parser("judge", help="LLM 裁判")

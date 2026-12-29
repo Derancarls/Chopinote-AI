@@ -120,6 +120,29 @@ def evaluate_pair(seed_score, cont_score) -> dict:
         hit = sum(min(cnt, b.get(gram, 0)) for gram, cnt in a.items())
         return hit / total
 
+    # W4.6: perceived_key_match —— 用 K-S 估计的调性（而非谱面调号）判断
+    # 续写是否仍停在 seed 的调上。
+    #
+    # 旧实现 `aggregate_continuation` 一直在读 `p.get("perceived_key_match")`，
+    # 但没有任何地方写入该字段 → `perceived_key_match_rate` 恒为 None、
+    # `perceived_key_match_reason` 永远报「无法估计调性」。这里补上真实计算：
+    # 分别对 seed 与续写做 Krumhansl-Schmuckler 估计，比较 (tonic_pc, mode)。
+    perceived_key_match = None
+    perceived_reason = None
+    try:
+        from .tonality import estimate_key_from_score, notated_key
+        seed_est = estimate_key_from_score(seed_score)
+        cont_est = estimate_key_from_score(cont_score)
+        if seed_est is not None and cont_est is not None:
+            perceived_key_match = bool(
+                seed_est["tonic_pc"] == cont_est["tonic_pc"]
+                and seed_est["mode"] == cont_est["mode"])
+        else:
+            perceived_reason = "无法估计调性（样本不足或直方图退化）"
+        _ = notated_key  # 保留引用：notated_key 是 L1 侧的谱面调号来源
+    except Exception as _e:  # noqa: BLE001
+        perceived_reason = f"perceived_key_match 计算失败: {_e}"
+
     return {
         "key_match": bool(key_match),
         "time_sig_match": bool(ts_match),
@@ -127,6 +150,8 @@ def evaluate_pair(seed_score, cont_score) -> dict:
         "density_ratio": density_ratio,
         "motif_recurrence": round(_recall(seed_iv, cont_iv), 6),
         "contour_recurrence": round(_recall(seed_ct, cont_ct), 6),
+        "perceived_key_match": perceived_key_match,
+        "perceived_key_match_reason": perceived_reason,
     }
 
 

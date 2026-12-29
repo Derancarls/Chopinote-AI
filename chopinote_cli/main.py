@@ -123,7 +123,47 @@ def load_model(checkpoint_path: str, device: torch.device, infer_cfg=None):
         print(f'  [X] checkpoint 拒绝加载: {e}')
         sys.exit(1)
     tok_rep = loaded_state['tokenizer']
-    model.load_state_dict(model_state)
+
+    # W3.6: 推理优先使用 EMA 权重。
+    #
+    # 训练侧一直保存 `ema_state_dict`（见 train.save_checkpoint），但推理
+    # 从不读取 —— 那份权重是死数据，且「以为在用 EMA」是误解。EMA 通常是
+    # 更稳的权重，这里默认启用；设 `CHOPINOTE_USE_EMA=0` 可退回原始权重做
+    # 对照。走同一条 `load_model_state_with_tokenizer` 路径，词表迁移/拒绝
+    # 规则与原始权重完全一致。
+    _use_ema = os.environ.get('CHOPINOTE_USE_EMA', '1') not in ('0', 'false', 'False')
+    _ema = ckpt.get('ema_state_dict') if _use_ema else None
+    _ema_applied = 0
+    if _ema:
+        try:
+            # 旧 checkpoint 的 EMA 快照里 tied weights 可能数值不一致（EMA
+            # 更新循环按 `named_parameters()` 去重，只更新了第一个 key）。
+            # 两者本应恒等，取被实际更新的那一份（token_embedding.weight）。
+            from chopinote_model.checkpoint import _VOCAB_TIED_GROUP as _TIED
+            _tied_present = [k for k in _TIED if k in _ema]
+            if len(_tied_present) > 1:
+                _base = _ema[_tied_present[0]]
+                for _k in _tied_present[1:]:
+                    if not torch.equal(_ema[_k], _base):
+                        _ema = dict(_ema)
+                        _ema[_k] = _base
+            _ema_state = model.state_dict()
+            _ema_loaded = load_model_state_with_tokenizer(
+                _ema_state,
+                {'model_state_dict': _ema,
+                 'tokenizer_vocab': ckpt.get('tokenizer_vocab'),
+                 'tokenizer_fingerprint': ckpt.get('tokenizer_fingerprint')},
+                tokenizer_for_load, log=None)
+            model.load_state_dict(_ema_state)
+            _ema_applied = int(_ema_loaded.get('loaded', 0) or 0) + len(
+                _ema_state) - len(_ema_loaded.get('missing', []))
+            print(f'      [i] 已加载 EMA 权重；'
+                  '用 CHOPINOTE_USE_EMA=0 可退回原始权重')
+        except Exception as _e:  # noqa: BLE001
+            _ema_applied = 0
+            print(f'      [!] EMA 权重加载失败，退回原始权重: {_e}')
+    if not _ema_applied:
+        model.load_state_dict(model_state)
 
     if tok_rep.get('status') in ('new', 'old'):
         if tok_rep.get('kind') == 'reorder':
@@ -1305,6 +1345,7 @@ def generate_section_aware_once(
         base_temperature=params.get('temperature', 1.0),
         top_k=params.get('top_k', 20),
         gen_params=_gp,
+        model_vocab_size=model_vocab_size,
     )
 
     elapsed = time.time() - start_time
@@ -1905,6 +1946,7 @@ def main():
             # v0.4.5-fix10: 传入适配器 —— 此前全仓库没有任何调用点传
             # abc_logger，A1/A2/A3/B1/B2/C 六层信息全部丢弃。
             abc_logger=(inf_log.abc if inf_log else None),
+            model_vocab_size=model_vocab_size,
         )
 
         # 保存 MusicXML

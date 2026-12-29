@@ -369,15 +369,20 @@ def annotate_file(file_id: str, main_store) -> Optional[dict]:
     section_attrs = []
     section_token_positions = []
 
+    # W2.1: 段落类型由真实音乐信号推断（旧实现是 `(s % 22) or 14`）。
+    section_types = _infer_section_types_for_file(
+        tokens, bar_positions, boundary_indices)
+
     for s in range(len(boundary_indices)):
         bar_start = boundary_indices[s]
         bar_end = boundary_indices[s + 1] if s + 1 < len(boundary_indices) else n_bars
         tok_start = int(bar_positions[bar_start])
         section_token_positions.append(tok_start)
+        _stype = (section_types[s] if s < len(section_types) else 14)
         section_attrs.append({
             'bars': bar_end - bar_start,
             'key': 0,
-            'type': (s % 22) or 14,
+            'type': _stype,
         })
 
     return {
@@ -388,11 +393,59 @@ def annotate_file(file_id: str, main_store) -> Optional[dict]:
 
 
 def _single_section(n_bars: int) -> dict:
+    """整曲只有一个段落时的标注。
+
+    W2.1: 类型不再硬编码 14（section0）。单段曲目没有可比较的段落结构，
+    用 ``section0`` 的语义 ID（由 structure_annotator.SECTION_TYPES 单一
+    真源给出），并通过同一映射常量引用而非字面量。
+    """
+    from scripts.structure_annotator import SECTION_TYPES
     return {
         'section_bar_boundaries': [0],
         'section_token_positions': [0],
-        'section_attrs': [{'bars': n_bars, 'key': 0, 'type': 14}],
+        'section_attrs': [{
+            'bars': n_bars, 'key': 0,
+            'type': SECTION_TYPES['section0'],
+        }],
     }
+
+
+def _infer_section_types_for_file(tokens, bar_positions,
+                                  boundary_indices) -> list[int]:
+    """W2.1: 用真实信号推断每个段落的**语义**类型。
+
+    旧实现写 `'type': (s % 22) or 14` —— 纯按段落序号轮转，与音乐内容
+    无关：每首曲子的第 1 段永远是 exposition、第 2 段永远是 development。
+    模型因此学不到「段落类型 ↔ 音乐特征」的真实关联。
+
+    这里改用 ``structure_annotator`` 已有的那套推断（奏鸣曲式检测 + 主题
+    重复模式 + 回退编号），输入是它自己的小节特征（调性 / 音符密度 /
+    反复记号 / 力度），边界用本模块 Viterbi 已经算出的结果。
+    """
+    from scripts.structure_annotator import (
+        SECTION_TYPES, extract_bar_features, infer_section_types)
+    try:
+        _tk = REMITokenizer()
+        token_strs = [_tk.decode_token(int(t)) for t in tokens]
+    except Exception:  # noqa: BLE001
+        token_strs = [str(t) for t in tokens]
+    bars = extract_bar_features(token_strs)
+    n_bars = len(bars)
+    if n_bars <= 0:
+        return []
+    # 把边界索引转成 structure_annotator 期望的 bool 数组形式
+    flags = np.zeros(n_bars, dtype=np.int32)
+    for i in boundary_indices:
+        if 0 <= i < n_bars:
+            flags[i] = 1
+    # infer_section_types 的约定：boundaries[i] 表示第 i 小节开始新段，
+    # 且它内部会再补上 0 与 n-1。
+    flags[0] = 1
+    types = infer_section_types(bars, flags)
+    if not types:
+        return []
+    return [int(t) if int(t) > 0 else int(SECTION_TYPES['section0'])
+            for t in types]
 
 
 # ═══════════════════════════════════════════════════════════════

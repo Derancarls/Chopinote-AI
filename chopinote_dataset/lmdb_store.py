@@ -48,7 +48,12 @@ import torch
 # ── Constants ──────────────────────────────────────────────────
 # v0.4.5: 声部槽 4→8 让词表 606→654 —— 旧 token 的 ID 在新词表里会
 # 静默错位（不是报错），所以 LMDB 数据版本同步递增，让旧库读不出来。
-VERSION = 6  # Current data version (tokens_v0.3.4, vocab 654)
+# W1/W2 之后递增：小节级框架（W1.2）改变了生成侧框架 token 的构成，
+# 段落类型编号（W2.4）改变了标注写出的 section_attrs.type，MIDI 小节网格
+# （W2.2）改变了 fast_converter 的 measure/position 划分。旧 v6 数据的
+# 标注与新代码不再同源，所以数据版本同步递增，让旧库读不出来（静默错位
+# 比报错更糟）。
+VERSION = 7  # Current data version (tokens_v0.3.4, vocab 654, W1/W2 标注口径)
 
 # Named database names
 DB_MAIN = b'__main__'
@@ -264,9 +269,17 @@ class LMDBStore:
         return self.get(file_id, 'cls', version)
 
     def get_length(self, file_id: str, version: int = VERSION) -> int:
+        """取序列长度；**缺失 key 必须报错**（W4.13）。
+
+        旧实现缺 `len` 键时静默返回 0 —— 调用方（dataset 的
+        `file_lengths`）把它当「空文件」过滤掉，真正的原因（键缺失 / 版本
+        不对 / file_id 拼写错）被完全藏起来，表现为语料突然「变少」却查不出
+        为什么。与 `get_tokens` 一致，缺失即抛 FileNotFoundError。
+        """
         raw = self.get_raw(file_id, 'len', version)
         if raw is None:
-            return 0
+            raise FileNotFoundError(
+                f"len not found: {file_id} (version v{version})")
         return _decode_len(raw)
 
     def has(self, file_id: str, data_type: str, version: int = VERSION) -> bool:

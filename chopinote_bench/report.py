@@ -245,6 +245,8 @@ def render_markdown(report: dict) -> str:
                      f"{_fmt(l2.get('indistinguishability'))}")
         lines.append(f"- 参考集基线 AUC（真实 vs 真实，期望≈0.5）: "
                      f"{_fmt(l2.get('auc_baseline_real_vs_real'))}")
+        if l2.get("auc_discriminable") is False:
+            lines.append(f"- **不可判别**: {l2.get('auc_discriminability_reason')}")
         lines.append(f"- 样本: generated={l2.get('n_generated', '—')}, "
                      f"reference={l2.get('n_reference', '—')}")
         if l2.get("auc_reason"):

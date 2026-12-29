@@ -32,7 +32,12 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from chopinote_dataset.fast_converter import process_midi_file_fast, compute_file_hash
+from chopinote_dataset.fast_converter import (
+    compute_file_hash,
+    conversion_error_report,
+    last_conversion_reason,
+    process_midi_file_fast,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -251,9 +256,15 @@ def process_one_file(file_path: str, output_dir: str, processed_hashes: set) -> 
         if result:
             return {'status': 'converted', 'path': file_path,
                     'hash': fhash, 'tokens': result['num_tokens']}
-        else:
+        # W5.2: 不再把「转换失败」一律计成 quality_skip。converter 现在给出
+        # 具体原因（`quality_skip:*` 才是真过滤，`parse_error:*` /
+        # `convert_error:*` / `io_error:*` 是失败），必须分开统计。
+        reason = last_conversion_reason(file_path) or 'unknown'
+        if reason.startswith('quality_skip'):
             return {'status': 'quality_skip', 'path': file_path,
-                    'reason': 'quality_filter', 'hash': fhash}
+                    'reason': reason.split(':', 1)[1], 'hash': fhash}
+        return {'status': 'error', 'path': file_path,
+                'reason': reason, 'hash': fhash}
     except FileTimeoutError:
         return {'status': 'timeout', 'path': file_path, 'hash': fhash}
     except MemoryError:
@@ -335,10 +346,16 @@ def process_dataset(dataset_dir: str, n_workers: int, processed_hashes: set) -> 
     worker = partial(process_one_file, output_dir=PROCESSED_DIR,
                      processed_hashes=processed_hashes)
 
+    # W5.2: per-file 失败记录（reason → 路径列表），写得进 state 供排查。
+    error_report: dict[str, list[str]] = {}
     with Pool(n_workers) as pool:
         for i, result in enumerate(pool.imap_unordered(worker, file_list, chunksize=50)):
             status = result['status']
             cnt[status] += 1
+            if status in ('error', 'quality_skip', 'timeout'):
+                error_report.setdefault(
+                    str(result.get('reason', 'unknown'))[:120], []
+                ).append(str(result.get('path', '')))
             if status == 'converted' and result.get('hash'):
                 processed_hashes.add(result['hash'])
 
@@ -369,6 +386,17 @@ def process_dataset(dataset_dir: str, n_workers: int, processed_hashes: set) -> 
     # duplicate_skip here means files that existed in token dir = total - remaining
     cnt['duplicate_skip'] += total - remaining
     cnt['total'] = total
+    cnt['error_report'] = error_report
+    if error_report:
+        # W5.2: 非 quality_skip 的失败必须在日志里露出来，否则「解析全挂」
+        # 和「质量过滤」看起来完全一样。
+        _fatal = {k: v for k, v in error_report.items()
+                  if not k.startswith('quality_skip') and k != 'quality_filter'}
+        if _fatal:
+            logger.warning(
+                f"  [{ds_name}] 非质量过滤失败 {sum(len(v) for v in _fatal.values())} 个: "
+                + ', '.join(f'{k}×{len(v)}' for k, v in
+                            sorted(_fatal.items(), key=lambda kv: -len(kv[1]))[:5]))
     return cnt
 
 
@@ -493,6 +521,10 @@ def main():
             'timeout': result.get('timeout', 0),
             'error': result.get('error', 0),
             'completed': True,
+            # W5.2: per-file 失败原因（reason → 路径列表，截断到前 50 个）
+            'error_report': {
+                k: v[:50] for k, v in
+                (result.get('error_report') or {}).items()},
         }
         state['totals'] = dict(totals)
         save_state(state)

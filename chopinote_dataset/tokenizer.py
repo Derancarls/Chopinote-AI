@@ -253,6 +253,41 @@ class REMITokenizer:
         '0', '1', '2', '3', '4', '5', '6', '7',
     ]
 
+    # W2.4: 段落类型编号的**单一真源**。
+    #
+    # 此前同一套编号写在四处，且互相不一致：
+    #   * tokenizer.SECTION_NAMES（词表顺序，intro 在第 7 位）
+    #   * structure_annotator.SECTION_TYPES（语义编号，intro=4）
+    #   * generate._SECTION_TYPE_IDS（又一份语义编号，另有 section_a/b/c）
+    #   * model config n_section_types=22（硬编码）
+    # 结果：模型侧的 `section_type_embedding` / `type_head` 学到的是语义编号，
+    # 而训练标注写的是另一套编号，两边的「类型 4」指的不是同一种段落。
+    #
+    # 现在统一为：**ID = 词表顺序 index + 1**（0 保留给 NO_SECTION_TYPE_ID），
+    # 也就是 `SECTION_NAMES.index(name) + 1`。其余模块一律从这里派生。
+    SECTION_TYPE_IDS: dict[str, int] = {
+        name: idx + 1 for idx, name in enumerate(SECTION_NAMES)
+    }
+    # 规划器的曲式段落别名 → 词表里的「编号段落」名（section_a→'0' 等）。
+    SECTION_TYPE_ALIASES: dict[str, str] = {
+        'section_a': '0', 'section_b': '1', 'section_c': '2',
+    }
+
+    @classmethod
+    def section_type_id(cls, name: str | None) -> int:
+        """段落类型名 → ID（0 = 无段落类型）。别名走 SECTION_TYPE_ALIASES。"""
+        if not name:
+            return 0
+        key = cls.SECTION_TYPE_ALIASES.get(name, name)
+        return cls.SECTION_TYPE_IDS.get(key, 0)
+
+    @classmethod
+    def section_type_name(cls, type_id: int) -> str | None:
+        """ID → 段落类型名；越界返回 None。"""
+        if not 1 <= int(type_id) <= len(cls.SECTION_NAMES):
+            return None
+        return cls.SECTION_NAMES[int(type_id) - 1]
+
     # 43 个保留乐器 (>1% 文件覆盖率)
     PROGRAM_NAMES = [
         0, 1, 4, 5, 11,

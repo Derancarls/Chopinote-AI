@@ -162,7 +162,7 @@ def test_generated_musicxml_is_valid_for_evidence_chain(tk, tmp_path):
 def test_bench_report_l1_l3_use_new_version_and_rule_integrity(tk):
     """bench 报告：metrics_version=6，L3 带 rule_integrity/rule_status。"""
     from chopinote_bench import version
-    assert version.METRICS_VERSION == '6'
+    assert version.METRICS_VERSION == '7'
     from chopinote_bench.metrics.theory import evaluate_theory_rules
     from chopinote_bench.ir import Measure, Note, Score
     n = Note(pitch=60, onset=0.0, duration=4.0, duration_ticks=1920,

@@ -178,8 +178,12 @@ class _BasePreprocessor:
             return ''
 
     def _generate_file_id(self, file_path: str) -> str:
-        import uuid
-        return f"{Path(file_path).stem}_{self._compute_file_hash(file_path)[:8]}_{uuid.uuid4().hex[:8]}"
+        """内容派生的 file_id（W5.3，见 fast_converter.generate_file_id）。
+
+        旧实现带 `uuid.uuid4().hex[:8]`：同一文件每次转换 id 都不同，
+        重跑会留下重复 token 文件、且无法从 id 回溯语料快照。
+        """
+        return f"{Path(file_path).stem}_{self._compute_file_hash(file_path)[:8]}"
 
     def _get_from_cache(self, cache_key: str) -> Optional[Dict]:
         cf = os.path.join(self.config['dataset']['storage']['cache_dir'], f"{cache_key}.cache")

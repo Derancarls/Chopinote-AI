@@ -7,7 +7,6 @@ as the original MIDIToREMI, but without the music21 overhead.
 import os
 import json
 import hashlib
-import uuid
 import time
 import logging
 from pathlib import Path
@@ -219,18 +218,31 @@ class FastMIDIToREMI:
         notes.sort(key=lambda x: x[0])
 
         # ── 5. Build measure boundaries ────────────────────────────
-        # Calculate measure boundaries based on time signatures
-        beats_per_bar: List[Tuple[float, float]] = [(0, 4.0)]  # (start_quarter, quarter_notes_per_bar)
-        ts_idx = 0
-        while ts_idx < len(time_sig_map):
-            tick = time_sig_map[ts_idx][0]
-            num = time_sig_map[ts_idx][1]
-            den = time_sig_map[ts_idx][2]
-            qn_per_bar = 4.0 * num / den
-            start_qn = _tick_to_quarter(tick)
-            beats_per_bar.append((start_qn, qn_per_bar))
-            ts_idx += 1
+        # (start_quarter, quarter_notes_per_bar)。
+        #
+        # W2.2: 旧实现先塞一条 `(0, 4.0)` 的默认拍号，再把文件里真实的
+        # time_sig_map 追加进去并排序。3/4 的 MIDI 文件在 tick 0 有
+        # `<TimeSig 3/4>` 时，列表变成 [(0, 4.0), (0.0, 3.0)] —— 第 0 小节
+        # 按 4/4 算（4.0 拍），直到 bar_end 才切换到 3/4，于是整首曲子的
+        # 小节边界、position、时值全部错位。
+        #
+        # 现在只从真实拍号构建，并保证 tick 0 处一定有一条（没有拍号事件时
+        # 才回落到 4/4）。
+        beats_per_bar: List[Tuple[float, float]] = []
+        for tick, num, den in time_sig_map:
+            beats_per_bar.append((_tick_to_quarter(tick), 4.0 * num / den))
         beats_per_bar.sort(key=lambda x: x[0])
+        # 同一 tick 上重复的拍号只留最后一条（后出现的生效）
+        _deduped: List[Tuple[float, float]] = []
+        for start_qn, qn_per_bar in beats_per_bar:
+            if _deduped and abs(_deduped[-1][0] - start_qn) < 1e-9:
+                _deduped[-1] = (start_qn, qn_per_bar)
+            else:
+                _deduped.append((start_qn, qn_per_bar))
+        beats_per_bar = _deduped
+        if not beats_per_bar or beats_per_bar[0][0] > 1e-9:
+            # tick 0 之前没有拍号事件 → 默认 4/4（与 MIDI 惯例一致）
+            beats_per_bar.insert(0, (0.0, 4.0))
 
         def _get_measure(qn: float) -> Tuple[int, float]:
             """Get (measure_number, position_in_measure_in_quarter_notes) for a quarter note time."""
@@ -730,32 +742,18 @@ class FastMusicMetadata:
     hash_md5: str
 
 
+# W5.3: 去掉 `.hash` sidecar。
+#
+# 旧实现把 md5 写到源文件旁边的 `<file>.hash`，只要 sidecar 在就不再重算：
+#   * 文件被替换/改写后仍返回**旧哈希** —— 去重与 file_id 全部跟着错
+#     （内容变了、id 没变）；
+#   * 它往**只读的原始语料目录**里写文件。
+# 现在一律现算。不做进程内缓存：按 (path, size, mtime_ns) 缓存在
+# mtime 粒度粗的文件系统上同样会返回旧值（实测 /tmp 上同尺寸改写后
+# mtime_ns 不变），正确性优先于省这几次读盘。
 def compute_file_hash(file_path: str) -> str:
-    """Compute MD5 hash of a file. Uses .hash sidecar as cache if available.
-
-    If a .hash sidecar file exists next to the source file, reads it instead
-    of re-hashing the content. Otherwise computes the hash and writes the sidecar
-    for future use.
-    """
-    sidecar = file_path + '.hash'
-    if os.path.exists(sidecar):
-        try:
-            with open(sidecar) as f:
-                cached = f.read().strip()
-                if cached and len(cached) == 32:
-                    return cached
-        except (OSError, ValueError):
-            pass
-
-    h = _compute_file_hash_raw(file_path)
-
-    try:
-        with open(sidecar, 'w') as f:
-            f.write(h)
-    except OSError:
-        pass
-
-    return h
+    """Compute MD5 hash of a file, derived purely from its content."""
+    return _compute_file_hash_raw(file_path)
 
 
 def _compute_file_hash_raw(file_path: str) -> str:
@@ -768,13 +766,64 @@ def _compute_file_hash_raw(file_path: str) -> str:
 
 
 def generate_file_id(file_path: str) -> str:
+    """内容派生的 file_id（W5.3）。
+
+    旧实现拼了 `uuid.uuid4().hex[:8]`：同一个文件每次转换都得到**不同
+    file_id**，于是
+      * 重跑预处理 → 旧 token 文件留在盘上，同一首曲子出现两份；
+      * 去重（`curate_corpus`）只能靠源路径映射间接绕开；
+      * 训练日志里的 file_id 无法回溯到某次确定的语料快照。
+    file_id 现在完全由「文件名 + 内容哈希」决定：同一内容 → 同一 id。
+    """
     stem = Path(file_path).stem
     # Truncate stem to avoid excessively long filenames
     if len(stem) > 60:
         stem = stem[:60]
     h = compute_file_hash(file_path)[:8]
-    u = uuid.uuid4().hex[:8]
-    return f"{stem}_{h}_{u}"
+    return f"{stem}_{h}"
+
+
+# W5.2: 转换错误清单。
+#
+# 旧实现 `process_midi_file_fast` 里每个 `except Exception: return None`
+# 都把异常吞成「返回 None」，而调用方把 None 一律记成 `quality_skip`。
+# 于是：
+#   * 真正的解析错误（mido 抛异常、tokenizer 崩）被当成「质量不合格」，
+#     统计上看是正常过滤，实际是失败；
+#   * 没有任何异常类型/计数，无法发现「某个批次全挂了」。
+# 现在所有异常都进 `_CONVERSION_ERRORS`（类型 → 次数）与 `_LAST_REASON`
+# （路径 → 原因），调用方据此区分 quality_skip / error 并汇总报告。
+_CONVERSION_ERRORS: dict[str, int] = {}
+_LAST_REASON: dict[str, str] = {}
+
+
+def record_conversion_error(file_path: str, reason: str) -> None:
+    """记录一次转换失败（类型 + 每个文件的最后原因）。"""
+    _CONVERSION_ERRORS[reason] = _CONVERSION_ERRORS.get(reason, 0) + 1
+    _LAST_REASON[file_path] = reason
+
+
+def conversion_error_report() -> dict:
+    """当前进程内的转换错误汇总（供预处理脚本写 per-file 报告）。"""
+    return {
+        'counts': dict(sorted(_CONVERSION_ERRORS.items())),
+        'files': dict(_LAST_REASON),
+        'total': sum(_CONVERSION_ERRORS.values()),
+    }
+
+
+def reset_conversion_errors() -> None:
+    _CONVERSION_ERRORS.clear()
+    _LAST_REASON.clear()
+
+
+def last_conversion_reason(file_path: str) -> str | None:
+    return _LAST_REASON.get(file_path)
+
+
+def _conversion_failure(file_path: str, reason: str) -> None:
+    record_conversion_error(file_path, reason)
+    logger.debug('MIDI 转换失败 %s: %s', file_path, reason)
 
 
 def process_midi_file_fast(file_path: str, output_dir: str,
@@ -785,13 +834,17 @@ def process_midi_file_fast(file_path: str, output_dir: str,
     """Fast single MIDI file processing.
 
     Returns result dict or None if file fails checks.
+    W5.2: 失败时通过 `last_conversion_reason(file_path)` 给出原因，
+    异常类型同时计入 `conversion_error_report()`。
     """
     # Quick size check (avoid parsing tiny/huge files)
     try:
         fsize = os.path.getsize(file_path) / 1024
-    except OSError:
+    except OSError as e:
+        _conversion_failure(file_path, f'io_error: {type(e).__name__}')
         return None
     if fsize < min_size_kb or fsize > max_size_mb * 1024:
+        _conversion_failure(file_path, 'quality_skip:size')
         return None
 
     t0 = time.time()
@@ -799,7 +852,8 @@ def process_midi_file_fast(file_path: str, output_dir: str,
     # Parse with mido
     try:
         mid = mido.MidiFile(file_path)
-    except Exception:
+    except Exception as e:  # noqa: BLE001
+        _conversion_failure(file_path, f'parse_error: {type(e).__name__}')
         return None
 
     # Quick note count check (fast scan without full conversion)
@@ -823,16 +877,19 @@ def process_midi_file_fast(file_path: str, output_dir: str,
                 drum_ch = True
 
     if note_on_count < min_notes or note_on_count > max_notes:
+        _conversion_failure(file_path, 'quality_skip:note_count')
         return None
 
     # Convert
     converter = FastMIDIToREMI(grid_size, velocity_levels)
     try:
         token_ids, metadata = converter.convert(file_path, collect_metadata=True)
-    except Exception:
+    except Exception as e:  # noqa: BLE001
+        _conversion_failure(file_path, f'convert_error: {type(e).__name__}')
         return None
 
     if not token_ids or len(token_ids) < min_tokens + 2 or len(token_ids) > max_tokens:
+        _conversion_failure(file_path, 'quality_skip:token_count')
         return None
 
     # Generate file paths

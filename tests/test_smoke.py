@@ -442,15 +442,22 @@ class TestFP8Smoke:
 
 class TestHashSidecarSmoke:
     def test_compute_file_hash_sidecar(self, tmp_path):
+        """W5.3: `.hash` sidecar 已移除 —— 哈希现算、不落盘、内容变则变。
+
+        旧断言要求 `test.mid.hash` 存在（sidecar 缓存）。那个缓存无法感知
+        内容变化（文件被替换后仍返回旧哈希），且往只读的原始语料目录写文件。
+        """
         from chopinote_dataset.fast_converter import compute_file_hash
         f = tmp_path / 'test.mid'
         f.write_bytes(b'\x00\x01\x02\x03')
         h1 = compute_file_hash(str(f))
         assert len(h1) == 32
-        # sidecar 文件已生成
-        assert (tmp_path / 'test.mid.hash').exists()
+        assert not (tmp_path / 'test.mid.hash').exists(), 'sidecar 仍在写'
         h2 = compute_file_hash(str(f))
-        assert h1 == h2  # 第二次应命中缓存
+        assert h1 == h2  # 同一内容 → 同一哈希
+        # 内容变了 → 哈希必须变（旧 sidecar 会返回旧值）
+        f.write_bytes(b'\x00\x01\x02\x04')
+        assert compute_file_hash(str(f)) != h1
 
 
 # ═══════════════════════════════════════════════════════════════

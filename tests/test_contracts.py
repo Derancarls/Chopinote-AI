@@ -94,9 +94,14 @@ def test_annotate_function_covers_trailing_rest_only_bars():
     generate_ssf = _load_script('generate_ssf')
     annotate_function = _load_script('annotate_function')
 
-    generate_ssf._NOTE_ON_MIN = 197
-    generate_ssf._NOTE_ON_MAX = 317
-    generate_ssf._NOTE_ON_ZERO = 257
+    # W4.3: SSF 计算实现已移入 chopinote_model.ssf，Note_ON id 范围常量也
+    # 随之搬过去 —— 必须 patch 函数真正读取的那个模块。
+    from chopinote_model import ssf as _ssf_mod
+    _saved_range = (_ssf_mod._NOTE_ON_MIN, _ssf_mod._NOTE_ON_MAX,
+                    _ssf_mod._NOTE_ON_ZERO)
+    _ssf_mod._NOTE_ON_MIN = 197
+    _ssf_mod._NOTE_ON_MAX = 317
+    _ssf_mod._NOTE_ON_ZERO = 257
 
     # 6 bars: bars 0-3 carry notes, bars 4-5 are rest-only.
     bar = 4
@@ -114,5 +119,8 @@ def test_annotate_function_covers_trailing_rest_only_bars():
 
     result = annotate_function.annotate_from_ssf(ssf)
     assert len(result['bar_funcs']) == 6
+    # 常量是模块级状态：测完必须还原，否则污染后续所有 SSF 计算
+    (_ssf_mod._NOTE_ON_MIN, _ssf_mod._NOTE_ON_MAX,
+     _ssf_mod._NOTE_ON_ZERO) = _saved_range
 
 

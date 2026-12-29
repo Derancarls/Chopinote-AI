@@ -374,12 +374,28 @@ def key_consistency(tokens: list[int], tokenizer) -> float:
 
 def pitch_range_check(tokens: list[int], tokenizer,
                       tonic_midi: int = 60) -> float:
-    """音域 21-108 检查。0=越界, 1=合规。"""
+    """音域 21-108 检查。0=越界, 1=合规。
+
+    W4.7: 主音不再硬编码 60（C4）。`<Note_ON N>` 的 N 是相对**产生该音时
+    主音**的音程（converter 在主音变化时更新），所以必须逐音跟踪流里的
+    `<Tonic X>`；否则转调曲目的音高会被按 C4 换算而误判越界（或漏判）。
+    `tonic_midi` 仅作为流里没有 `<Tonic>` 时的初始值。
+    """
+    from chopinote_dataset.tokenizer import key_name_to_tonic_midi
+
+    cur_tonic = tonic_midi
     for t in tokens:
         s = tokenizer.decode_token(t)
+        if s.startswith(tokenizer.TONIC) and s.endswith('>'):
+            name = s[len(tokenizer.TONIC) + 1:-1]
+            try:
+                cur_tonic = int(key_name_to_tonic_midi(name))
+            except Exception:  # noqa: BLE001
+                pass
+            continue
         if s.startswith("<Note_ON"):
             interval = int(s[len("<Note_ON") + 1:-1])
-            abs_pitch = tonic_midi + interval
+            abs_pitch = cur_tonic + interval
             if abs_pitch < 21 or abs_pitch > 108:
                 return 0.0
     return 1.0
@@ -563,58 +579,97 @@ def bar_boundary_melody(tokens: list[int], tokenizer,
 
 def parallel_fifths_check(tokens: list[int], tokenizer,
                           tonic_midi: int = 60) -> float:
-    """平行五度/八度检测 — 跟踪相邻和弦间的声部引导。"""
-    bar_id = tokenizer.bar_token_id
-    bars = _tokens_by_bar(tokens, bar_id)
-    if len(bars) < 2:
-        return 1.0
-    window_bars = bars[-min(4, len(bars)):]
+    """平行五度/八度检测 —— 事件级、逐声部（W4.7）。
 
-    # 收集所有和弦（按 position 分组的 Note_ON interval 列表）
-    all_chords: list[list[int]] = []
-    for bar_tokens in window_bars:
-        current_chord: list[int] = []
-        for t in bar_tokens:
-            s = tokenizer.decode_token(t)
-            if s.startswith('<Position'):
-                if current_chord:
-                    all_chords.append(current_chord)
-                    current_chord = []
-            elif s.startswith('<Note_ON'):
-                current_chord.append(int(s[len('<Note_ON') + 1:-1]))
-        if current_chord:
-            all_chords.append(current_chord)
+    旧实现把每个 `<Position>` 的 Note_ON 当成一个和弦（`sorted(chord)`），
+    完全忽略 `<Voice>` —— 但 v0.4.5 起声部槽由 `<Voice N>` 承载，同一 position
+    的音分属不同声部；把它按音高排序当「和弦」，再拿相邻 position 比较
+    「音程是否同为五/八度」，既不是声部进行也不是平行判定（同一 position
+    内的两个音本来就会一起移动）。
 
-    if len(all_chords) < 2:
+    现在与 bench 的 `chopinote_bench/theory_rules.py::check_parallel_fifths_score`
+    同判据：两个**不同声部**在两个相邻共同发声音符事件之间，都移动、方向
+    一致（同向），且前后音程都是纯五度（mod 12 == 7）或纯八度/同度（0）。
+    持续音、斜向、反向、音程改变都不计入。
+    """
+    # ── 逐声部收集 (bar, position) → 音高（interval 相对主音）─────
+    voices: dict[int, list[tuple[int, int, int]]] = {}
+    cur_voice: int = 0
+    cur_bar: int = 0
+    cur_pos: int = 0
+    for tid in tokens:
+        ts = tokenizer.decode_token(tid)
+        if ts == tokenizer.BAR:
+            cur_bar += 1
+            cur_pos = 0
+        elif ts.startswith(tokenizer.VOICE):
+            try:
+                cur_voice = int(ts[len(tokenizer.VOICE) + 1:-1])
+            except ValueError:
+                cur_voice = 0
+        elif ts.startswith(tokenizer.POSITION):
+            try:
+                cur_pos = int(ts[len(tokenizer.POSITION) + 1:-1])
+            except ValueError:
+                cur_pos = 0
+        elif ts.startswith(tokenizer.NOTE_ON):
+            try:
+                iv = int(ts[len(tokenizer.NOTE_ON) + 1:-1])
+            except ValueError:
+                continue
+            voices.setdefault(cur_voice, []).append((cur_bar, cur_pos, iv))
+
+    if len(voices) < 2:
         return 1.0
+
+    # ── 每个声部按 (bar, pos) 排序，取该事件的首音 ─────────────────
+    series: dict[int, dict[tuple[int, int], int]] = {}
+    for v, evs in voices.items():
+        by_time: dict[tuple[int, int], int] = {}
+        for bar, pos, iv in sorted(evs):
+            by_time.setdefault((bar, pos), iv)
+        series[v] = by_time
+
+    # ── 公共时间点（两声部都发声音）───────────────────────────────
+    voice_ids = sorted(series)
+    times: set[tuple[int, int]] = set()
+    for v in voice_ids:
+        times |= set(series[v])
+    times_sorted = sorted(times)
 
     parallel_count = 0
-    voice_pair_checks = 0
-
-    for ci in range(len(all_chords) - 1):
-        chord_a = sorted(all_chords[ci])
-        chord_b = sorted(all_chords[ci + 1])
-        na, nb = len(chord_a), len(chord_b)
-        if na < 2 or nb < 2:
-            continue
-        n_voices = min(na, nb)
-        for i in range(n_voices):
-            for j in range(i + 1, n_voices):
-                interval_a = abs(chord_a[j] - chord_a[i])
-                interval_b = abs(chord_b[j] - chord_b[i])
-                if interval_a % 12 not in (7, 0) or interval_a == 0:
+    checks = 0
+    for i in range(len(voice_ids)):
+        for j in range(i + 1, len(voice_ids)):
+            va, vb = voice_ids[i], voice_ids[j]
+            prev: tuple[int, int] | None = None
+            for t in times_sorted:
+                pa = series[va].get(t)
+                pb = series[vb].get(t)
+                if pa is None or pb is None:
+                    prev = None
                     continue
-                if interval_b % 12 not in (7, 0) or interval_b == 0:
+                if prev is None:
+                    prev = (pa, pb)
                     continue
-                if chord_a[i] == chord_b[i] and chord_a[j] == chord_b[j]:
+                pa0, pb0 = prev
+                move_a = pa - pa0
+                move_b = pb - pb0
+                iv_before = abs(pa0 - pb0) % 12
+                iv_after = abs(pa - pb) % 12
+                prev = (pa, pb)
+                # 只统计「都在移动、同向」的事件对
+                if move_a == 0 or move_b == 0:
                     continue
-                voice_pair_checks += 1
-                if interval_a % 12 == interval_b % 12:
+                if (move_a > 0) != (move_b > 0):
+                    continue
+                checks += 1
+                if iv_before == iv_after and iv_before in (0, 7):
                     parallel_count += 1
 
-    if voice_pair_checks < 2:
+    if checks < 2:
         return 0.9
-    ratio = parallel_count / voice_pair_checks
+    ratio = parallel_count / checks
     if ratio > 0.3:
         return max(0.0, 1.0 - ratio * 1.5)
     return 1.0
@@ -807,37 +862,83 @@ def progression_validity(tokens: list[int], tokenizer) -> float:
 
 
 def cadence_quality(tokens: list[int], tokenizer) -> float:
-    """终止式质量 — 检查段落结尾是否有合理终止式。"""
-    for tid in reversed(tokens[-128:]):
-        ts = tokenizer.decode_token(tid)
-        if ts.startswith(tokenizer.CADENCE):
-            cadence = ts[len(tokenizer.CADENCE) + 1:-1]
-            return {
-                'PAC': 1.0,
-                'IAC': 0.8,
-                'HC': 0.6,
-                'DC': 0.5,
-                'PC': 0.75,
-                'none': 0.1,
-            }.get(cadence, 0.5)
+    """终止式质量 —— 从**音符**检测结尾终止式（W4.5）。
 
-    chords = _extract_chord_sequence(tokens, tokenizer)
-    if len(chords) < 3:
+    旧实现第一段直接读 `<Cad X>` token 打分。那些 token 是 A1 规划器注入
+    的侧信道标注（框架预插），不是模型生成的音乐内容 —— 指标测的是规划器
+    而不是音乐：模型写什么都不影响得分。
+
+    现在只从真实音符推断：按小节收集 sonority，用三和弦模板（含转位）估
+    根音，用流里最后一个 `<Tonic X>` 定主音，把末两个和弦换算成级数后套用
+    终止式判据（V→I 完全终止、IV→I 变格、停在 V 半终止、V→vi 假终止）。
+    `<Cad>` token 一律不作为证据。
+    """
+    from chopinote_dataset.tokenizer import key_name_to_tonic_midi
+
+    # ── 1) 主音：取流里最后一个 <Tonic X> ──────────────────────────
+    tonic_pc: int | None = None
+    for tid in reversed(tokens):
+        ts = tokenizer.decode_token(tid)
+        if ts.startswith(tokenizer.TONIC) and ts.endswith('>'):
+            name = ts[len(tokenizer.TONIC) + 1:-1]
+            try:
+                tonic_pc = int(key_name_to_tonic_midi(name)) % 12
+            except Exception:  # noqa: BLE001
+                tonic_pc = None
+            break
+
+    # ── 2) 小节级 sonority：每小节一组音级集合 ────────────────────
+    bars: list[set[int]] = []
+    cur: set[int] = set()
+    for tid in tokens:
+        ts = tokenizer.decode_token(tid)
+        if ts == tokenizer.BAR:
+            if cur:
+                bars.append(cur)
+            cur = set()
+        elif ts.startswith(tokenizer.NOTE_ON):
+            try:
+                cur.add(int(ts[len(tokenizer.NOTE_ON) + 1:-1]) % 12)
+            except ValueError:
+                continue
+    if cur:
+        bars.append(cur)
+
+    if len(bars) < 2:
         return 0.5
 
-    last_two = (chords[-2], chords[-1]) if len(chords) >= 2 else None
-    last_three = (chords[-3], chords[-2], chords[-1]) if len(chords) >= 3 else None
+    def _root_of(pitches: set[int]) -> int | None:
+        if not pitches:
+            return None
+        best_root, best_hit = None, -1
+        for root in range(12):
+            major = {root % 12, (root + 4) % 12, (root + 7) % 12}
+            minor = {root % 12, (root + 3) % 12, (root + 7) % 12}
+            hit = max(len(pitches & major), len(pitches & minor))
+            if hit > best_hit:
+                best_hit, best_root = hit, root
+        return best_root
 
-    if last_two in [('V', 'I'), ('V', 'i')]:
-        return 1.0  # Authentic
-    elif last_two in [('IV', 'I'), ('iv', 'i')]:
-        return 0.8  # Plagal
-    elif chords[-1] == 'V':
-        return 0.6  # Half
-    elif last_two in [('V', 'vi'), ('V', 'VI')]:
-        return 0.5  # Deceptive
-    elif last_three and last_three[0] in ('ii', 'ii°') and last_three[1] == 'V' and last_three[2] in ('I', 'i'):
-        return 1.0  # Perfect: ii-V-I
+    prev_root = _root_of(bars[-2])
+    last_root = _root_of(bars[-1])
+    if prev_root is None or last_root is None:
+        return 0.5
+
+    if tonic_pc is None:
+        # 没有调性标注 → 以末和弦根音为主音锚点，只判根音进行
+        tonic_pc = last_root
+
+    prev_deg = (prev_root - tonic_pc) % 12
+    last_deg = (last_root - tonic_pc) % 12
+
+    if prev_deg == 7 and last_deg == 0:
+        return 1.0      # V → I 完全终止
+    if prev_deg == 5 and last_deg == 0:
+        return 0.8      # IV → I 变格终止
+    if prev_deg == 7 and last_deg == 9:
+        return 0.5      # V → vi 假终止
+    if last_deg == 7:
+        return 0.6      # 停在 V 半终止
     return 0.1
 
 

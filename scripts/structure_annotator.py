@@ -38,54 +38,28 @@ logger = logging.getLogger(__name__)
 
 # ── 段落类型定义 ─────────────────────────────────────────────────────────────
 # ID 0 reserved for "no section" (padding)
-SECTION_TYPES = {
-    'exposition': 1,
-    'development': 2,
-    'recapitulation': 3,
-    'intro': 4,
-    'coda': 5,
-    'bridge': 6,
-    'cadenza': 7,
-    'transition': 8,
-    'theme1': 9,
-    'theme2': 10,
-    'themen': 11,
-    'variation': 12,
-    'episode': 13,
-    'section0': 14,
-    'section1': 15,
-    'section2': 16,
-    'section3': 17,
-    'section4': 18,
-    'section5': 19,
-    'section6': 20,
-    'section7': 21,
-}
+# W2.4: 段落类型编号的单一真源在 tokenizer（`REMITokenizer.SECTION_TYPE_IDS`，
+# 即 SECTION_NAMES 的词表顺序 index+1）。这里不再另写一份数字表 ——
+# 旧表把 intro 放在 4、coda 放在 5，与词表顺序（intro 第 7、coda 第 8）
+# 不一致，导致模型侧 embedding 的「类型 4」和训练标注的「类型 4」指的不是
+# 同一种段落。
+def _build_section_types() -> dict[str, int]:
+    from chopinote_dataset.tokenizer import REMITokenizer
+    table = dict(REMITokenizer.SECTION_TYPE_IDS)
+    for i in range(8):
+        table[f'section{i}'] = REMITokenizer.section_type_id(str(i))
+    return table
 
-# 段落 ID → tokenizer token 名映射
-SECTION_TOKEN_NAMES = {
-    1: 'exposition',
-    2: 'development',
-    3: 'recapitulation',
-    4: 'intro',
-    5: 'coda',
-    6: 'bridge',
-    7: 'cadenza',
-    8: 'transition',
-    9: 'theme1',
-    10: 'theme2',
-    11: 'themen',
-    12: 'variation',
-    13: 'episode',
-    14: '0',
-    15: '1',
-    16: '2',
-    17: '3',
-    18: '4',
-    19: '5',
-    20: '6',
-    21: '7',
-}
+
+SECTION_TYPES = _build_section_types()
+
+# 段落 ID → tokenizer token 名映射（同样从单一真源派生）
+def _build_section_token_names() -> dict[int, str]:
+    from chopinote_dataset.tokenizer import REMITokenizer
+    return {i + 1: name for i, name in enumerate(REMITokenizer.SECTION_NAMES)}
+
+
+SECTION_TOKEN_NAMES = _build_section_token_names()
 
 # 信号权重
 SIGNAL_WEIGHTS = {

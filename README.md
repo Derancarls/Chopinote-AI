@@ -3,7 +3,7 @@
 > Give it a few bars — it finishes the piece.
 > 给它几个小节，它还你一首完整的乐曲。
 
-Chopinote-AI is a **decoder-only Transformer** (1.21B parameters) that composes classical piano music in the style of your input. Feed it the first few measures of a piece (MusicXML), and it generates a stylistically coherent continuation — with structural awareness of musical form, tonal harmony via SSF encoding, and a six-layer ABC cognitive engine for real-time quality control.
+Chopinote-AI is a **decoder-only Transformer** (configurable up to 1.21B parameters; **that scale has never been fully trained or run on GPU** — all measured results are on a CPU micro model, see ARCHITECTURE.md §8.2) that composes classical piano music in the style of your input. Feed it the first few measures of a piece (MusicXML), and it generates a stylistically coherent continuation — with structural awareness of musical form, tonal harmony via SSF encoding, and a six-layer ABC cognitive engine for real-time quality control.
 
 Output is standard MusicXML, editable in MuseScore, Finale, Sibelius, or any notation software.
 
@@ -304,7 +304,7 @@ flowchart LR
 
 | Parameter | Value |
 |-----------|-------|
-| Parameters | 1.21B |
+| Parameters | 1.21B at default config (instantiation-counted; not a trained/verified model) |
 | Layers | 24 |
 | Attention heads | 32 |
 | d_model | 2048 |

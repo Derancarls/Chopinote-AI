@@ -416,15 +416,51 @@ def test_parallel_bans_do_not_accumulate():
 
 
 def test_all_neg_inf_guard_exists():
-    """采样前必须有 all-(-inf) 守卫。
+    """采样前必须有 all-(-inf) 守卫（W5.1: 行为断言）。
 
     多路掩码叠加后可能把合法集合全部禁掉 → softmax 出 NaN →
     multinomial 抛 RuntimeError，整曲崩溃。top_k 救不回来（全 -inf 时
     vals[:, -1:] 本身是 -inf）。
+
+    行为验证：给一个把所有 logit 都压成 -inf 的桩模型，生成必须
+    **不崩溃**、且产出仍是合法 token（不是 NaN / 注解 token）。
     """
-    src = _src('chopinote_model/generate.py')
-    assert 'all-(-inf) 检测到' in src, '缺少 all-(-inf) 守卫'
-    assert 'torch.isfinite(probs).all()' in src, '缺少 NaN 概率保险'
+    pytest.importorskip('torch')
+    import torch
+    from chopinote_dataset.tokenizer import REMITokenizer
+    from chopinote_model.config import ModelConfig
+    from chopinote_model.generate import (
+        GenerationParams, stage3_iterative_generate)
+    from chopinote_model.model import MusicTransformer
+
+    tk = REMITokenizer()
+
+    class AllNegInfModel(MusicTransformer):
+        def forward(self, input_ids, kv_caches=None, **kw):
+            return torch.full(
+                (input_ids.shape[0], input_ids.shape[1],
+                 self.config.vocab_size), float('-inf'))
+
+    torch.manual_seed(0)
+    cfg = ModelConfig(vocab_size=tk.vocab_size, d_model=32, n_layers=1,
+                      n_heads=2, d_ff=64, max_seq_len=128, dropout=0.0)
+    model = AllNegInfModel(cfg).eval()
+    seed = [tk.bos_token_id, tk.bar_token_id, tk.encode_token('<Tonic C>'),
+            tk.encode_token('<TimeSig 4/4>'),
+            tk.encode_token('<Position 0>'), tk.encode_token('<Voice 0>'),
+            tk.encode_token('<Note_ON 0>'), tk.encode_token('<Velocity 4>'),
+            tk.encode_token('<Duration 4>')]
+    gp = GenerationParams(temperature=1.0, top_k=20,
+                          use_theory_bans=False, use_range_bans=False)
+    toks, _ = stage3_iterative_generate(
+        model, tk, list(seed), max_bars=2, base_temperature=1.0,
+        top_k=20, gen_params=gp, max_retries=0)
+    assert toks, '全 -inf logits 下未产出任何 token'
+    decoded = [tk.decode_token(t) for t in toks]
+    # 兜底不得放出**采样侧**不该出现的注解 token（Section/SecSum）。
+    # 注意 `<FigV>`/`<Cad>` 由 A1 框架头合法预插，不在检查范围内。
+    assert not any(d.startswith('<Section') or d == '<SecSum>'
+                   for d in decoded), 'all-(-inf) 兜底放出了采样侧注解 token'
 
 
 def test_consecutive_note_on_consistent():

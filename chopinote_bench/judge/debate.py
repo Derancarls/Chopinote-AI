@@ -21,18 +21,24 @@ from .prompts import (
 )
 
 
+# W4.9: 多数票的**统一标签空间** = gen_better / ref_better / tie。
+# 调用方（`_normalize_to_gen_side`）产出的就是这三个标签；旧 `_majority`
+# 只认 "A"/"B"/"tie"，于是每一对都返回 "error"（`first_verdicts` 全空、
+# 辩论轮直接跳过、汇总里的 win/tie/loss 恒 0）。
+_MAJORITY_LABELS = ("gen_better", "ref_better", "tie")
+
+
 def _majority(winners: list[str]) -> str:
-    """多数票（A/B/tie）；平票按 A/B/tie 优先取第一个出现最多的。"""
-    votes = [w for w in winners if w in ("A", "B", "tie")]
+    """多数票（gen_better/ref_better/tie）；平票取票数最多者（稳定 tie-break）。"""
+    votes = [w for w in winners if w in _MAJORITY_LABELS]
     if not votes:
         return "error"
-    for w in ("A", "B", "tie"):
+    for w in _MAJORITY_LABELS:
         if votes.count(w) * 2 > len(votes):
             return w
     # 无绝对多数 → 取票数最多的（稳定 tie-break）
-    counts = {w: votes.count(w) for w in ("A", "B", "tie")}
-    best = max(counts, key=lambda w: (counts[w], -("A", "B", "tie").index(w)))
-    return best
+    counts = {w: votes.count(w) for w in _MAJORITY_LABELS}
+    return max(counts, key=lambda w: (counts[w], -_MAJORITY_LABELS.index(w)))
 
 
 def _normalize_to_gen_side(winner: str, swap: bool) -> str | None:

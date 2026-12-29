@@ -116,16 +116,34 @@ def score_to_abc(score, max_bars: int | None = None,
             if not items:
                 lines.append("Z |")       # 整小节休止
                 continue
-            items.sort(key=lambda t: t[0])
+            items.sort(key=lambda t: (t[0], t[1]))
             parts: list[str] = []
             cursor = 0.0
-            for onset, pitch, dur in items:
+            i = 0
+            while i < len(items):
+                onset, pitch, dur = items[i]
                 if onset > cursor + _EPS:
                     gap_units = _units(onset - cursor)
                     parts.append(f"z{_duration_to_abc(gap_units)}")
+                # W4.10: 同一 onset 的多个音是**和弦**，必须写成 `[CEG]`。
+                # 旧实现逐个顺序写出 → ABC 里读成琶音，L5 judge 看到的是
+                # 分散的音符而不是和弦，评分失真。
+                j = i
+                chord_pitches: list[int] = []
+                while j < len(items) and abs(items[j][0] - onset) <= _EPS:
+                    chord_pitches.append(items[j][1])
+                    j += 1
                 units = _units(dur)
-                parts.append(midi_to_abc_pitch(pitch) + _duration_to_abc(units))
+                dur_str = _duration_to_abc(units)
+                if len(chord_pitches) == 1:
+                    parts.append(midi_to_abc_pitch(chord_pitches[0]) + dur_str)
+                else:
+                    chord_pitches.sort()
+                    parts.append(
+                        '[' + ''.join(midi_to_abc_pitch(p)
+                                      for p in chord_pitches) + ']' + dur_str)
                 cursor = max(cursor, onset + dur)
+                i = j
             parts.append("|")
             lines.append(" ".join(parts))
         lines.append("|]")

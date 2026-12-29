@@ -14,7 +14,9 @@
 
 Chopinote-AI 是一个面向古典钢琴音乐续写的符号音乐生成系统。给定数小节 MusicXML
 种子，系统生成曲式完整、和声合理、声部清晰的续写，输出标准 MusicXML。其核心是
-一个 1.21B 参数的 decoder-only Transformer，但区别于纯序列预测路线，系统将音乐
+一个 **按配置可实例化到 1.21B 参数**的 decoder-only Transformer（**该规模从未
+完整训练或 GPU 推理，见 §8.2**；当前所有实测都在 CPU 微型模型上完成），
+但区别于纯序列预测路线，系统将音乐
 理论作为**一等架构先验**显式嵌入：以三粒度 × 12 = 36 维主音锚定半音场（SSF，因果累积）
 替代离散调性/和弦 token，以 8 声部线装配建模多声部织体，以段落感知注意力偏置编码
 曲式结构，并以一个六层 ABC 认知引擎（感知 A → 生成 → 决策 B → 评价进化 C）在推理时
@@ -82,10 +84,10 @@ MusicXML/MIDI/PDMX
 REMI token 序列（654 词表）
    │  标注管线（SSF → Func → Cadence → Section；Fig 独立）
    ▼
-LMDB（v5:<file_id>:<dtype>，8 种数据）
+LMDB（v7:<file_id>:<dtype>，9 种数据）
    │  TokenDataset（侧信道构造）
    ▼
-MusicTransformer（1.21B，多任务训练 / DPO）
+MusicTransformer（配置上限 1.21B，未实测；实测为微型模型）
    │  Stage3 推理：A1 框架预插 → 内容槽采样 → B1/B2 约束调参 → C 审查反馈
    ▼
 MusicXML（renderer，双谱表）
@@ -502,7 +504,7 @@ $\lambda(L)=0$ 若 $L<36$ 否则 $0.05(L-36)/36$；`MIN_SECTION_BARS=6`、`MAX=4
 段落标注会反过来覆盖段落信息，而 SSF 又读了段落信息——所以标注完得再跑一遍 SSF
 才能对齐。这是当前管线的一个坑。
 
-`VERSION=5`，key=`v5:<file_id>:<dtype>`（`lmdb_store.py::version_prefix`）。dtype 实际 **9 种**：
+`VERSION=7`，key=`v7:<file_id>:<dtype>`（`lmdb_store.py::version_prefix`）。dtype 实际 **9 种**：
 tokens, len, sec, ssf, fig, func, meta, cadence, **cls**。tokens=uint32 LE（4B/token），
 len=uint64 LE，其余 msgpack。`get_tokens_tensor` 经 `np.frombuffer→torch.long` 零 Python list。
 
@@ -763,7 +765,8 @@ FFN 占 3356 万——**FFN 是 attention 的两倍**。
 （含 2 个预留/opt-in：`use_harmony_color=False`、`use_cadence_contrastive=False`、
 `use_circular_ssf_loss=False`），TrainingConfig 另有 use_fp8 / use_sequence_packing / use_lmdb。
 
-**参数量实测合计 1,210,931,790（≈1.2109B）**：
+**参数量实测合计 1,210,931,790（≈1.2109B）** —— 这是 `ModelConfig` 默认值下
+**实例化**的参数量核算，不是已训练/已验证的模型（§8.2 第 1 条）。
 
 | 组件 | 参数量 |
 |------|--------|
@@ -775,7 +778,7 @@ FFN 占 3356 万——**FFN 是 attention 的两倍**。
 | func×3 3×5×2048 | 30,720 |
 | 每层 50,350,272 ×24 | 1,208,406,528 |
 | ssf_proj 36×2048 | 73,728 |
-| key_head (36×2048+36) | 73,764 |
+| key_head (13×2048+13) | 26,637 |
 | ssf_reconstruction_head (36×2048+36) | 73,764 |
 | type_head (23×2048+23) | 47,127 |
 | ln_f (2048×2) + 6 个偏置标量 | 4,102 |
@@ -840,8 +843,14 @@ $\lambda^{k+1}$，decay 0.3）、cadence NT-Xent（weight 0.05，温度 0.1）�
 
 - $\mathcal L_{\mathrm{type}}=\mathrm{CE}(\text{type\_head},\text{sec\_types\_target})$，
   仅 section 起始 token 有目标（其余 −1），23 类。
-- $\mathcal L_{\mathrm{key}}=\frac{\sum_{t,d}m_t(\hat k_{t,d}-k_{t,d})^2}{\max(1,N\cdot36)}$，
-  key_head 输出 36 维、目标为 `ssf_fields`（整场回归，非只回归 Tonic 段）。
+- $\mathcal L_{\mathrm{key}}=\mathrm{CE}(\text{key\_head},\text{sec\_keys\_target})$，
+  key_head 输出 **13 类**（0=未知 + 12 主音，`config.n_key_classes=13`），
+  逐 token 分类（`train.py::_key_classification_loss`）。
+  > 文档漂移修正（W5.5）：此前这里写「36 维 MSE、目标为 ssf_fields」——
+  > 那是旧实现。旧实现让 `key_head` 与 `ssf_reconstruction_head` 在同一个
+  > hidden state 上优化**完全相同**的目标，而专门的 `sec_keys_target`
+  > 从未被使用。现在职责正交：key_head 管离散调性，SSF head 管连续
+  > 局部/拍级和声状态。
 - $\mathcal L_{\mathrm{ssf}}=\frac{\sum_{t,d}m_t w_d(\hat s_{t,d}-s_{t,d})^2}{\max(1,N\cdot36)}$，
   维度权 $w_0=1.0$（tonic 首维）、其余 $0.5$（`ssf_tonic_weight` / `ssf_local_weight`）。
 
@@ -1197,9 +1206,11 @@ $(b_r,b_d)$={(0.8,0.5) L≤0; (0.4,0.2) L=1; (0.15,0.1) L=2∧p>0.5; (0,0) else}
 > `use_theory_bans` / `use_range_bans` / `use_contour_bias` / `use_motif_guidance` /
 > `use_note_on_range` / `use_dramatic_curve` / `use_affect_bias` / `use_motif_transform` /
 > `use_cadence_boost` / `ssf_template` 决定 ABC 接线。
-> `key_bias_strength` / `max_polyphony` / `lock_*` / `prog_switch_*` 仍只在 legacy
-> `generate_with_progress` 路径生效（`lock_*` 在框架 token 固定、不采样的 stage3 中本无意义；
-> `key_bias_strength` 的语义是调内加分/调外减分，与默认开启的 B1 乐理约束有重叠）。
+> `key_bias_strength` / `max_polyphony` / `lock_time` / `lock_tempo` / `lock_program` /
+> `prog_switch_strength` / `prog_switch_interval` **已接入 stage3 的小节体采样器**（W4.2）：
+> `lock_time`/`lock_tempo` 禁止小节体内的拍号/速度变更，`lock_program` 收窄可用音色，
+> `max_polyphony` 限制同一槽位的和弦音数，`key_bias_strength` 对调内音加分/调外音减分，
+> `prog_switch_*` 在长时间不换音色时抬高被冷落音色的 logits。
 > CLI 两个 stage3 调用点已统一经 `_gen_params_from()` 透传 `--complexity` /
 > `--rest-penalty` / `--key-bias` 等全部参数；`--complexity` 默认 5.0 中性，
 > BFeedback 的 `adjustments['complexity']` 因此在默认路径生效。
@@ -1337,9 +1348,11 @@ HC $s_7{+}{=}\sigma$；PC $s_5{+}{=}\sigma$；DC 不变。
 插值 $H(t)=h_{00}p_0+h_{10}m_0+h_{01}p_1+h_{11}m_1$，$m_0=m_1=(p_1-p_0)\cdot s$；
 段边界 crossfade（fade_bars=2）；`get_derivative`=$(c_{b+1}-c_{b-1})/2$。
 
-**build_framework** 每小节注入：`Bar→Tonic→TimeSig→Tempo→Program→Clef(活跃声部)→
-FigV(per-voice)→Cad(终止区)→C 个 Position×[Program切换+Voice]`。声部检测：Voice
-计数≥3 为活跃。
+**build_framework** 每小节只注入**头部**：`Bar→Tonic→TimeSig→Tempo→Clef(活跃声部)→
+FigV(per-voice)→Cad(终止区)`（W1.2）。**小节体**（`<Position>`/`<Bass>`/`<Program>`/
+`<Voice>`/`<Beat>` 与音符、休止、装饰）全部由模型在 grammar 状态机下采样 —— 语料里
+header 中 `<Program>` 出现 0 次、首个体 token 恒为 `<Position 0>`，框架不该替模型写这些。
+声部检测：Voice 计数≥3 为活跃。
 
 ### 6.2 A2 动机提取与变换
 
@@ -1684,13 +1697,13 @@ voice_count_to_plan 等。
 
 | 问题 | 后果 |
 |------|------|
-| 129 个 `<Program N_M>` token 从未被 converter 发出 | 占词表 21.3%，仍在 `framework_token_ids` 里参与降权；删除需重标注 |
+| 129 个 `<Program N_M>` token 从未被 converter 发出 | 占词表 21.3%，仍在 `framework_token_ids` 里参与降权；**采样器已禁止采样它们**（W4.14）；删除需重标注 + 重训 |
 | 框架 token 在长曲目下撑爆 4096 上下文 | 4/4 每 bar ≈91 token，48 小节 4260 > 4096；KV 截尾后全前缀侧信道与缓存不同步 |
 | 声部音高追踪器**不接收框架的 Position token**（框架 Voice 已 feed，Position 不 feed） | 生成区 tracker 的 position 停留在 seed 末状态，影响对位偏置/情感计算 |
-| `GenerationParams` 的 `key_bias_strength` / `max_polyphony` / `lock_*` / `prog_switch_*` 只写不读（`complexity` 与 `rest_penalty` 已在 stage3 采样处生效并经 `_gen_params_from` 透传） | 这 5 类参数仅 legacy `generate_with_progress` 路径生效；stage3 中 `lock_*` 因框架 token 固定不采样本无意义 |
+| ~~`GenerationParams` 的 `key_bias_strength` / `max_polyphony` / `lock_*` / `prog_switch_*` 只写不读~~ | **已修（W4.2）**：7 个参数全部接入 stage3 小节体采样器 |
 | `tighten_recap` 写入的 `section.temperature_zone` 从未被读取 | `apply_zone_temperature` 用硬编码系数 |
 | ContourBias `+0.10` 半音解决分支不可达 | `semitone_res` 与 `cur_perfect` 检查同一量，互斥 |
-| `annotate_sections_v2` 的 section type 是 `(s%22) or 14` 循环占位符 | 段落类型非语义（token ID 已由 fix20 改为动态解析） |
+| ~~`annotate_sections_v2` 的 section type 是 `(s%22) or 14` 循环占位符~~ | **已修（W2.1）**：改用 `infer_section_types` 从小节特征推断语义段落类型 |
 | `classify_complexity` 仍读 `.tokens` 文件而非 LMDB | 与现行 LMDB 数据不直接匹配 |
 | `parser._measure_duration_ticks` 引用循环残留对象；onset/duration 两次 beat_unit 抵消 | 最终恒为 quarterLength，注释 6/8→0.75 实为 0.5 |
 | PDMX position 无拍号容量钳位（`converter.py::PDMXToREMI`） | 长拍号 PDMX 小节后半段可能被钳到 G−1 |

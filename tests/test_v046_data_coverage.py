@@ -317,9 +317,18 @@ def test_describe_condition_sources_docs_mark_quick_diagnostic():
 
 def _sample200():
     root = Path(__file__).resolve().parent.parent
-    path = root / 'data/processed/lmdb/chopinote_sample200.lmdb'
-    split = root / 'data/processed/lmdb/chopinote_sample200.train.txt'
-    if not (path.exists() and split.exists()):
+    # W4.13: 指向 **当前数据版本**（v7）的样例 LMDB。
+    # 旧路径 data/processed/lmdb/ 是 v5/v6 时代的产物 —— 在
+    # `LMDBStore.VERSION = 7` 下所有 len 键都查不到，以前靠
+    # `get_length` 静默返回 0 才「通过」（token 数全 0 → 该测试实际在
+    # 空数据集上跑）。v7 不存在时退回旧路径，让 CI 无数据时仍只验契约。
+    for cand in (root / 'data/processed/lmdb_v7/chopinote_sample200',
+                 root / 'data/processed/lmdb/chopinote_sample200'):
+        path = cand.with_suffix('.lmdb')
+        split = cand.with_name(cand.name + '.train.txt')
+        if path.exists() and split.exists():
+            break
+    else:
         return None
     return DS.TokenDataset(
         str(split), data_dir=str(root / 'data/processed'), max_seq_len=512,

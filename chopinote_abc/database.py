@@ -331,10 +331,19 @@ class A1DB:
     def build_framework(self, tokenizer,
                         voice_plan: list[int] | None = None,
                         seed_bar_count: int = 0) -> list[int]:
-        """构建完整框架骨架 token 序列，供 generate.py 逐槽填内容。
+        """构建**小节级**框架骨架 token 序列，供 generate.py 采样小节体。
 
-        框架 token 直接追加到 token 流，不经模型采样。
-        内容槽位于 Position token 之后——模型只在这些槽内采样。
+        每小节只预插入头部：``<Bar> <Tonic> <TimeSig> <Tempo> <Clef>…``
+        （以及侧信道标注 ``<FigV>`` / ``<Cad>``）。小节体内的
+        ``<Position>`` / ``<Bass>`` / ``<Program>`` / ``<Voice>`` / ``<Beat>``
+        与音符、休止、装饰全部由模型按 ``chopinote_dataset.grammar`` 的
+        状态机采样 —— 不再由框架预置。
+
+        语料（176 首 / 11,445 小节）里每小节平均只有 7.32 个 Position、
+        94% 的小节不满 16 格，且并非每个声部都在每个位置发声。旧框架把
+        「每个 Position × 每个活跃声部」全部预插，使输入分布与训练语料
+        系统性错配（4/4 两声部 3 小节 = 170 个框架 token：96 个 Voice、
+        48 个 Position）。
 
         Args:
             tokenizer: REMITokenizer 实例
@@ -373,19 +382,6 @@ class A1DB:
                 tempo = (tempo // 10) * 10
                 tempo_tid = tokenizer.encode_token(f'{tokenizer.TEMPO} {tempo}>')
                 tokens.append(tempo_tid)
-
-                # ── Program（内容槽不采样乐器）──
-                programs = sec.programs or [0]
-                programs = [int(p) for p in programs]
-                voice_program = {
-                    voice: programs[min(idx, len(programs) - 1)]
-                    for idx, voice in enumerate(voice_plan)
-                }
-                current_program = (
-                    voice_program[voice_plan[0]] if voice_plan else programs[0]
-                )
-                tokens.append(tokenizer.encode_token(
-                    f'{tokenizer.PROGRAM} {current_program}>'))
 
                 # ── Clefs (每 bar 活跃声部对应谱号) ──
                 # v0.4.5: 与 renderer 的「活跃槽分半」一致 —— 较高的一半
@@ -427,27 +423,11 @@ class A1DB:
                     if bar_offset == sec.bars - 1:
                         self.cadence_markers[global_bar] = effective_cadence
 
-                # ── Position → 内容槽 ──
-                # v0.4.2: capacity follows the meter (fixed sixteenth-note
-                # positions), not num * grid_size / den which assumed a
-                # 4-quarter bar and truncated 6/4, 12/8, 4/2 at grid_size.
-                positions = tokenizer.bar_capacity(timesig, tokenizer.grid_size)
-                for pos in range(positions):
-                    pos_tid = tokenizer.encode_token(
-                        f'{tokenizer.POSITION} {pos}>')
-                    tokens.append(pos_tid)
-
-                    # ── Voice tokens (每个活跃声部) ──
-                    for v in voice_plan:
-                        program = voice_program[v]
-                        if program != current_program:
-                            tokens.append(tokenizer.encode_token(
-                                f'{tokenizer.PROGRAM} {program}>'))
-                            current_program = program
-                        voice_tid = tokenizer.encode_token(
-                            f'{tokenizer.VOICE} {v}>')
-                        tokens.append(voice_tid)
-                        # 内容槽开始 — 模型在此填 Note_ON/Rest/Velocity/Duration/...
+                # ── 小节体（Position/Bass/Program/Voice/Beat + 音符）──
+                # 由 generate.py 按 grammar 状态机采样，框架不再预插。
+                # 旧实现此处为每个 Position × 每个活跃声部预插
+                # <Position> + <Voice>（以及变化时的 <Program>），
+                # 与语料的稀疏分布系统性错配。
 
                 global_bar += 1
 

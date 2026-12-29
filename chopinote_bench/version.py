@@ -39,7 +39,26 @@ BENCHMARK_VERSION = "v1.1"
 #   历史报告（metrics_version="5"）的 L1/L3 数字与新版本不可直接比较；
 #   需要跨版本比较时必须在 metrics_version="6" 下重新评测（不需要重新训练
 #   模型，benchmark 可对同一 checkpoint 重跑）。
-METRICS_VERSION = "6"
+#
+# v0.4.6-fix2: 从 "6" 递增到 "7"。本轮改了 L2/L5 的指标定义与输出：
+#   - L2 特征向量 36 → 40 维：新增 5 个**顺序敏感**标量
+#     （interval_abs_mean / interval_direction_balance / ioi_mean /
+#      ioi_std / voices_per_bar）。旧 36 维全是与顺序无关的统计量，把一首
+#     曲子打乱音符特征几乎不变 —— 判别性 AUC 对「旋律怎么走」失明。
+#     维度变了，AUC 与 JS 都不可与旧版本直接比较。
+#   - L2 新增 `auc_discriminable` / `auc_discriminability_reason`：参考集
+#     「真实 vs 真实」基线 AUC 远离 0.5、或生成 vs 真实 AUC 落在 0.5 的
+#     退化区间时，报「不可判别」而不是给出看似良好的 0.5。
+#   - L4 新增 `perceived_key_match` / `perceived_key_match_reason`
+#     （K-S 估计调性一致率，此前字段恒为 None）。
+#   - L5 辩论多数票统一到 gen_better/ref_better/tie 标签空间（此前用
+#     A/B/tie 聚合，而调用方传的是 gen_better/ref_better，每对都返回
+#     "error"，win/tie/loss 恒 0）。
+#   - ABC `cadence_quality` 改从**音符**检测终止式（旧实现读 A1 注入的
+#     `<Cad>` 标注，测的是规划器不是音乐）；`parallel_fifths_check` 改为
+#     事件级逐声部（与 bench 同源）；`pitch_range_check` 逐音跟踪 `<Tonic>`。
+#   历史报告（metrics_version="6"）的 L2/L4/L5 数字与新版本不可直接比较。
+METRICS_VERSION = "7"
 REPORT_SCHEMA_VERSION = "3"
 
 # ── 续写任务协议常量（v1 固定，不随模型变化）────────────────────

@@ -99,15 +99,21 @@ def func_id_from_name(name: str | None) -> int:
 
 
 def roman_to_func_name(func: str | None) -> str | None:
-    """规划侧罗马数字 → 功能名；副属/未知 → None（即 PAD）。
+    """规划侧罗马数字 → 功能名；未知 → None（即 PAD）。
 
-    保持 `generate._func_category` 的判定顺序：副属（含 `/`）无对应类别，
-    `iv*` 是规划器唯一会发出的小下属写法。
+    W2.3: 副属和弦（`V/V`、`V/vi`、`V/ii`、`V/IV`）此前一律返回 None —— 规划器
+    的 bridge / episode 模板专门用了 `V/V`、`V/vi`，它们却被当成「无标注」
+    PAD，等于把和声进行里唯一的变化点抹掉。标注侧
+    （`scripts/annotate_function.py`）把副属归为 SDom（`SDom={V7/V, V7/ii,
+    V7/IV, V7/vi, 减和弦}`），推理侧必须与它同义。
+
+    `iv*`（小下属）仍是规划器唯一会发出的 SDom 写法。
     """
     if not func:
         return None
     if '/' in func:
-        return None
+        # 副属和弦：`X/Y` 的分子是属功能和弦，整体归 SDom（与标注侧一致）
+        return 'SDom'
     if func in _ROMAN_D:
         return 'D'
     if func.startswith('iv'):

@@ -898,9 +898,22 @@ class TokenDataset(Dataset):
             self.file_ids = [Path(fp).stem for fp in self.file_paths]
 
             # 长度直接查 LMDB (8 bytes per lookup, 无 300MB 内存峰值)
-            self.file_lengths = [
-                self.lmdb.get_length(fid) for fid in self.file_ids
-            ]
+            # W4.13: `get_length` 缺失 key 时抛 FileNotFoundError（旧的 0
+            # 返回值会把「键缺失/版本不对」伪装成空文件）。这里显式收集缺失
+            # 项并给出可诊断的错误，而不是让整批加载炸在一个莫名的 traceback。
+            _missing_len: list[str] = []
+            self.file_lengths = []
+            for _fid in self.file_ids:
+                try:
+                    self.file_lengths.append(self.lmdb.get_length(_fid))
+                except FileNotFoundError:
+                    self.file_lengths.append(0)
+                    _missing_len.append(_fid)
+            if _missing_len:
+                raise ValueError(
+                    f'LMDB 缺少 len 键的条目 {len(_missing_len)} 个'
+                    f'（如 {_missing_len[:5]}）；'
+                    f'检查 LMDB 数据版本与 file_id 是否匹配')
 
             self.valid_indices = [
                 i for i, l in enumerate(self.file_lengths)
@@ -1328,7 +1341,7 @@ class TokenDataset(Dataset):
         if not fid:
             return None
         from chopinote_model.ssf_cache import cache_valid
-        from scripts.generate_ssf import SSF_ALGORITHM_VERSION
+        from chopinote_model.ssf import SSF_ALGORITHM_VERSION
 
         ok, reason = cache_valid(
             d, fid, tokens, section_start_bars, time_signature,
@@ -1353,7 +1366,7 @@ class TokenDataset(Dataset):
         Returns:
             (len(tokens), 36) 的 float 张量。
         """
-        from scripts.generate_ssf import compute_ssf_causal
+        from chopinote_model.ssf import compute_ssf_causal
 
         # v0.4.2-fix25: 有界 LRU。
         #
@@ -1473,6 +1486,13 @@ class TokenDataset(Dataset):
         T = len(input_ids)
         measure_full = _compute_measure_ids(tokens)
         measure_slice = measure_full[start:start + T + 1][:-1] if start > 0 else measure_full[:T]
+        # W3.4: crop 之后必须按**窗口内**第一个小节重新计数（0 基）。
+        # `measure_embedding` 的语义是「曲内第几小节」；旧实现直接保留全曲
+        # 绝对小节号，长曲后半段的 crop 会看到训练时极少出现的 id 区间
+        # （而推理侧 `bar_ids` 从序列起点计数，两侧口径不一致）。
+        if start > 0 and measure_slice:
+            _base = measure_slice[0]
+            measure_slice = [max(0, m - _base) for m in measure_slice]
         measure_ids = torch.tensor(measure_slice, dtype=torch.long)
 
         # ── 侧边文件预加载（声部/节内计算需要段落数据）─────
@@ -1515,24 +1535,43 @@ class TokenDataset(Dataset):
             # 扫描 token 序列获取每个位置的精确 key_id（取代 sec.json 的段落聚合值）
             key_ids = _key_ids_from_tokens(tokens)
 
-            # 构建段落预测目标数组（仅在 Section token 位置有效）
+            # 构建段落预测目标数组。
+            #
+            # W3.5: 目标覆盖**每一个 token**（按所属段落），不再只在
+            # `<Section>` token 位置。旧实现只在 section_token_positions
+            # 上打点 —— 一个 crop 通常只含 3~5 个监督点，而 65.9% 的曲子
+            # 长于 max_seq_len，多数 crop 不含 `<Section>` 时
+            # `has_sec_targets` 为假、段落损失整步被跳过（监督密度 0.083%）。
+            # 段落头因此在绝大部分训练步上得不到梯度。
             sec_bars_target = torch.full((T,), -1, dtype=torch.long)
             sec_keys_target = torch.full((T,), -1, dtype=torch.long)
             sec_types_target = torch.full((T,), -1, dtype=torch.long)
 
             token_positions = section_data.get('section_token_positions', [])
             attrs_list = section_data.get('section_attrs', [])
+            # 每个 token 的 key_id（按 token 位置），与按段落的 type/bars 组合
             for i, pos in enumerate(token_positions):
-                local_pos = pos - start
-                if 0 <= local_pos < T and i < len(attrs_list):
-                    attr = attrs_list[i]
-                    bars_val = attr.get('bars', -1)
-                    # 钳制 bars 到有效范围，避免 section_head 的 CE out-of-range 崩溃
-                    if bars_val > 128:
-                        bars_val = 128
-                    sec_bars_target[local_pos] = bars_val
-                    sec_keys_target[local_pos] = key_ids[pos] if 0 <= pos < len(key_ids) else -1
-                    sec_types_target[local_pos] = attr.get('type', -1)
+                if i >= len(attrs_list):
+                    break
+                attr = attrs_list[i]
+                bars_val = attr.get('bars', -1)
+                # 钳制 bars 到有效范围，避免 section_head 的 CE out-of-range 崩溃
+                if bars_val > 128:
+                    bars_val = 128
+                _type_val = int(attr.get('type', -1))
+                # 本段覆盖的 token 区间 [pos, next_pos)（最后一个段到序列末尾）
+                _end = (token_positions[i + 1]
+                        if i + 1 < len(token_positions) else len(tokens))
+                _lo = max(0, int(pos) - start)
+                _hi = min(T, int(_end) - start)
+                if _hi <= _lo:
+                    continue
+                sec_bars_target[_lo:_hi] = bars_val
+                sec_types_target[_lo:_hi] = _type_val
+                for _p in range(int(pos), min(int(_end), len(key_ids))):
+                    _local = _p - start
+                    if 0 <= _local < T:
+                        sec_keys_target[_local] = key_ids[_p]
         else:
             sec_ids = torch.full((T,), NO_SECTION_ID, dtype=torch.long)
             sec_types = torch.full((T,), NO_SECTION_TYPE_ID, dtype=torch.long)

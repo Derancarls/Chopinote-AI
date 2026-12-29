@@ -132,10 +132,27 @@ class TestTokenMetrics:
 
 class TestChordMetrics:
     def test_cadence_quality_perfect(self, tokenizer):
-        """显式 <Cad PAC> 应识别为完全终止。"""
-        tokens = [tokenizer.encode_token('<Cad PAC>')]
-        score = cadence_quality(tokens, tokenizer)
-        assert score >= 0.9
+        """V→I 的**真实音符**应识别为完全终止（W4.5）。
+
+        旧实现读 A1 注入的 `<Cad X>` 标注打分 —— 那测的是规划器而不是
+        音乐。现在只从音符推断，`<Cad>` token 不作为证据。
+        """
+        tk = tokenizer
+        tokens = [tk.encode_token(t) for t in (
+            '<Tonic C>', '<Bar>',
+            '<Position 0>', '<Note_ON 7>', '<Velocity 4>', '<Duration 4>',
+            '<Note_ON 11>', '<Velocity 4>', '<Duration 4>',
+            '<Note_ON 2>', '<Velocity 4>', '<Duration 4>',
+            '<Bar>',
+            '<Position 0>', '<Note_ON 0>', '<Velocity 4>', '<Duration 4>',
+            '<Note_ON 4>', '<Velocity 4>', '<Duration 4>',
+            '<Note_ON 7>', '<Velocity 4>', '<Duration 4>')]
+        assert cadence_quality(tokens, tk) >= 0.9
+
+    def test_cadence_quality_ignores_annotation_tokens(self, tokenizer):
+        """`<Cad>` 标注不得影响得分（它是框架预插的，不是音乐内容）。"""
+        tk = tokenizer
+        assert cadence_quality([tk.encode_token('<Cad PAC>')], tk) == 0.5
 
     def test_progression_validity(self, tokenizer):
         """I-IV-V-I 合理进行应得中等分。"""

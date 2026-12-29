@@ -345,13 +345,16 @@ def _relative_key(key_str: str) -> str:
 # ═══════════════════════════════════════════════════════════════
 
 # 功能和声模板：段落类型 → 默认进行序列
+# W2.3: 模板此前没有任何 SDom（小下属 `iv`），bridge/episode 里的 `V/V`、
+# `V/vi` 又在功能分类时落成 PAD —— 三类功能（T/SD/D）之外的第四类
+# （SDom）在推理侧因此恒为空。补上小下属与副属，让模板覆盖四类功能。
 _HARMONY_TEMPLATES: dict[str, list[str]] = {
     'theme1':       ['I', 'IV', 'V', 'I', 'vi', 'ii', 'V', 'I'],
     'theme2':       ['I', 'ii', 'V', 'I', 'IV', 'V', 'I'],
     'exposition':   ['I', 'IV', 'V', 'I', 'vi', 'IV', 'V', 'I'],
-    'development':  ['vi', 'ii', 'V', 'iii', 'IV', 'ii', 'V', 'I'],
+    'development':  ['vi', 'ii', 'V', 'iii', 'iv', 'ii', 'V', 'I'],
     'recapitulation': ['I', 'IV', 'V', 'I', 'IV', 'V', 'I'],
-    'coda':         ['I', 'IV', 'I', 'V', 'I'],
+    'coda':         ['I', 'iv', 'I', 'V', 'I'],
     'bridge':       ['V', 'V/V', 'V', 'I'],
     'transition':   ['V', 'ii', 'V', 'I'],
     'variation':    ['I', 'IV', 'V', 'I', 'vi', 'V', 'I'],

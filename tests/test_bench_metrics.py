@@ -140,10 +140,21 @@ def test_js_divergence_bounds():
 
 
 def test_feature_matrix_shape():
+    """W3.2: 特征向量追加了 5 个顺序敏感标量（3 → 8 个标量）。"""
+    from chopinote_bench.features import SCALAR_KEYS
     feats = [extract_piece_features(_four_bar_c_major()) for _ in range(3)]
     mat = feature_matrix(feats)
     assert len(mat) == 3
-    assert all(len(row) == 12 + 12 + N_DURATION_BUCKETS + 3 for row in mat)
+    assert all(len(row) == 12 + 12 + N_DURATION_BUCKETS + len(SCALAR_KEYS)
+               for row in mat)
+    # 顺序敏感特征必须真实存在且非退化
+    from chopinote_bench.features import extract_piece_features as epf
+    f = epf(_four_bar_c_major())
+    for k in ('interval_abs_mean', 'interval_direction_balance',
+              'ioi_mean', 'ioi_std', 'voices_per_bar'):
+        assert k in f, f'缺顺序敏感特征 {k}'
+    assert f['interval_abs_mean'] > 0, '音程均值应 > 0（有相邻音符）'
+    assert 0.0 <= f['interval_direction_balance'] <= 1.0
 
 
 def test_aggregate_features_mean():

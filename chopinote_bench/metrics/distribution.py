@@ -92,6 +92,31 @@ def evaluate_distribution(generated_scores: list,
         except ImportError:
             baseline_auc = None
 
+    # ── W3.2: 判别力门槛 ───────────────────────────────────────
+    #
+    # AUC 只有在「特征对这组样本**确实有判别力**」时才有意义。两种情况下
+    # 它没有：参考集「真实 vs 真实」自己就能被分开（基线 AUC 远离 0.5，
+    # 说明特征在拟合采样噪声/批次差异，生成 vs 真实的 AUC 不可解释），
+    # 或者 AUC 落在 0.5 的退化区间（本就分不开，谈不上「模型像真实」）。
+    # 这两种情况必须报「不可判别」，而不是给出一个看起来很好的 0.5。
+    discriminable = True
+    discriminability_reason = None
+    if auc_value is None:
+        discriminable = False
+        discriminability_reason = auc_reason or "AUC 无法计算"
+    else:
+        if baseline_auc is not None and abs(baseline_auc - 0.5) > 0.15:
+            discriminable = False
+            discriminability_reason = (
+                f"参考集基线 AUC={baseline_auc:.3f} 远离 0.5（真实 vs 真实都能"
+                f"被分开）—— 特征在拟合噪声，本轮 AUC 不可解释")
+        elif abs(auc_value - 0.5) < 0.05 and (
+                baseline_auc is None or abs(baseline_auc - 0.5) <= 0.15):
+            discriminable = False
+            discriminability_reason = (
+                f"AUC={auc_value:.3f} 与 0.5 几乎无差 —— 特征分不开生成与"
+                f"真实，此处的「接近 0.5」不代表模型像真实")
+
     # ── 转移矩阵 JS（12×12 音级 / 时值）──
     gen_pc_mats = [TRANS.pitch_class_transition_matrix(s)
                    for s in generated_scores]
@@ -130,6 +155,8 @@ def evaluate_distribution(generated_scores: list,
         "auc_reason": auc_reason,
         "indistinguishability": AUC.indistinguishability(auc_value),
         "auc_baseline_real_vs_real": baseline_auc,
+        "auc_discriminable": discriminable,
+        "auc_discriminability_reason": discriminability_reason,
         "pc_transition_js": pc_transition_js,
         "duration_transition_js": duration_transition_js,
         "pitch_distribution_overlap": pitch_distribution_overlap,

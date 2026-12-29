@@ -146,9 +146,11 @@ def test_framework_preserves_metadata_and_programs():
                  a1.build_framework(tokenizer, [0], 1)]
     assert '<TimeSig 3/4>' in framework
     assert '<Tempo 90>' in framework
-    assert '<Program 0>' in framework
-    assert '<Position 11>' in framework
-    assert '<Position 12>' not in framework
+    # W1.2: 框架只到小节头。Program/Position/Voice 属于小节体，由模型按
+    # grammar 状态机采样（语料 0 个小节在头部出现 Program）。
+    assert not any(t.startswith('<Position') for t in framework)
+    assert not any(t.startswith('<Voice') for t in framework)
+    assert not any(t.startswith('<Program') for t in framework)
 
 
 def test_motif_purification_and_discrete_diminution():

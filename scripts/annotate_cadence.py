@@ -359,9 +359,16 @@ def annotate_file(store, file_id: str) -> Optional[dict]:
         ssf_beat_fields = msgpack.unpackb(raw_ssf).get('beat_fields', {})
 
     cadences = detect_cadences(beat_funcs, ssf_beat_fields)
-    if not cadences:
-        return None
-    return dict(version=1, cadences=cadences)
+    # W4.13b: 检测不到终止式时也写一条**空标注**（`cadences: []`），
+    # 而不是 `return None` 让调用方跳过写入。
+    #
+    # 旧行为下「已经标注过、只是这首曲子没有终止式」和「压根没标注」
+    # 在 LMDB 里完全无法区分 —— 前者缺键 → `validate_condition_coverage`
+    # 判成缺失 → 全量覆盖率检查把一个合法的空结果报成数据缺陷
+    # （实测 v7 样例 195 首里正好有 1 首 9 小节的短曲命中）。
+    # 空列表是合法标注（`_is_condition_present` 判 `isinstance(list)` 为真），
+    # 不会影响训练侧条件分布（`_condition_record_nonzero` 仍判为全 0）。
+    return dict(version=1, cadences=cadences or [])
 
 
 # ═══════════════════════════════════════════════════════════════

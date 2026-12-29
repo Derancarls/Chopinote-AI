@@ -301,16 +301,29 @@ def _ssf_reconstruction_loss(ssf_pred: torch.Tensor, ssf_target: torch.Tensor,
         1, valid_mask.sum() * config.ssf_dim)
 
 
-def _clone_state_to_cpu(value):
-    """Recursively snapshot nested optimizer/scheduler/EMA state for async saves."""
+def _clone_state_to_cpu(value, _memo=None):
+    """Recursively snapshot nested optimizer/scheduler/EMA state for async saves.
+
+    W3.6: 同一个张量对象出现多次时（tied weights 的 EMA 共享张量）必须复用
+    同一份克隆 —— 各自 clone 会让 checkpoint 里的两份数值分叉，触发
+    `load_model_state_with_tokenizer` 的 tied 一致性检查而拒绝加载。
+    """
+    if _memo is None:
+        _memo = {}
     if isinstance(value, torch.Tensor):
-        return value.detach().cpu().clone()
+        key = id(value)
+        cached = _memo.get(key)
+        if cached is None:
+            cached = value.detach().cpu().clone()
+            _memo[key] = cached
+        return cached
     if isinstance(value, dict):
-        return {key: _clone_state_to_cpu(item) for key, item in value.items()}
+        return {key: _clone_state_to_cpu(item, _memo)
+                for key, item in value.items()}
     if isinstance(value, list):
-        return [_clone_state_to_cpu(item) for item in value]
+        return [_clone_state_to_cpu(item, _memo) for item in value]
     if isinstance(value, tuple):
-        return tuple(_clone_state_to_cpu(item) for item in value)
+        return tuple(_clone_state_to_cpu(item, _memo) for item in value)
     return value
 
 
@@ -489,6 +502,19 @@ class Trainer:
             self._ema_model = {
                 k: v.detach().cpu().float().clone()
                 for k, v in model.state_dict().items()}
+            # W3.6: tied weights（token_embedding.weight / lm_head.weight）在
+            # state_dict 里是两个 key 但共享同一 storage；而 EMA 更新循环遍历
+            # `named_parameters()`，PyTorch 会**去重** tied 参数 → 只有第一个
+            # key 被更新，另一个永远停在初始随机值。保存出来的 ema_state_dict
+            # 里两者数值不一致，`load_model_state_with_tokenizer` 的 tied 一致性
+            # 检查因此直接拒绝加载（EMA 权重实际不可用）。
+            # 让它们共享同一个 EMA 张量：更新一次，两边同步。
+            from chopinote_model.checkpoint import _VOCAB_TIED_GROUP
+            _tied = [k for k in _VOCAB_TIED_GROUP if k in self._ema_model]
+            if len(_tied) > 1:
+                _shared = self._ema_model[_tied[0]]
+                for _k in _tied[1:]:
+                    self._ema_model[_k] = _shared
 
         # TensorBoard 监控
         self.writer = SummaryWriter(log_dir=train_config.log_dir)
@@ -1050,7 +1076,11 @@ class Trainer:
         elif self._resumed_from_checkpoint and phase_name and self._resume_phase_name is None:
             # legacy checkpoint：无 phase 记录，按 global_step 估算本 phase 起点
             resume_start = min(self.global_step, total_steps)
-        resume_offset = resume_start
+        # 注意：`local_step` 从 `resume_start` 起算（下面的 while 也是
+        # `while local_step < total_steps`），它**本身**就是本 phase 的
+        # 绝对步数。日志里再叠加 resume_offset 会重复计数 —— 从 step 250
+        # 续训时日志显示 "Step 520/2000" 而实际 `global_step` 只有 270。
+        resume_offset = 0
         adjusted_total = total_steps
 
         model.train()
@@ -1258,7 +1288,21 @@ class Trainer:
                     # SSF reconstruction loss (v0.3.4: circular MSE mod 12)
                     if ssf_pred is not None and model.config.use_ssf_reconstruction:
                         ssf_target = batch['ssf_fields'].to(self.device)
+                        # W3.1: 目标前移 shift 个位置 —— 头必须预测当前步看不到的
+                        # 未来 SSF 场，而不是复刻已注入 hidden state 的同一份场。
+                        # 末 shift 个位置没有未来目标 → valid_mask 置 0。
+                        _shift = int(getattr(model.config,
+                                             'ssf_recon_target_shift', 0) or 0)
+                        if _shift > 0 and ssf_target.size(1) > _shift:
+                            ssf_target = torch.cat([
+                                ssf_target[:, _shift:, :],
+                                ssf_target[:, -1:, :].expand(
+                                    -1, _shift, -1),
+                            ], dim=1)
                         valid_mask = (labels != -100).unsqueeze(-1).float()
+                        if _shift > 0 and ssf_target.size(1) > _shift:
+                            valid_mask = valid_mask.clone()
+                            valid_mask[:, -_shift:, :] = 0.0
                         ssf_loss = _ssf_reconstruction_loss(
                             ssf_pred, ssf_target, valid_mask, model.config,
                             device=self.device)

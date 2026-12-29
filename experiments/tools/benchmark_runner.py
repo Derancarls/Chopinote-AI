@@ -30,6 +30,7 @@ from archive import (  # noqa: E402
     ROOT,
     atomic_write_json,
     atomic_write_text,
+    git_fingerprint,
     read_json,
     utcnow,
 )
@@ -304,10 +305,22 @@ def run_benchmark(*, run_dir: str | Path, cfg: dict[str, Any],
         return status
 
     submission_dir = run_dir / 'benchmark' / 'submission'
+    # W5.4: 提交包必须带 **真实** 的代码版本 —— 旧实现恒为 None，
+    # `chopinote_bench.report` 的 `if sub.get("code_commit")` 于是永远
+    # 不打印，bench 报告无法追溯到具体 commit（复现性断链）。
+    _commit = None
+    _dirty = False
+    try:
+        _fp = git_fingerprint()
+        _commit = _fp.get('commit') or _fp.get('short')
+        _dirty = bool(_fp.get('dirty'))
+    except Exception:  # noqa: BLE001
+        _commit = None
     metadata = {
         'model': f'chopinote {cfg.get("tier")} {experiment_id}',
         'checkpoint': str(checkpoint),
-        'code_commit': None,
+        'code_commit': _commit,
+        'code_dirty': _dirty,
         'sample_config': {
             'temperature': bench_temp, 'top_k': bench_top_k,
             'k_samples': k_samples, 'max_bars': bench_max_bars,

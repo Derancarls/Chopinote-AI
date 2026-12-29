@@ -506,9 +506,11 @@ def test_dataset_and_generate_share_one_encoding_table():
                            ('non-func', 0), (None, 0)):
         assert func_conditions.func_id_from_name(name) == expected
 
+    # W2.3: 副属和弦归 SDom（与标注侧 SDom={V7/V, V7/ii, V7/IV, V7/vi} 同义），
+    # 此前一律落 0（PAD），把规划器 bridge/episode 模板里的和声变化抹掉。
     for roman, expected in (('I', 1), ('iii', 1), ('IV', 2), ('ii', 2),
-                            ('V', 3), ('vii°', 3), ('iv', 4), ('V/V', 0),
-                            (None, 0)):
+                            ('V', 3), ('vii°', 3), ('iv', 4), ('V/V', 4),
+                            ('V/vi', 4), (None, 0)):
         assert generate._func_category(roman) == expected
         assert func_conditions.func_id_from_roman(roman) == expected
 
